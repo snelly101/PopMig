@@ -146,7 +146,13 @@ public sealed class MigrationEngine : IAsyncDisposable
     public async Task<CorrelationSummary> CorrelateAsync(CancellationToken ct)
     {
         await _correlateGate.WaitAsync(ct);
-        try { return Correlation.Run(); }
+        try
+        {
+            var summary = Correlation.Run();
+            // Full Mirror only, and only ever a proposal: nothing is deleted without an approved batch.
+            if (!Store.GlobalPause) Correlation.ProposeSoftDeletes();
+            return summary;
+        }
         finally { _correlateGate.Release(); }
     }
 
@@ -328,7 +334,6 @@ public sealed class MigrationEngine : IAsyncDisposable
                     Store.PruneActivity(Context.Settings.ActivityRetentionDays);
                     Store.Db.Checkpoint();
                 }
-                Correlation.ProposeSoftDeletes();
                 Changed?.Invoke();
                 await _wake.WaitAsync(summary.Progress ? 100 : 1000, ct);
             }
