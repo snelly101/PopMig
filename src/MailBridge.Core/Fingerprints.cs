@@ -37,7 +37,11 @@ public static class Fingerprints
     /// <summary>Parse a raw header block (or a full message) and fingerprint it.</summary>
     public static (string Fingerprint, string? MessageId, DateTimeOffset? Date, string? Subject) HeaderFromStream(Stream headers)
     {
-        var list = HeaderList.Load(headers);
+        return HeaderFromList(HeaderList.Load(headers));
+    }
+
+    public static (string Fingerprint, string? MessageId, DateTimeOffset? Date, string? Subject) HeaderFromList(HeaderList list)
+    {
         var m = new MimeMessage(list.Select(h => h));
         var hasDate = list.Contains(HeaderId.Date);
         return (Header(m), NullIfEmpty(m.MessageId), hasDate ? m.Date : null, m.Subject);

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <ProjectReference Include="..\MailBridge.Testing\MailBridge.Testing.csproj" />
+    <ProjectReference Include="..\..\src\MailBridge.Connectors.Imap\MailBridge.Connectors.Imap.csproj" />
+    <ProjectReference Include="..\..\src\MailBridge.ExchangeOnline\MailBridge.ExchangeOnline.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>

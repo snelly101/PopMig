@@ -35,7 +35,10 @@ public static class Mime
         if (messageId == "") m.Headers.Remove(HeaderId.MessageId);
         else m.MessageId = messageId ?? $"synthetic-{n}@old.example";
         using var ms = new MemoryStream();
-        m.WriteTo(ms);
+        // Real mail uses CRLF line endings whatever the platform that runs the tests.
+        var format = FormatOptions.Default.Clone();
+        format.NewLineFormat = NewLineFormat.Dos;
+        m.WriteTo(format, ms);
         var bytes = ms.ToArray();
         if (messageId == "")
         {
