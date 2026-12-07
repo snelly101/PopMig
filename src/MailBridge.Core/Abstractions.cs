@@ -1,0 +1,134 @@
+namespace MailBridge.Core;
+
+/// <summary>
+/// Read-only access to one source account. Implementations must never send, delete, move,
+/// mark as read, change flags or otherwise alter source mail.
+/// </summary>
+public interface ISourceConnector : IAsyncDisposable
+{
+    SourceKind Kind { get; }
+    SourceCapabilities Capabilities { get; }
+
+    Task<ConnectionTestResult> TestAsync(CancellationToken ct);
+
+    Task<IReadOnlyList<SourceFolderInfo>> ListFoldersAsync(CancellationToken ct);
+
+    /// <summary>Cheap listing of identifiers (and flags) of every item in the folder.</summary>
+    Task<FolderListing> ListItemsAsync(string folderId, CancellationToken ct);
+
+    /// <summary>Metadata for specific items. Items that no longer exist are simply omitted.</summary>
+    Task<IReadOnlyList<SourceItemMeta>> FetchMetadataAsync(string folderId, IReadOnlyCollection<string> itemIds, CancellationToken ct);
+
+    /// <summary>Fetch the message as MIME without marking it read. Returns null if it is no longer at that location.</summary>
+    Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, CancellationToken ct);
+
+    /// <summary>
+    /// Raised with a folder id (or null for "something changed, rediscover") when the provider
+    /// pushes a change notification. Hints are never proof; they only prioritise a scan.
+    /// </summary>
+    event Action<string?>? ChangeHint;
+
+    /// <summary>Begin delivering hints for the given folders. Must be called before the initial inventory.</summary>
+    Task SubscribeAsync(IReadOnlyCollection<string> folderIds, CancellationToken ct);
+}
+
+/// <summary>Write access to exactly one destination mailbox.</summary>
+public interface IDestinationMailbox : IAsyncDisposable
+{
+    Task<DestinationCapabilities> ConnectAsync(CancellationToken ct);
+
+    Task<IReadOnlyList<DestFolderInfo>> ListFoldersAsync(CancellationToken ct);
+
+    /// <summary>Returns null when the folder does not exist.</summary>
+    Task<DestFolderState?> GetFolderAsync(string path, CancellationToken ct);
+
+    Task<DestFolderState> EnsureFolderAsync(string path, CancellationToken ct);
+
+    /// <summary>APPEND with explicit internal date. Uid is null when the server does not return APPENDUID.</summary>
+    Task<AppendResult> AppendAsync(string path, Stream mime, MailFlags flags, DateTimeOffset internalDate, CancellationToken ct);
+
+    /// <summary>Server-side UID MOVE. Throws <see cref="MoveNotSupportedException"/> when unavailable; never falls back to copy/delete.</summary>
+    Task<MoveResult> MoveAsync(string fromPath, uint uid, string toPath, CancellationToken ct);
+
+    /// <summary>Header metadata of all messages with UID ≥ <paramref name="minUid"/>.</summary>
+    Task<IReadOnlyList<DestItemMeta>> FetchIndexAsync(string path, uint minUid, CancellationToken ct);
+
+    Task<IReadOnlyList<uint>> ListUidsAsync(string path, CancellationToken ct);
+
+    Task<Stream?> FetchMimeAsync(string path, uint uid, CancellationToken ct);
+
+    /// <summary>Metadata of one message, or null when that UID is not (or no longer) in the folder.</summary>
+    Task<DestItemMeta?> FetchOneAsync(string path, uint uid, CancellationToken ct);
+
+    /// <summary>Set the flags selected by <paramref name="mask"/> to the values in <paramref name="flags"/>; other flags are untouched.</summary>
+    Task SetFlagsAsync(string path, uint uid, MailFlags flags, MailFlags mask, CancellationToken ct);
+
+    /// <summary>Path of the recoverable Deleted Items folder, if one can be identified.</summary>
+    Task<string?> GetDeletedItemsPathAsync(CancellationToken ct);
+}
+
+public interface ISourceConnectorFactory
+{
+    ISourceConnector Create(SourceAccount account);
+}
+
+public interface IDestinationFactory
+{
+    IDestinationMailbox Create(TargetMailbox mailbox);
+}
+
+/// <summary>Protects secrets at rest for the current Windows user (DPAPI) and holds nothing in plain text.</summary>
+public interface ISecretStore
+{
+    void Set(string key, string secret);
+    string? Get(string key);
+    void Remove(string key);
+}
+
+public class MoveNotSupportedException() : Exception("The destination server does not support UID MOVE.");
+
+/// <summary>Authentication must be repaired interactively before this account can continue.</summary>
+public class AuthenticationRequiredException(string message, Exception? inner = null) : Exception(message, inner);
+
+/// <summary>The provider is temporarily unreachable (offline, Outlook closed, store disconnected).</summary>
+public class ProviderUnavailableException(string message, Exception? inner = null) : Exception(message, inner);
+
+/// <summary>The server asked us to slow down.</summary>
+public class ThrottledException(string message, TimeSpan? retryAfter = null) : Exception(message)
+{
+    public TimeSpan? RetryAfter { get; } = retryAfter;
+}
+
+public class QuotaExceededException(string message) : Exception(message);
+
+/// <summary>This message can never be uploaded as it is (too large, malformed beyond repair).</summary>
+public class PermanentItemException(string message) : Exception(message);
+
+public static class ErrorClass
+{
+    public const string Auth = "auth";
+    public const string Unavailable = "unavailable";
+    public const string Throttled = "throttled";
+    public const string Quota = "quota";
+    public const string Item = "item";
+    public const string Permission = "permission";
+    public const string Disk = "disk";
+    public const string MoveUnsupported = "move-unsupported";
+    public const string Transient = "transient";
+
+    public static string Classify(Exception ex) => ex switch
+    {
+        AuthenticationRequiredException => Auth,
+        ProviderUnavailableException => Unavailable,
+        ThrottledException => Throttled,
+        QuotaExceededException => Quota,
+        PermanentItemException => Item,
+        MoveNotSupportedException => MoveUnsupported,
+        UnauthorizedAccessException => Permission,
+        IOException io when IsDiskFull(io) => Disk,
+        _ => Transient,
+    };
+
+    private static bool IsDiskFull(IOException ex) =>
+        (ex.HResult & 0xFFFF) is 0x70 or 0x27 || ex.Message.Contains("No space left", StringComparison.OrdinalIgnoreCase);
+}

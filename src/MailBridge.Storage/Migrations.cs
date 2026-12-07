@@ -1,0 +1,224 @@
+namespace MailBridge.Storage;
+
+/// <summary>
+/// Versioned, forward-only schema migrations. Each entry runs once inside a transaction; the applied
+/// version is recorded in schema_version. Never edit a released migration: append a new one.
+/// All timestamps are Unix milliseconds (UTC). No message bodies are ever stored.
+/// </summary>
+public static class Migrations
+{
+    public static readonly IReadOnlyList<(int Version, string Name, string Sql)> All =
+    [
+        (1, "initial schema", V1),
+    ];
+
+    public static int Apply(Database db)
+    {
+        db.Exec("CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)");
+        var current = db.Scalar<long>("SELECT IFNULL(MAX(version),0) FROM schema_version");
+        var newest = All[^1].Version;
+        if (current > newest)
+            throw new InvalidOperationException($"The migration database is at schema version {current}, but this build only understands up to {newest}. Install the newer MailBridge version that created it.");
+        foreach (var (version, name, sql) in All)
+        {
+            if (version <= current) continue;
+            db.Tx(() =>
+            {
+                db.Exec(sql);
+                db.Exec("INSERT INTO schema_version(version,name,applied_at) VALUES(?,?,?)", version, name, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            });
+        }
+        return newest;
+    }
+
+    private const string V1 = """
+        -- Configuration ------------------------------------------------------------------------
+        CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+        CREATE TABLE source_account(
+            id TEXT PRIMARY KEY, json TEXT NOT NULL,
+            last_success INTEGER, last_error TEXT, state TEXT NOT NULL DEFAULT 'unknown');
+
+        CREATE TABLE target_mailbox(
+            id TEXT PRIMARY KEY, json TEXT NOT NULL,
+            last_success INTEGER, last_error TEXT, state TEXT NOT NULL DEFAULT 'unknown', caps TEXT);
+
+        CREATE TABLE replication_set(id TEXT PRIMARY KEY, json TEXT NOT NULL);
+
+        CREATE TABLE mapping(
+            id TEXT PRIMARY KEY,
+            set_id TEXT NOT NULL REFERENCES replication_set(id) ON DELETE CASCADE,
+            json TEXT NOT NULL,
+            baseline_at INTEGER,          -- New-mail-only: when the durable baseline was captured
+            snapshot_at INTEGER,          -- Historical-only: when the bounded snapshot was closed
+            completed_at INTEGER);
+
+        -- Every mapping edit stores the whole set as it was, so reports can state what applied when.
+        CREATE TABLE mapping_revision(
+            id INTEGER PRIMARY KEY, set_id TEXT NOT NULL, revision INTEGER NOT NULL,
+            at INTEGER NOT NULL, json TEXT NOT NULL, reason TEXT,
+            UNIQUE(set_id, revision));
+
+        -- Source side ---------------------------------------------------------------------------
+        CREATE TABLE source_folder(
+            id INTEGER PRIMARY KEY,
+            account_id TEXT NOT NULL, provider_id TEXT NOT NULL,
+            path TEXT NOT NULL, special INTEGER NOT NULL DEFAULT 0, selectable INTEGER NOT NULL DEFAULT 1,
+            note TEXT, present INTEGER NOT NULL DEFAULT 1,
+            first_seen INTEGER NOT NULL DEFAULT 0,
+            hint INTEGER NOT NULL DEFAULT 0,          -- a change notification or correlation asked for a prompt rescan
+            epoch TEXT,                               -- UIDVALIDITY or equivalent
+            status_token TEXT,                        -- cheap change detector from the last poll
+            last_scan_started INTEGER,
+            last_complete_started INTEGER,            -- start of the newest scan that listed the whole folder
+            last_complete_finished INTEGER,
+            -- Positions in one global, strictly increasing sequence: ordering of scans never depends on the clock.
+            start_seq INTEGER NOT NULL DEFAULT 0,     -- taken before the newest complete listing was requested
+            finish_seq INTEGER NOT NULL DEFAULT 0,    -- taken after that listing was received
+            last_error TEXT, item_count INTEGER,
+            UNIQUE(account_id, provider_id));         -- one row per physical folder, however many sets map it
+
+        CREATE TABLE scan(
+            id INTEGER PRIMARY KEY,                   -- monotonically increasing scan generation
+            folder_id INTEGER NOT NULL, kind TEXT NOT NULL,
+            started INTEGER NOT NULL, finished INTEGER,
+            complete INTEGER NOT NULL DEFAULT 0, items INTEGER, added INTEGER, vanished INTEGER, error TEXT);
+        CREATE INDEX ix_scan_folder ON scan(folder_id, id);
+
+        -- Initial inventory marker per (set, folder): separates history from live additions.
+        CREATE TABLE set_folder(
+            set_id TEXT NOT NULL, folder_id INTEGER NOT NULL, inventoried_at INTEGER NOT NULL,
+            PRIMARY KEY(set_id, folder_id)) WITHOUT ROWID;
+
+        -- One row per physical source occurrence per replication set (the "lineage" of a message in a branch).
+        -- A proven move updates folder_id/item_id of the same row; a copy creates a new row.
+        CREATE TABLE tracked_item(
+            id INTEGER PRIMARY KEY,
+            set_id TEXT NOT NULL,
+            folder_id INTEGER NOT NULL REFERENCES source_folder(id),
+            item_id TEXT NOT NULL,
+            corr_key TEXT NOT NULL, corr_strong INTEGER NOT NULL,
+            header_fp TEXT, content_fp TEXT, message_id TEXT,
+            size INTEGER NOT NULL DEFAULT 0, received INTEGER, header_date INTEGER,
+            flags INTEGER NOT NULL DEFAULT 0, body_available INTEGER NOT NULL DEFAULT 1,
+            state INTEGER NOT NULL DEFAULT 0,         -- ItemState
+            classified INTEGER NOT NULL DEFAULT 0,    -- 0 = newly observed addition awaiting correlation
+            disposition INTEGER NOT NULL DEFAULT 0,
+            lane INTEGER NOT NULL DEFAULT 0,
+            decision TEXT, reason TEXT,
+            observed_at INTEGER NOT NULL, observed_seq INTEGER NOT NULL DEFAULT 0, first_gen INTEGER NOT NULL, last_gen INTEGER NOT NULL,
+            vanished_at INTEGER, departed_at INTEGER,
+            subject TEXT);                            -- only populated when subject logging is opted in
+        -- A physical location can hold one live lineage per set. Departed rows keep history without blocking reuse of ids.
+        CREATE UNIQUE INDEX ux_item_location ON tracked_item(set_id, folder_id, item_id) WHERE state IN (0,1);
+        CREATE INDEX ix_item_corr ON tracked_item(set_id, corr_key);
+        CREATE INDEX ix_item_folder ON tracked_item(folder_id, state);
+        CREATE INDEX ix_item_unclassified ON tracked_item(set_id, corr_key) WHERE classified = 0;
+        CREATE INDEX ix_item_vanished ON tracked_item(set_id, vanished_at) WHERE state = 1;
+
+        -- Raw additions/disappearances exactly as scans reported them, in either order, kept across restarts.
+        CREATE TABLE observation(
+            id INTEGER PRIMARY KEY, at INTEGER NOT NULL, gen INTEGER NOT NULL,
+            set_id TEXT NOT NULL, folder_id INTEGER NOT NULL, item_id TEXT NOT NULL,
+            kind TEXT NOT NULL, tracked_item_id INTEGER, detail TEXT);
+        CREATE INDEX ix_observation_item ON observation(tracked_item_id);
+
+        -- Destination side ----------------------------------------------------------------------
+        CREATE TABLE target_folder(
+            id INTEGER PRIMARY KEY,
+            mailbox_id TEXT NOT NULL, path TEXT NOT NULL COLLATE NOCASE,
+            uidvalidity INTEGER NOT NULL DEFAULT 0,
+            indexed_through INTEGER NOT NULL DEFAULT 0,   -- highest UID already in target_index
+            created_by_us INTEGER NOT NULL DEFAULT 0, indexed_at INTEGER,
+            UNIQUE(mailbox_id, path));
+
+        -- Header metadata of everything in mapped destination folders, ours or not. No content.
+        CREATE TABLE target_index(
+            folder_id INTEGER NOT NULL, uid INTEGER NOT NULL,
+            header_fp TEXT NOT NULL, message_id TEXT, size INTEGER, internal_date INTEGER,
+            PRIMARY KEY(folder_id, uid)) WITHOUT ROWID;
+        CREATE INDEX ix_tindex_fp ON target_index(folder_id, header_fp);
+
+        -- Link between one source lineage and one destination message, with how sure we are that it is ours.
+        CREATE TABLE binding(
+            id INTEGER PRIMARY KEY,
+            tracked_item_id INTEGER,                  -- NULL once detached (retained copy)
+            set_id TEXT NOT NULL, mapping_id TEXT,
+            mailbox_id TEXT NOT NULL, path TEXT NOT NULL COLLATE NOCASE,
+            uidvalidity INTEGER NOT NULL, uid INTEGER NOT NULL,
+            ownership INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0, verification INTEGER NOT NULL DEFAULT 0,
+            header_fp TEXT, content_fp TEXT, size INTEGER,
+            created_at INTEGER NOT NULL, verified_at INTEGER, note TEXT);
+        -- One destination message per lineage per branch…
+        CREATE UNIQUE INDEX ux_binding_item ON binding(tracked_item_id) WHERE tracked_item_id IS NOT NULL;
+        -- …and one lineage per destination message: two identical source messages can never both claim one target (multiplicity).
+        CREATE UNIQUE INDEX ux_binding_target ON binding(mailbox_id, path, uidvalidity, uid) WHERE state IN (0,1,2);
+
+        CREATE TABLE evidence(
+            id INTEGER PRIMARY KEY, binding_id INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT);
+        CREATE INDEX ix_evidence_binding ON evidence(binding_id);
+
+        -- Durable operation ledger -------------------------------------------------------------
+        CREATE TABLE operation(
+            id INTEGER PRIMARY KEY,
+            kind INTEGER NOT NULL, set_id TEXT NOT NULL,
+            tracked_item_id INTEGER NOT NULL, binding_id INTEGER,
+            mailbox_id TEXT NOT NULL,
+            lane INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+            state INTEGER NOT NULL DEFAULT 0,
+            attempts INTEGER NOT NULL DEFAULT 0, next_attempt INTEGER NOT NULL DEFAULT 0,
+            created INTEGER NOT NULL, updated INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 0,      -- mapping revision the action was planned under
+            from_path TEXT, to_path TEXT,
+            journal TEXT,                             -- pre-write facts needed to reconcile an uncertain outcome
+            error_class TEXT, error TEXT, reason TEXT,
+            approval_id INTEGER, size INTEGER);
+        -- At most one live operation of a kind per lineage: a retry can never be queued next to the original.
+        CREATE UNIQUE INDEX ux_operation_active ON operation(tracked_item_id, kind) WHERE state IN (0,1,2,4,5);
+        CREATE INDEX ix_operation_ready ON operation(state, mailbox_id, lane, priority);
+
+        CREATE TABLE attempt(
+            id INTEGER PRIMARY KEY, operation_id INTEGER NOT NULL,
+            started INTEGER NOT NULL, finished INTEGER, outcome TEXT, detail TEXT);
+        CREATE INDEX ix_attempt_operation ON attempt(operation_id);
+
+        CREATE TABLE approval(
+            id INTEGER PRIMARY KEY, kind TEXT NOT NULL, set_id TEXT NOT NULL,
+            created INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            decided INTEGER, decided_by TEXT, summary TEXT, items INTEGER NOT NULL DEFAULT 0);
+
+        -- Things only a person may decide.
+        CREATE TABLE conflict(
+            id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, set_id TEXT,
+            tracked_item_id INTEGER, binding_id INTEGER, operation_id INTEGER,
+            status INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, resolved INTEGER,
+            summary TEXT NOT NULL, detail TEXT, resolution TEXT, reason TEXT);
+        CREATE INDEX ix_conflict_status ON conflict(status, kind);
+
+        -- Errors, warnings and fidelity exceptions, grouped by cause.
+        CREATE TABLE issue(
+            id INTEGER PRIMARY KEY, at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+            severity INTEGER NOT NULL, code TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
+            message TEXT NOT NULL, remediation TEXT,
+            tracked_item_id INTEGER, operation_id INTEGER,
+            occurrences INTEGER NOT NULL DEFAULT 1,
+            acknowledged INTEGER NOT NULL DEFAULT 0, ack_reason TEXT, ack_at INTEGER,
+            resolved INTEGER NOT NULL DEFAULT 0);
+        CREATE UNIQUE INDEX ux_issue_open ON issue(code, scope, IFNULL(tracked_item_id,0)) WHERE resolved = 0;
+
+        CREATE TABLE activity(
+            id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+            account TEXT, folder TEXT, action TEXT NOT NULL, outcome TEXT NOT NULL,
+            duration_ms INTEGER, size INTEGER, subject TEXT, detail TEXT);
+        CREATE INDEX ix_activity_at ON activity(at);
+
+        CREATE TABLE audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT);
+
+        CREATE TABLE verification_run(
+            id INTEGER PRIMARY KEY, started INTEGER NOT NULL, finished INTEGER, level TEXT NOT NULL, summary TEXT);
+        CREATE TABLE verification_result(
+            run_id INTEGER NOT NULL, set_id TEXT NOT NULL, mapping_id TEXT, source_account TEXT, source_path TEXT,
+            mailbox_id TEXT, target_path TEXT, json TEXT NOT NULL);
+        CREATE INDEX ix_vresult_run ON verification_result(run_id);
+        """;
+}
