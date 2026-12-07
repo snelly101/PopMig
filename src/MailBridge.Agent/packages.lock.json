@@ -1,0 +1,211 @@
+{
+  "version": 2,
+  "dependencies": {
+    "net10.0": {
+      "Microsoft.Data.Sqlite.Core": {
+        "type": "Transitive",
+        "resolved": "10.0.15",
+        "contentHash": "mjDz/zleAF78J1KRN9FludN2bzbsMWoXYSLVcawADle7RBhZYpFZYivGRvbvlH/RtXT/gjO0yhG99tzdFiET+A==",
+        "dependencies": {
+          "SQLitePCLRaw.core": "2.1.13"
+        }
+      },
+      "Microsoft.Identity.Client.NativeInterop": {
+        "type": "Transitive",
+        "resolved": "0.20.7",
+        "contentHash": "87gvxuPdaU3V8nOGk4iUQ4tp5gP/Y+4DYncHuBlix6gQjNBpyzLjmwo97PaE0huUrl0PkTtyJU5gA+BLKtL+dw=="
+      },
+      "Microsoft.IdentityModel.Abstractions": {
+        "type": "Transitive",
+        "resolved": "8.14.0",
+        "contentHash": "iwbCpSjD3ehfTwBhtSNEtKPK0ICun6ov7Ibx6ISNA9bfwIyzI2Siwyi9eJFCJBwxowK9xcA1mj+jBWiigeqgcQ=="
+      },
+      "SQLitePCLRaw.bundle_e_sqlite3": {
+        "type": "Transitive",
+        "resolved": "2.1.13",
+        "contentHash": "NlDixlC7uHmo+ojXRgkNvN0tQtVGpLDZ3x2OpgNj+G07VHh5cXSszFDrAiC4BpUiPwkcaeuQkMV9WQ123xVtmQ==",
+        "dependencies": {
+          "SQLitePCLRaw.lib.e_sqlite3": "2.1.13",
+          "SQLitePCLRaw.provider.e_sqlite3": "2.1.13"
+        }
+      },
+      "SQLitePCLRaw.core": {
+        "type": "Transitive",
+        "resolved": "2.1.13",
+        "contentHash": "2joofoinuHBFs0nMX3nKuXgxpXryRkCOdM2Ua6HBqQLLy6IW+5f28ZI+HAvMyF8vG7XfNz/lwfBfE6V4juru8Q=="
+      },
+      "SQLitePCLRaw.lib.e_sqlite3": {
+        "type": "Transitive",
+        "resolved": "2.1.13",
+        "contentHash": "D2UAuiGxFYBqeRXjjjGgvJ5UQifzn6wefmSqeKU7XcNGKLbJRP6X7kcPZ6opOBJGdCIlgbSxTvDpBbLvsN594A=="
+      },
+      "SQLitePCLRaw.provider.e_sqlite3": {
+        "type": "Transitive",
+        "resolved": "2.1.13",
+        "contentHash": "ZU60dSqoSNRe49KcQDUmOVgdRtjITOssVXFtiISs+zJXDI4D2Sndwpn2NOtzDQNPu0ZAvpoLPQ+GLKv6iEZn8Q==",
+        "dependencies": {
+          "SQLitePCLRaw.core": "2.1.13"
+        }
+      },
+      "mailbridge.auth": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Core": "[0.1.0, )",
+          "Microsoft.Identity.Client": "[4.93.0, )",
+          "Microsoft.Identity.Client.Broker": "[4.93.0, )",
+          "Microsoft.Identity.Client.Extensions.Msal": "[4.93.0, )"
+        }
+      },
+      "mailbridge.connectors.imap": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Core": "[0.1.0, )",
+          "MailBridge.Engine": "[0.1.0, )",
+          "MailKit": "[5.0.0, )"
+        }
+      },
+      "mailbridge.connectors.pst": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Core": "[0.1.0, )",
+          "System.Security.Cryptography.Pkcs": "[10.0.15, )",
+          "XstReader.Api": "[1.0.6, )"
+        }
+      },
+      "mailbridge.core": {
+        "type": "Project",
+        "dependencies": {
+          "MimeKit.Core": "[5.0.0, )"
+        }
+      },
+      "mailbridge.engine": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Core": "[0.1.0, )",
+          "MailBridge.Storage": "[0.1.0, )"
+        }
+      },
+      "mailbridge.exchangeonline": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Connectors.Imap": "[0.1.0, )",
+          "MailBridge.Core": "[0.1.0, )",
+          "MailKit": "[5.0.0, )"
+        }
+      },
+      "mailbridge.hosting": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Auth": "[0.1.0, )",
+          "MailBridge.Connectors.Imap": "[0.1.0, )",
+          "MailBridge.Core": "[0.1.0, )",
+          "MailBridge.Engine": "[0.1.0, )",
+          "MailBridge.ExchangeOnline": "[0.1.0, )",
+          "MailBridge.Ipc": "[0.1.0, )",
+          "MailBridge.Reporting": "[0.1.0, )",
+          "MailBridge.Storage": "[0.1.0, )",
+          "System.Security.Cryptography.ProtectedData": "[10.0.15, )"
+        }
+      },
+      "mailbridge.ipc": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Core": "[0.1.0, )",
+          "MailBridge.Engine": "[0.1.0, )",
+          "MailBridge.Storage": "[0.1.0, )"
+        }
+      },
+      "mailbridge.reporting": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Core": "[0.1.0, )",
+          "MailBridge.Engine": "[0.1.0, )",
+          "MailBridge.Storage": "[0.1.0, )"
+        }
+      },
+      "mailbridge.storage": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Core": "[0.1.0, )",
+          "Microsoft.Data.Sqlite": "[10.0.15, )"
+        }
+      },
+      "MailKit": {
+        "type": "CentralTransitive",
+        "requested": "[5.0.0, )",
+        "resolved": "5.0.0",
+        "contentHash": "PG6hnsklTzd/iK9A6j03OxDOas9mh8zOBkbPzcsLmFOODE8Hw3HTy7HAKiJvVHXNpKc3/KMVG/4QvOAKCBbGhA==",
+        "dependencies": {
+          "MimeKit.Core": "5.0.0"
+        }
+      },
+      "Microsoft.Data.Sqlite": {
+        "type": "CentralTransitive",
+        "requested": "[10.0.15, )",
+        "resolved": "10.0.15",
+        "contentHash": "PtnNCUloQOLAXhB09id+0CL2c9yd+9/wi0QHCHPa+zrTKEJTdu07jlUgblFjorYhKnwcHN1VS0z75jN8vFruuQ==",
+        "dependencies": {
+          "Microsoft.Data.Sqlite.Core": "10.0.15",
+          "SQLitePCLRaw.bundle_e_sqlite3": "2.1.13",
+          "SQLitePCLRaw.core": "2.1.13"
+        }
+      },
+      "Microsoft.Identity.Client": {
+        "type": "CentralTransitive",
+        "requested": "[4.93.0, )",
+        "resolved": "4.93.0",
+        "contentHash": "qZ/W3LlpFZS3ld7vHQLKNWOvPvrXbFwSmAKcwS/j5NKpNKzLYMSPuGAxGrhmO07ww0kSJkCYxrEP7dBey/f6eA==",
+        "dependencies": {
+          "Microsoft.IdentityModel.Abstractions": "8.14.0"
+        }
+      },
+      "Microsoft.Identity.Client.Broker": {
+        "type": "CentralTransitive",
+        "requested": "[4.93.0, )",
+        "resolved": "4.93.0",
+        "contentHash": "nMuND8Qn3NOkXN4wl775U8cEWBM7ACaIuQkGmMRrqCLaAUdnrRVL3n4S+flFLpbfHyRvb/uskoc9VoE1iOKXRA==",
+        "dependencies": {
+          "Microsoft.Identity.Client": "4.93.0",
+          "Microsoft.Identity.Client.NativeInterop": "0.20.7"
+        }
+      },
+      "Microsoft.Identity.Client.Extensions.Msal": {
+        "type": "CentralTransitive",
+        "requested": "[4.93.0, )",
+        "resolved": "4.93.0",
+        "contentHash": "lQJlH+bmASMlvpxMP9AUUzVepq3RvuZ89erc8aYa8DGgits7uLc65Lub/lOZMsoWpb4bP+HA/vbwYO9DXWeAyg==",
+        "dependencies": {
+          "Microsoft.Identity.Client": "4.93.0",
+          "System.Security.Cryptography.ProtectedData": "4.5.0"
+        }
+      },
+      "MimeKit.Core": {
+        "type": "CentralTransitive",
+        "requested": "[5.0.0, )",
+        "resolved": "5.0.0",
+        "contentHash": "0RLaVyex/BjUGqiw9xtGwzyCMaBcsu33Rth61bDCeVeQaaQK7tjcy4TA+nHKTqwUdp4OGd+gnhuq2fuR+c20qA=="
+      },
+      "System.Security.Cryptography.Pkcs": {
+        "type": "CentralTransitive",
+        "requested": "[10.0.15, )",
+        "resolved": "10.0.15",
+        "contentHash": "4jEv/lXDuQkh60lPU3hlwASErXdv1ZMKmsxVuBfZWiVKT5Q2QGo58kTa6rN519+PU+m4Hsj1m3yT8fN+Xw0XZw=="
+      },
+      "System.Security.Cryptography.ProtectedData": {
+        "type": "CentralTransitive",
+        "requested": "[10.0.15, )",
+        "resolved": "10.0.15",
+        "contentHash": "AG49oTxB0R4YQJzeIIHRgqyaI3SOT8Q8vEfGUcju2WxOvsBkDJU4FKTQ8gYQAYCxmHOHqyJL0UDGcCf8nzRoiw=="
+      },
+      "XstReader.Api": {
+        "type": "CentralTransitive",
+        "requested": "[1.0.6, )",
+        "resolved": "1.0.6",
+        "contentHash": "zfb/sOUvaQdA7QO0dJqw/SeH5O52H8llJacOyf6seAucDPiBLEnn0Jt79Uyy+ESHMh4d3hO5FGGQHoVcKS8ahg==",
+        "dependencies": {
+          "System.Security.Cryptography.Pkcs": "6.0.1"
+        }
+      }
+    }
+  }
+}

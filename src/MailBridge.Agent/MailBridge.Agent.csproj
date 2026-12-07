@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>MailBridge.Agent</AssemblyName>
+    <RootNamespace>MailBridge.Agent</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MailBridge.Hosting\MailBridge.Hosting.csproj" />
+    <ProjectReference Include="..\MailBridge.Connectors.Pst\MailBridge.Connectors.Pst.csproj" />
+  </ItemGroup>
+</Project>

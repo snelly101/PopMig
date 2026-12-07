@@ -15,7 +15,7 @@ public sealed partial class FileLog(string directory, TimeProvider? time = null)
 
     [GeneratedRegex(@"(?i)\b(bearer|basic)\s+[A-Za-z0-9\-._~+/=]{8,}")] private static partial Regex AuthHeader();
     [GeneratedRegex(@"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(\.[A-Za-z0-9_\-]*)?")] private static partial Regex Jwt();
-    [GeneratedRegex(@"(?i)\b(password|passwd|pwd|secret|token|refresh_token|access_token|client_secret|authorization)\b(\s*[=:]\s*)(""[^""]*""|\S+)")] private static partial Regex KeyValue();
+    [GeneratedRegex(@"(?i)\b(password|passwd|pwd|secret|token|refresh_token|access_token|client_secret|authorization)\b([""']?\s*[=:]\s*)(""[^""]*""|'[^']*'|\S+)")] private static partial Regex KeyValue();
     [GeneratedRegex(@"\b[A-Za-z0-9+/]{120,}={0,2}")] private static partial Regex LongBase64();
 
     public static string Scrub(string text)
