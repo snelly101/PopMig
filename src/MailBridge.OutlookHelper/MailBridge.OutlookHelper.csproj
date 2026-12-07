@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The child process that owns all Outlook COM access. Published twice (win-x86 and win-x64) so that
+    one of the two always matches the bitness of the installed Outlook; no RuntimeIdentifier is fixed here.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>MailBridge.OutlookHelper</AssemblyName>
+    <RootNamespace>MailBridge.OutlookHelper</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MailBridge.Core\MailBridge.Core.csproj" />
+    <!-- The wire protocol is shared as source so the helper depends on MailBridge.Core only. -->
+    <Compile Include="..\MailBridge.Connectors.Outlook\OutlookProtocol.cs" Link="Shared\OutlookProtocol.cs" />
+  </ItemGroup>
+</Project>
