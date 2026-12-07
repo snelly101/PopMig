@@ -52,7 +52,29 @@ public sealed record MachineConfig
     public bool UseBroker { get; init; } = true;
     public bool HealthSnapshots { get; init; } = true;
 
+    public const string RegistryKey = @"SOFTWARE\SnelsonServer\MailBridge";
+
+    /// <summary>
+    /// Installation defaults: the registry values written by the deployment script (HKLM, 64-bit view) win;
+    /// a config.json in the machine data folder is the alternative for hand-built set-ups.
+    /// </summary>
     public static MachineConfig Load(AppPaths paths)
+    {
+        var config = LoadFile(paths);
+        if (!OperatingSystem.IsWindows()) return config;
+        try
+        {
+            using var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+            using var key = hklm.OpenSubKey(RegistryKey);
+            if (key?.GetValue("EntraClientId") is string id && Guid.TryParse(id, out _)) config = config with { EntraClientId = id };
+            if (key?.GetValue("UseBroker") is int broker) config = config with { UseBroker = broker != 0 };
+            if (key?.GetValue("HealthSnapshots") is int health) config = config with { HealthSnapshots = health != 0 };
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
+        return config;
+    }
+
+    private static MachineConfig LoadFile(AppPaths paths)
     {
         try
         {

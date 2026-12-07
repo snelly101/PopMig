@@ -38,6 +38,12 @@
 .PARAMETER RequireValidSignature
     Refuse to install unless the MSI carries a valid Authenticode signature. Use for signed release builds.
 
+.PARAMETER EntraClientId
+    Application (client) ID (a GUID) of the Entra app registration MailBridge signs in to Microsoft 365 with
+    (see docs\entra-setup.md). It is not a secret. Stored machine-wide in
+    HKLM\SOFTWARE\SnelsonServer\MailBridge\EntraClientId so every user of this computer gets it.
+    Omit it to keep the value already present (for example on upgrades).
+
 .PARAMETER LogDirectory
     Directory for the log files. Default: %ProgramData%\SnelsonServer\MailBridge\Logs.
 
@@ -63,6 +69,9 @@ param(
     [string]$Sha256,
 
     [switch]$RequireValidSignature,
+
+    [ValidatePattern('^$|^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')]
+    [string]$EntraClientId,
 
     [string]$LogDirectory
 )
@@ -377,6 +386,17 @@ try {
                     Write-Log 'A restart is required to finish replacing files that were in use (for example by another signed-in user). The computer was NOT restarted.' 'WARN'
                 }
                 Write-Log 'MailBridge starts for each user at their next sign-in (or from the Start menu). It is never started as SYSTEM.'
+                if ($EntraClientId) {
+                    # Always the 64-bit registry view, also when the RMM runs a 32-bit PowerShell host.
+                    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+                    try {
+                        $key = $base.CreateSubKey('SOFTWARE\SnelsonServer\MailBridge')
+                        try { $key.SetValue('EntraClientId', $EntraClientId.ToLowerInvariant(), [Microsoft.Win32.RegistryValueKind]::String) }
+                        finally { $key.Dispose() }
+                    }
+                    finally { $base.Dispose() }
+                    Write-Log "Entra application (client) ID recorded for all users of this computer: $($EntraClientId.ToLowerInvariant())"
+                }
             }
         }
         elseif ($msiExit -eq 1603) {
