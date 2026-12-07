@@ -131,6 +131,31 @@ public class EdgeCaseTests
     }
 
     [Fact]
+    public async Task Headers_only_item_waits_without_failing_and_is_migrated_once_the_body_arrives()
+    {
+        await using var rig = new Rig();
+        var src = rig.AddSource(S);
+        var dst = rig.AddMailbox("d@new.example");
+        src.Folder("Inbox");
+        rig.AddSet("s");
+        rig.Map("s", S, "Inbox", "d@new.example", "INBOX");
+        var item = src.Deliver("Inbox", Mime.Build("headers only for now"));
+        item.BodyPending = true;
+        src.Deliver("Inbox", Mime.Build("complete"));
+        for (var i = 0; i < 20; i++) { await rig.SyncAsync(); rig.Time.Advance(TimeSpan.FromMinutes(6)); }   // far more tries than the retry budget
+        Assert.Equal(["complete"], dst.Subjects("INBOX"));                       // the other message is not held up
+        Assert.Equal(0, rig.Ops(OperationKind.Upload, OperationState.Failed));   // waiting is not failing
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM issue WHERE code='body-not-downloaded' AND resolved=0"));
+        Assert.NotEqual("Ready", rig.Engine.Status().CutoverReadiness);
+
+        item.BodyPending = false;
+        rig.Time.Advance(TimeSpan.FromMinutes(6));
+        await rig.SyncAsync();
+        Assert.Equal(2, dst.Count("INBOX"));
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM issue WHERE code='body-not-downloaded' AND resolved=0"));
+    }
+
+    [Fact]
     public async Task Historical_only_mapping_stops_after_its_snapshot()
     {
         await using var rig = new Rig();

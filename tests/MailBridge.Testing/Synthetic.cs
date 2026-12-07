@@ -59,6 +59,8 @@ public sealed class SynItem
     public DateTimeOffset Received { get; init; }
     /// <summary>Provider identity that survives moves (models a MAPI search key). Null models plain IMAP.</summary>
     public string? StrongId { get; init; }
+    /// <summary>Models a headers-only item whose body the mail client has not downloaded yet.</summary>
+    public bool BodyPending { get; set; }
 }
 
 public sealed class SynFolder
@@ -234,6 +236,7 @@ public sealed class SyntheticSource(SyntheticStore store, SourceKind kind = Sour
         {
             store.CountFetch();
             var item = Find(folderId).Items.FirstOrDefault(i => i.Id == itemId);
+            if (item is { BodyPending: true }) throw new ItemNotReadyException("The message has only been downloaded as headers so far.");
             return Task.FromResult(item == null ? null : new FetchedMessage { Mime = new MemoryStream(item.Data, writable: false) });
         }
     }

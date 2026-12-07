@@ -156,6 +156,13 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         {
             Store.SetOpState(op.Id, op.State == OperationState.Uncertain ? OperationState.Uncertain : OperationState.Retryable, d.Message, nextAttempt: ctx.Now + d.Delay);
         }
+        catch (SourceSideException ex) when (ex.InnerException is ItemNotReadyException notReady)
+        {
+            // Waiting for the mail client to download the body is not an error and must not exhaust the retry budget.
+            Store.SetOpState(op.Id, OperationState.Retryable, "waiting for the full message to be downloaded at the source", nextAttempt: ctx.Now + TimeSpan.FromMinutes(5));
+            Store.RaiseIssue(IssueSeverity.Warning, "body-not-downloaded", "item:" + op.ItemId, notReady.Message,
+                "Open the message in the mail program, or set the account to download full items, so that the complete message is available. MailBridge tries again every few minutes.", op.ItemId, op.Id);
+        }
         catch (Exception ex)
         {
             var sourceSide = ex is SourceSideException;
@@ -428,6 +435,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             var b = Db.Insert("INSERT INTO binding(tracked_item_id,set_id,mapping_id,mailbox_id,path,uidvalidity,uid,ownership,state,verification,header_fp,content_fp,size,created_at,verified_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 item.Id, set.Id, mappingId, mailbox.Id, j.Path, (long)j.UidValidity, (long)uid, Ownership.Created, BindingState.Active, level, j.HeaderFp, j.ContentFp, j.Size, Store.Now, Store.Now);
             Store.AddEvidence(b, "created", evidence);
+            Store.ResolveIssues("body-not-downloaded", "item:" + item.Id);
             Db.Exec("UPDATE tracked_item SET content_fp=?, header_fp=IFNULL(header_fp,?) WHERE id=?", j.ContentFp, j.HeaderFp, item.Id);
             index.Put(folderRowId, uid, j.HeaderFp, item.MessageId, j.Size, j.InternalDate);
             Db.Exec("UPDATE operation SET binding_id=? WHERE id=?", b, op.Id);

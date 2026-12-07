@@ -99,6 +99,12 @@ public class ThrottledException(string message, TimeSpan? retryAfter = null) : E
     public TimeSpan? RetryAfter { get; } = retryAfter;
 }
 
+/// <summary>
+/// The item exists but its content is not available yet (headers-only download, cached-mode item still
+/// synchronising). Not a failure: the upload waits and is tried again without using up its retry budget.
+/// </summary>
+public class ItemNotReadyException(string message, Exception? inner = null) : Exception(message, inner);
+
 public class QuotaExceededException(string message) : Exception(message);
 
 /// <summary>This message can never be uploaded as it is (too large, malformed beyond repair).</summary>

@@ -171,7 +171,9 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
         var args = new FetchMimeArgs { StoreId = _storeId, StoreFile = _storeFile, Profile = _profile, FolderId = folderId, ItemId = itemId, OutFile = path };
         try
         {
-            var result = await _client.FetchMimeAsync(args, ct).ConfigureAwait(false);
+            FetchMimeResult? result;
+            try { result = await _client.FetchMimeAsync(args, ct).ConfigureAwait(false); }
+            catch (OutlookBodyNotAvailableException ex) { throw new ItemNotReadyException(ex.Message, ex); }
             if (result == null)
             {
                 TryDelete(path);
