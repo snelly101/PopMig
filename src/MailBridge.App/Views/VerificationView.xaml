@@ -1,0 +1,129 @@
+<UserControl x:Class="MailBridge.App.Views.VerificationView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
+             xmlns:v="clr-namespace:MailBridge.App.Views"
+             mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:VerificationViewModel}">
+    <Grid>
+        <!-- Verification and reports -->
+        <DockPanel Visibility="{Binding WizardOpen, Mode=OneWay, Converter={StaticResource NotBoolToVis}}">
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                <Button DockPanel.Dock="Right" Content="Cutover wizard…" Command="{Binding StartWizardCommand}" Style="{StaticResource PrimaryButton}" VerticalAlignment="Center" />
+                <TextBlock Text="Verification and Reports" Style="{StaticResource PageTitle}" />
+            </DockPanel>
+            <v:Banners DockPanel.Dock="Top" />
+
+            <!-- Run -->
+            <Border DockPanel.Dock="Top" Style="{StaticResource Card}" Margin="0,0,0,8" Padding="12,10">
+                <StackPanel>
+                    <WrapPanel>
+                        <TextBlock Text="Level" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+                        <ComboBox ItemsSource="{Binding Levels, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Level, Mode=TwoWay}" Width="120" Margin="0,0,14,4"
+                                  AutomationProperties.Name="Verification level" />
+                        <TextBlock Text="Scope" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+                        <ComboBox ItemsSource="{Binding ScopeSets, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding ScopeSetId, Mode=TwoWay}" Width="200" Margin="0,0,6,4"
+                                  AutomationProperties.Name="Replication set to verify" />
+                        <ComboBox ItemsSource="{Binding ScopeMappings, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding ScopeMappingId, Mode=TwoWay}" Width="260" Margin="0,0,14,4"
+                                  AutomationProperties.Name="Mapping to verify" />
+                        <Button Content="Run verification" Command="{Binding RunVerificationCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,8,4" />
+                        <Button Content="Queue confirmed missing…" Command="{Binding QueueMissingCommand}" IsEnabled="{Binding CanQueueMissing, Mode=OneWay}" Margin="0,0,0,4"
+                                ToolTip="After review: verifies again and queues the items still confirmed missing. Nothing is deleted or overwritten." />
+                    </WrapPanel>
+                    <TextBlock Text="{Binding LevelDescription, Mode=OneWay}" Style="{StaticResource Muted}" />
+                    <TextBlock Text="{Binding ReportSummary, Mode=OneWay}" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,6,0,0" AutomationProperties.LiveSetting="Polite" />
+                </StackPanel>
+            </Border>
+
+            <!-- Export -->
+            <Border DockPanel.Dock="Bottom" Style="{StaticResource Card}" Margin="0,8,0,0" Padding="12,10">
+                <StackPanel>
+                    <TextBlock Text="Reports" Style="{StaticResource SectionTitle}" />
+                    <WrapPanel>
+                        <TextBlock Text="Report" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+                        <ComboBox ItemsSource="{Binding Kinds, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding ExportKind, Mode=TwoWay}" Width="280" Margin="0,0,14,4"
+                                  AutomationProperties.Name="Report kind" />
+                        <TextBlock Text="Format" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+                        <ComboBox ItemsSource="{Binding Formats, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding ExportFormat, Mode=TwoWay}" Width="110" Margin="0,0,14,4"
+                                  AutomationProperties.Name="Report format" />
+                        <CheckBox Content="Full report (not redacted)" IsChecked="{Binding ExportFull, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,14,4" />
+                    </WrapPanel>
+                    <DockPanel Margin="0,2,0,0">
+                        <TextBlock DockPanel.Dock="Left" Text="Save in" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Content="Browse…" Command="{Binding BrowseExportFolderCommand}" Margin="6,0,0,0" />
+                            <Button Content="Export report" Command="{Binding ExportCommand}" Margin="6,0,0,0" Style="{StaticResource PrimaryButton}" />
+                            <Button Content="Open report folder" Command="{Binding OpenReportFolderCommand}" Margin="6,0,0,0" />
+                        </StackPanel>
+                        <TextBox Text="{Binding ExportFolder, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Folder for reports; empty uses the MailBridge report folder" />
+                    </DockPanel>
+                    <TextBlock Text="{Binding RedactionNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" />
+                </StackPanel>
+            </Border>
+
+            <!-- Evidence -->
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="3*" MinHeight="100" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" MinHeight="60" />
+                </Grid.RowDefinitions>
+                <DataGrid Grid.Row="0" Style="{StaticResource Table}" ItemsSource="{Binding Folders, Mode=OneWay}" SelectedItem="{Binding SelectedFolder, Mode=TwoWay}"
+                          FrozenColumnCount="2" AutomationProperties.Name="Verification evidence per folder">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="220" />
+                        <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="220" />
+                        <DataGridTemplateColumn Header="Result" Width="150" SortMemberPath="Result">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Result, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
+                                               Foreground="{Binding Clean, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Set" Binding="{Binding Set, Mode=OneWay}" Width="120" />
+                        <DataGridTextColumn Header="History" Binding="{Binding Scope, Mode=OneWay}" Width="130" />
+                        <DataGridTextColumn Header="Last full scan" Binding="{Binding LastScan, Mode=OneWay}" Width="130" />
+                        <DataGridTextColumn Header="At source" Binding="{Binding SourcePresent, Mode=OneWay}" Width="80" />
+                        <DataGridTextColumn Header="Migrated" Binding="{Binding Migrated, Mode=OneWay}" Width="80" />
+                        <DataGridTextColumn Header="Matched existing" Binding="{Binding MatchedExisting, Mode=OneWay}" Width="115" />
+                        <DataGridTextColumn Header="Missing" Binding="{Binding Missing, Mode=OneWay}" Width="70" />
+                        <DataGridTextColumn Header="Pending" Binding="{Binding Pending, Mode=OneWay}" Width="70" />
+                        <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay}" Width="65" />
+                        <DataGridTextColumn Header="Excluded" Binding="{Binding Excluded, Mode=OneWay}" Width="75" />
+                        <DataGridTextColumn Header="Unverified" Binding="{Binding Unverified, Mode=OneWay}" Width="85" />
+                        <DataGridTextColumn Header="Stale location" Binding="{Binding StaleLocation, Mode=OneWay}" Width="100" />
+                        <DataGridTextColumn Header="Changed at destination" Binding="{Binding DestinationChanged, Mode=OneWay}" Width="150" />
+                        <DataGridTextColumn Header="Extra (ours)" Binding="{Binding ExtraOwned, Mode=OneWay}" Width="90" />
+                        <DataGridTextColumn Header="Awaiting decision" Binding="{Binding AwaitingDecision, Mode=OneWay}" Width="120" />
+                        <DataGridTextColumn Header="Deep checked" Binding="{Binding DeepChecked, Mode=OneWay}" Width="100" />
+                        <DataGridTextColumn Header="Deep mismatch" Binding="{Binding DeepMismatch, Mode=OneWay}" Width="105" />
+                        <DataGridTextColumn Header="Size" Binding="{Binding Bytes, Mode=OneWay}" Width="80" />
+                    </DataGrid.Columns>
+                </DataGrid>
+                <TextBlock Grid.Row="1" Text="Discrepancies in the selected folder" Style="{StaticResource Muted}" Margin="0,8,0,4" />
+                <ListBox Grid.Row="2" ItemsSource="{Binding Discrepancies, Mode=OneWay}" AutomationProperties.Name="Discrepancies in the selected folder"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding Mode=OneWay}" TextWrapping="Wrap" />
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Grid>
+        </DockPanel>
+
+        <!-- Cutover wizard -->
+        <DockPanel Visibility="{Binding WizardOpen, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+            <TextBlock DockPanel.Dock="Top" Text="Cutover wizard" Style="{StaticResource PageTitle}" Margin="0,0,0,8" />
+            <ContentControl Content="{Binding Wizard, Mode=OneWay}" Focusable="False">
+                <ContentControl.ContentTemplate>
+                    <DataTemplate>
+                        <v:CutoverWizardView />
+                    </DataTemplate>
+                </ContentControl.ContentTemplate>
+            </ContentControl>
+        </DockPanel>
+    </Grid>
+</UserControl>

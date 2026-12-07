@@ -1,0 +1,195 @@
+<UserControl x:Class="MailBridge.App.Views.GuideView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
+             xmlns:v="clr-namespace:MailBridge.App.Views"
+             mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:GuideViewModel}">
+    <!-- First-launch guide. Every step hosts the same views and view models as the pages. -->
+    <DockPanel>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <Button DockPanel.Dock="Right" Content="Leave the guide" Command="{Binding SkipCommand}" VerticalAlignment="Center"
+                    ToolTip="Everything in the guide can also be done from the pages" />
+            <StackPanel>
+                <TextBlock Text="Set up MailBridge" Style="{StaticResource PageTitle}" />
+                <TextBlock Text="{Binding Current.Caption, Mode=OneWay}" Style="{StaticResource Muted}" />
+            </StackPanel>
+        </DockPanel>
+
+        <!-- Step strip -->
+        <ItemsControl DockPanel.Dock="Top" ItemsSource="{Binding Steps, Mode=OneWay}" Focusable="False" Margin="0,0,0,8" AutomationProperties.Name="Guide steps">
+            <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <WrapPanel />
+                </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
+            <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                    <Border x:Name="StepBorder" Padding="10,5" Margin="0,0,6,4" CornerRadius="4" BorderThickness="0,0,0,3" BorderBrush="Transparent" Background="{DynamicResource CardBackgroundBrush}">
+                        <TextBlock x:Name="StepText" Text="{Binding Caption, Mode=OneWay}" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    </Border>
+                    <DataTemplate.Triggers>
+                        <DataTrigger Binding="{Binding IsCurrent, Mode=OneWay}" Value="True">
+                            <Setter TargetName="StepBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                            <Setter TargetName="StepText" Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                            <Setter TargetName="StepText" Property="FontWeight" Value="SemiBold" />
+                        </DataTrigger>
+                    </DataTemplate.Triggers>
+                </DataTemplate>
+            </ItemsControl.ItemTemplate>
+        </ItemsControl>
+        <v:Banners DockPanel.Dock="Top" />
+
+        <!-- Navigation -->
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                <Button Content="Back" Command="{Binding BackCommand}" IsEnabled="{Binding CanBack, Mode=OneWay}" MinWidth="86" Margin="0,0,8,0" />
+                <Button Content="Next" Command="{Binding NextCommand}" MinWidth="96" Style="{StaticResource PrimaryButton}"
+                        Visibility="{Binding ShowNext, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+                <Button Content="Save and start migrating" Command="{Binding StartCommand}" Style="{StaticResource PrimaryButton}"
+                        Visibility="{Binding IsStart, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+            </StackPanel>
+            <TextBlock Text="{Binding NextBlocker, Mode=OneWay}" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,12,0" AutomationProperties.LiveSetting="Polite" />
+        </DockPanel>
+
+        <Grid>
+            <!-- 1 Customer details -->
+            <ScrollViewer Visibility="{Binding IsCustomer, Mode=OneWay, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto" Focusable="False">
+                <StackPanel>
+                    <Border Style="{StaticResource NoticeBanner}">
+                        <TextBlock Text="{Binding Welcome, Mode=OneWay}" Style="{StaticResource Body}" />
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="190" />
+                                <ColumnDefinition Width="*" MaxWidth="520" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.ColumnSpan="2" Text="These details are printed on reports. All are optional." Style="{StaticResource Muted}" Margin="0,0,0,8" />
+                            <TextBlock Grid.Row="1" Text="Customer" Style="{StaticResource FieldLabel}" />
+                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Customer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Customer" />
+                            <TextBlock Grid.Row="2" Text="Engineer" Style="{StaticResource FieldLabel}" />
+                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Engineer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Engineer" />
+                            <TextBlock Grid.Row="3" Text="Ticket or reference" Style="{StaticResource FieldLabel}" />
+                            <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding Reference, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Ticket or reference" />
+                            <TextBlock Grid.Row="4" Text="Notes" Style="{StaticResource FieldLabel}" VerticalAlignment="Top" Margin="0,8,12,0" />
+                            <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding Notes, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="54"
+                                     AutomationProperties.Name="Notes" />
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- 2 Sources, 3 Mailboxes: the pages themselves -->
+            <v:SourcesView DataContext="{Binding Sources, Mode=OneWay}" Visibility="{Binding DataContext.IsSources, Mode=OneWay, RelativeSource={RelativeSource AncestorType=v:GuideView}, Converter={StaticResource BoolToVis}}" />
+            <v:MailboxesView DataContext="{Binding Mailboxes, Mode=OneWay}" Visibility="{Binding DataContext.IsMailboxes, Mode=OneWay, RelativeSource={RelativeSource AncestorType=v:GuideView}, Converter={StaticResource BoolToVis}}" />
+
+            <!-- 4 Map folders -->
+            <ScrollViewer Visibility="{Binding IsMap, Mode=OneWay, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto" Focusable="False">
+                <StackPanel Margin="0,0,6,0">
+                    <v:Banners DataContext="{Binding Editor, Mode=OneWay}" />
+                    <v:FolderMapperView DataContext="{Binding Editor, Mode=OneWay}" />
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- 5 Behaviour -->
+            <ScrollViewer Visibility="{Binding IsBehaviour, Mode=OneWay, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto" Focusable="False">
+                <StackPanel Margin="0,0,6,0">
+                    <v:SetBehaviourView DataContext="{Binding Editor, Mode=OneWay}" />
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="History for every mapping" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Text="Applied to all mappings when you choose Next. Individual mappings can be changed afterwards under Folder Mappings." Style="{StaticResource Muted}" Margin="0,0,0,6" />
+                            <StackPanel DataContext="{Binding Editor.Defaults, Mode=OneWay}">
+                                <WrapPanel>
+                                    <TextBlock Text="History" Style="{StaticResource FieldLabel}" />
+                                    <ComboBox ItemsSource="{Binding DataContext.Editor.HistoryOptions, Mode=OneWay, RelativeSource={RelativeSource AncestorType=v:GuideView}}"
+                                              DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding History, Mode=TwoWay}" Width="170" Margin="0,0,18,4"
+                                              AutomationProperties.Name="History mode" />
+                                    <CheckBox Content="Keep monitoring afterwards" IsChecked="{Binding Monitor, Mode=TwoWay}" IsEnabled="{Binding MonitorApplies, Mode=OneWay}" Margin="0,0,18,4" VerticalAlignment="Center" />
+                                    <TextBlock Text="Duplicates" Style="{StaticResource FieldLabel}" />
+                                    <ComboBox ItemsSource="{Binding DataContext.Editor.DuplicateOptions, Mode=OneWay, RelativeSource={RelativeSource AncestorType=v:GuideView}}"
+                                              DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Duplicates, Mode=TwoWay}" Width="230" Margin="0,0,0,4"
+                                              AutomationProperties.Name="Duplicate policy" />
+                                </WrapPanel>
+                                <WrapPanel Margin="0,6,0,0">
+                                    <TextBlock Text="Date range presets" Style="{StaticResource FieldLabel}" />
+                                    <Button Content="Last 7 days" Command="{Binding PresetCommand}" CommandParameter="7" Margin="0,0,6,4" />
+                                    <Button Content="Last 30 days" Command="{Binding PresetCommand}" CommandParameter="30" Margin="0,0,6,4" />
+                                    <Button Content="Last 90 days" Command="{Binding PresetCommand}" CommandParameter="90" Margin="0,0,6,4" />
+                                    <Button Content="Last 12 months" Command="{Binding PresetCommand}" CommandParameter="12m" Margin="0,0,0,4" />
+                                </WrapPanel>
+                                <WrapPanel Margin="0,2,0,0" Visibility="{Binding IsDateRange, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                                    <TextBlock Text="From" Style="{StaticResource FieldLabel}" />
+                                    <DatePicker SelectedDate="{Binding RangeFrom, Mode=TwoWay}" Margin="0,0,18,4" AutomationProperties.Name="Range from, inclusive" />
+                                    <TextBlock Text="To" Style="{StaticResource FieldLabel}" />
+                                    <DatePicker SelectedDate="{Binding RangeTo, Mode=TwoWay}" Margin="0,0,18,4" AutomationProperties.Name="Range to, inclusive; empty means no end" />
+                                    <TextBlock Text="Time zone" Style="{StaticResource FieldLabel}" />
+                                    <ComboBox ItemsSource="{Binding DataContext.Editor.TimeZones, Mode=OneWay, RelativeSource={RelativeSource AncestorType=v:GuideView}}"
+                                              DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding TimeZoneId, Mode=TwoWay}" Width="320" Margin="0,0,0,4"
+                                              AutomationProperties.Name="Time zone for the date range" />
+                                </WrapPanel>
+                            </StackPanel>
+                            <TextBlock Text="{Binding Editor.NewMailOnlyHelpText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- 6 Preflight -->
+            <ScrollViewer Visibility="{Binding IsPreflight, Mode=OneWay, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto" Focusable="False">
+                <StackPanel Margin="0,0,6,0">
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <DockPanel>
+                                <Button DockPanel.Dock="Right" Content="Run preflight" Command="{Binding RunPreflightCommand}" Style="{StaticResource PrimaryButton}" VerticalAlignment="Top" />
+                                <TextBlock Text="Preflight" Style="{StaticResource SectionTitle}" />
+                            </DockPanel>
+                            <TextBlock Text="Tests every account now, validates the mappings and estimates the volume. Nothing is copied yet." Style="{StaticResource Muted}" />
+                            <TextBlock Text="{Binding PreflightSummary, Mode=OneWay}" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,6,0,6" AutomationProperties.LiveSetting="Polite" />
+                            <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Tests, Mode=OneWay}" MaxHeight="200" AutomationProperties.Name="Connection test results"
+                                      Visibility="{Binding Tests.Count, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="Account" Binding="{Binding Account, Mode=OneWay}" Width="1.4*" />
+                                    <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="*" />
+                                    <DataGridTemplateColumn Header="Result" Width="100" SortMemberPath="Result">
+                                        <DataGridTemplateColumn.CellTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding Result, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
+                                                           Foreground="{Binding Ok, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
+                                            </DataTemplate>
+                                        </DataGridTemplateColumn.CellTemplate>
+                                    </DataGridTemplateColumn>
+                                    <DataGridTextColumn Header="Message" Binding="{Binding Message, Mode=OneWay}" Width="3*" ElementStyle="{StaticResource WrapCell}" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </StackPanel>
+                    </Border>
+                    <v:SetReviewView DataContext="{Binding Editor, Mode=OneWay}" />
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- 7 Start -->
+            <ScrollViewer Visibility="{Binding IsStart, Mode=OneWay, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto" Focusable="False">
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="Ready to start" Style="{StaticResource SectionTitle}" />
+                        <TextBlock Text="{Binding PreflightSummary, Mode=OneWay}" Style="{StaticResource Body}" />
+                        <TextBlock Text="{Binding Editor.ValidationSummary, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,6,0,0" />
+                        <TextBlock Text="{Binding Editor.EstimatedVolume, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,6,0,0" />
+                        <TextBlock Text="'Save and start migrating' saves the replication set and starts copying. New mail is always handled before history. You can pause at any time from the Dashboard or the tray icon; closing the window keeps MailBridge running in the notification area."
+                                   Style="{StaticResource Muted}" Margin="0,10,0,0" />
+                    </StackPanel>
+                </Border>
+            </ScrollViewer>
+        </Grid>
+    </DockPanel>
+</UserControl>

@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>MailBridge.UI</AssemblyName>
+    <RootNamespace>MailBridge.App</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('..\..\installer\assets\app.ico')">..\..\installer\assets\app.ico</ApplicationIcon>
+    <!-- WPF0001: the in-box Fluent theme switch (Application.ThemeMode) is still flagged as experimental. -->
+    <NoWarn>$(NoWarn);WPF0001;WFO0003</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- WinForms is referenced for the notification-area icon only; its namespaces are not imported globally. -->
+    <Using Include="System.IO" />
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\installer\assets\app.ico')">
+    <Resource Include="..\..\installer\assets\app.ico" Link="app.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MailBridge.App.ViewModels\MailBridge.App.ViewModels.csproj" />
+    <ProjectReference Include="..\MailBridge.Hosting\MailBridge.Hosting.csproj" />
+  </ItemGroup>
+</Project>

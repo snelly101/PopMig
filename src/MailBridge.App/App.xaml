@@ -1,0 +1,10 @@
+<Application x:Class="MailBridge.App.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             ShutdownMode="OnExplicitShutdown">
+    <!--
+        Resources are merged in code at start-up (App.xaml.cs): first the in-box Fluent control theme is
+        selected, then the brand colours and Themes/Styles.xaml are added, so the theme can be switched
+        between Light, Dark and System at run time.
+    -->
+</Application>

@@ -1,0 +1,185 @@
+<UserControl x:Class="MailBridge.App.Views.SourcesView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
+             xmlns:v="clr-namespace:MailBridge.App.Views"
+             mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:SourcesViewModel}">
+    <DockPanel>
+        <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <TextBlock Text="Source Accounts" Style="{StaticResource PageTitle}" />
+            <TextBlock Text="{Binding ReadOnlyNote, Mode=OneWay}" Style="{StaticResource Muted}" />
+        </StackPanel>
+        <v:Banners DockPanel.Dock="Top" />
+
+        <Grid>
+            <!-- List -->
+            <DockPanel Visibility="{Binding IsEditing, Mode=OneWay, Converter={StaticResource NotBoolToVis}}">
+                <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+                    <Button Content="Add _Outlook…" Command="{Binding AddOutlookCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,6,4"
+                            ToolTip="Add a store from the Classic Outlook profile of this Windows user" />
+                    <Button Content="Add _IMAP…" Command="{Binding AddImapCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                    <Button Content="Add POP_3…" Command="{Binding AddPop3Command}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                    <Button Content="Add PST fi_le…" Command="{Binding AddPstCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4" />
+                    <Button Content="Edit…" Command="{Binding EditCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                    <Button Content="Enable / disable" Command="{Binding ToggleEnabledCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                    <Button Content="Test _connection" Command="{Binding TestCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                    <Button Content="Remove…" Command="{Binding RemoveCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                            ToolTip="Removes the account from MailBridge only. Refused while folder mappings use it." />
+                </WrapPanel>
+
+                <!-- Selected account: test result, warnings, password replacement -->
+                <Border DockPanel.Dock="Bottom" Style="{StaticResource Card}" Margin="0,8,0,0"
+                        Visibility="{Binding HasSelection, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                    <StackPanel>
+                        <TextBlock Text="{Binding Selected.Name, Mode=OneWay}" Style="{StaticResource SectionTitle}" />
+                        <Border Style="{StaticResource NoticeBanner}" Visibility="{Binding TestResult, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                            <TextBlock Text="{Binding TestResult, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Polite" />
+                        </Border>
+                        <Border Style="{StaticResource WarnBanner}" Visibility="{Binding Selected.Warnings, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                            <TextBlock Text="{Binding Selected.Warnings, Mode=OneWay}" Style="{StaticResource Body}" />
+                        </Border>
+                        <TextBlock Text="{Binding Selected.LastError, Mode=OneWay, StringFormat='Last error: {0}'}" Style="{StaticResource Body}" Foreground="{DynamicResource ErrorBrush}"
+                                   Visibility="{Binding Selected.LastError, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" Margin="0,0,0,6" />
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="Password:" Style="{StaticResource FieldLabel}" />
+                            <TextBlock Text="{Binding Selected.PasswordState, Mode=OneWay}" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" />
+                            <PasswordBox x:Name="ReplacePassword" Width="220" Margin="12,0,6,0" AutomationProperties.Name="New password for the selected account"
+                                         ToolTip="Type a new password to replace the stored one. The stored password can never be shown." />
+                            <Button Content="Replace pass_word" Click="OnReplacePassword" />
+                        </StackPanel>
+                        <TextBlock Text="Passwords are write-only: they are stored protected for your Windows account, never displayed, logged or exported."
+                                   Style="{StaticResource Muted}" Margin="0,6,0,0" />
+                    </StackPanel>
+                </Border>
+
+                <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" SelectedItem="{Binding Selected, Mode=TwoWay}"
+                          AutomationProperties.Name="Source accounts">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Name" Binding="{Binding Name, Mode=OneWay}" Width="1.6*" />
+                        <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="*" />
+                        <DataGridTextColumn Header="Address" Binding="{Binding Address, Mode=OneWay}" Width="1.6*" />
+                        <DataGridTemplateColumn Header="State" Width="1.2*" SortMemberPath="State">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding State, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
+                                               Foreground="{Binding StateKey, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="1.1*" />
+                        <DataGridTextColumn Header="Last error" Binding="{Binding LastError, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
+                        <DataGridTextColumn Header="Mappings" Binding="{Binding MappingCount, Mode=OneWay}" Width="80" />
+                        <DataGridTextColumn Header="Warnings" Binding="{Binding Warnings, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </DockPanel>
+
+            <!-- Add / edit form -->
+            <Border Style="{StaticResource Card}" Visibility="{Binding IsEditing, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">
+                    <StackPanel DataContext="{Binding Editor, Mode=OneWay}" MaxWidth="760" HorizontalAlignment="Left">
+                        <TextBlock Text="{Binding Heading, Mode=OneWay}" Style="{StaticResource SectionTitle}" FontSize="17" />
+                        <Border Style="{StaticResource ErrorBanner}" Visibility="{Binding Error, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                            <TextBlock Text="{Binding Error, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Assertive" />
+                        </Border>
+
+                        <!-- Outlook: choose one of the stores found on this computer -->
+                        <StackPanel Visibility="{Binding ChooseOutlookStore, Mode=OneWay, Converter={StaticResource BoolToVis}}" Margin="0,0,0,10">
+                            <TextBlock Text="Stores found in the Classic Outlook profile" Style="{StaticResource FieldLabel}" Margin="0,0,0,4" />
+                            <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Stores, Mode=OneWay}" SelectedItem="{Binding SelectedStore, Mode=TwoWay}"
+                                      MaxHeight="220" AutomationProperties.Name="Outlook stores found">
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="Store" Binding="{Binding Name, Mode=OneWay}" Width="1.5*" />
+                                    <DataGridTextColumn Header="Address" Binding="{Binding Address, Mode=OneWay}" Width="1.5*" />
+                                    <DataGridTextColumn Header="Detail" Binding="{Binding Detail, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
+                                    <DataGridTextColumn Header="Warnings" Binding="{Binding Warnings, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </StackPanel>
+                        <TextBlock Text="{Binding OutlookDetail, Mode=OneWay, StringFormat='Outlook store: {0}'}" Style="{StaticResource Muted}" Margin="0,0,0,8"
+                                   Visibility="{Binding OutlookDetail, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="200" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="Friendly name" Style="{StaticResource FieldLabel}" />
+                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Friendly name" />
+                            <TextBlock Grid.Row="1" Text="Mail address" Style="{StaticResource FieldLabel}" />
+                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Address, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Mail address of the source account" />
+                        </Grid>
+
+                        <!-- IMAP / POP3 -->
+                        <Grid Visibility="{Binding IsNetwork, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="200" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Text="Mail server (host)" Style="{StaticResource FieldLabel}" />
+                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Host, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Mail server host name" />
+                            <TextBlock Grid.Row="1" Text="Security" Style="{StaticResource FieldLabel}" />
+                            <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Margin="0,3">
+                                <ComboBox ItemsSource="{Binding SecurityOptions, Mode=OneWay}" SelectedItem="{Binding Security, Mode=TwoWay}" Width="140"
+                                          AutomationProperties.Name="Connection security, TLS or STARTTLS" />
+                                <TextBlock Text="Port" Style="{StaticResource FieldLabel}" Margin="16,0,8,0" />
+                                <TextBox Text="{Binding Port, UpdateSourceTrigger=PropertyChanged}" Width="80" AutomationProperties.Name="Port" />
+                            </StackPanel>
+                            <TextBlock Grid.Row="2" Grid.Column="1" Text="Only encrypted connections are supported: TLS (implicit) or STARTTLS. There is no unencrypted option."
+                                       Style="{StaticResource Muted}" Margin="0,0,0,4" />
+                            <TextBlock Grid.Row="3" Text="User name" Style="{StaticResource FieldLabel}" />
+                            <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding User, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="User name for the mail server" />
+                            <TextBlock Grid.Row="4" Text="Password" Style="{StaticResource FieldLabel}" />
+                            <PasswordBox Grid.Row="4" Grid.Column="1" x:Name="EditorPassword" Margin="0,3" AutomationProperties.Name="Password, write-only" />
+                            <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding PasswordHint, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,0,0,4" />
+                            <CheckBox Grid.Row="6" Grid.Column="1" Content="Check certificate revocation" IsChecked="{Binding CheckRevocation, Mode=TwoWay}" Margin="0,3"
+                                      ToolTip="Refuse the server certificate when it has been revoked. Leave on unless the customer's network blocks revocation checks." />
+                        </Grid>
+                        <Border Style="{StaticResource WarnBanner}" Margin="0,8,0,0" Visibility="{Binding Pop3Limitations, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                            <TextBlock Text="{Binding Pop3Limitations, Mode=OneWay}" Style="{StaticResource Body}" />
+                        </Border>
+                        <Border Style="{StaticResource WarnBanner}" Margin="0,8,0,0" Visibility="{Binding Warnings, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                            <TextBlock Text="{Binding Warnings, Mode=OneWay}" Style="{StaticResource Body}" />
+                        </Border>
+
+                        <!-- PST -->
+                        <Grid Visibility="{Binding IsPst, Mode=OneWay, Converter={StaticResource BoolToVis}}" Margin="0,3">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="200" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="PST file" Style="{StaticResource FieldLabel}" />
+                            <TextBox Grid.Column="1" Text="{Binding PstPath, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Path of the PST file" />
+                            <Button Grid.Column="2" Content="_Browse…" Margin="6,0,0,0"
+                                    Command="{Binding DataContext.BrowsePstCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" />
+                        </Grid>
+
+                        <CheckBox Content="Enabled (read this account)" IsChecked="{Binding Enabled, Mode=TwoWay}" Margin="200,8,0,0" />
+
+                        <StackPanel Orientation="Horizontal" Margin="200,16,0,0">
+                            <Button Content="Save" IsDefault="True" Click="OnSave" Style="{StaticResource PrimaryButton}" MinWidth="96" />
+                            <Button Content="Cancel" IsCancel="True" Margin="8,0,0,0" MinWidth="86"
+                                    Command="{Binding DataContext.CancelEditCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+        </Grid>
+    </DockPanel>
+</UserControl>

@@ -1,0 +1,27 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=System.Runtime">
+    <!-- SnelsonServer MailBridge brand colours (dark theme). The dark navy sidebar and electric blue accent are the same in both themes. -->
+    <sys:String x:Key="BrandThemeName">Dark</sys:String>
+    <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#0B1F3A" />
+    <SolidColorBrush x:Key="SidebarForegroundBrush" Color="#E3EAF6" />
+    <SolidColorBrush x:Key="SidebarMutedBrush" Color="#9DB0CC" />
+    <SolidColorBrush x:Key="SidebarHoverBrush" Color="#16305A" />
+    <SolidColorBrush x:Key="AccentBrush" Color="#1E6BFF" />
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="#3D82FF" />
+    <SolidColorBrush x:Key="AccentPressedBrush" Color="#1857D6" />
+    <SolidColorBrush x:Key="AccentForegroundBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="AppBackgroundBrush" Color="#0E1420" />
+    <SolidColorBrush x:Key="CardBackgroundBrush" Color="#172132" />
+    <SolidColorBrush x:Key="CardBorderBrush" Color="#2A3850" />
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#E8EDF5" />
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#A7B4C8" />
+    <SolidColorBrush x:Key="OkBrush" Color="#4CC38A" />
+    <SolidColorBrush x:Key="WarnBrush" Color="#E3B341" />
+    <SolidColorBrush x:Key="ErrorBrush" Color="#FF7B72" />
+    <SolidColorBrush x:Key="NoticeBackgroundBrush" Color="#13294B" />
+    <SolidColorBrush x:Key="ErrorBackgroundBrush" Color="#3B1A1A" />
+    <SolidColorBrush x:Key="WarnBackgroundBrush" Color="#3A2F10" />
+    <SolidColorBrush x:Key="OkBackgroundBrush" Color="#12301F" />
+    <SolidColorBrush x:Key="HeaderBackgroundBrush" Color="#131C2B" />
+</ResourceDictionary>
