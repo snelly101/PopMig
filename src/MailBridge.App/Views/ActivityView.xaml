@@ -1,0 +1,40 @@
+<UserControl x:Class="MailBridge.App.Views.ActivityView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
+             xmlns:v="clr-namespace:MailBridge.App.Views"
+             mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:ActivityViewModel}">
+    <DockPanel>
+        <TextBlock DockPanel.Dock="Top" Text="Live Activity" Style="{StaticResource PageTitle}" Margin="0,0,0,8" />
+        <v:Banners DockPanel.Dock="Top" />
+        <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+            <TextBlock Text="Period" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+            <ComboBox ItemsSource="{Binding Ranges, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding RangeMinutes, Mode=TwoWay}"
+                      Width="150" Margin="0,0,14,4" AutomationProperties.Name="Period" />
+            <TextBlock Text="Account" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+            <ComboBox ItemsSource="{Binding Accounts, Mode=OneWay}" SelectedItem="{Binding Account, Mode=TwoWay}" Width="190" Margin="0,0,14,4" AutomationProperties.Name="Account filter" />
+            <TextBlock Text="Action" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+            <ComboBox ItemsSource="{Binding Actions, Mode=OneWay}" SelectedItem="{Binding Action, Mode=TwoWay}" Width="160" Margin="0,0,14,4" AutomationProperties.Name="Action filter" />
+            <TextBlock Text="Outcome" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
+            <ComboBox ItemsSource="{Binding Outcomes, Mode=OneWay}" SelectedItem="{Binding Outcome, Mode=TwoWay}" Width="140" Margin="0,0,14,4" AutomationProperties.Name="Outcome filter" />
+            <Button Content="Clear filters" Command="{Binding ClearFiltersCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,0,4" />
+        </WrapPanel>
+        <TextBlock DockPanel.Dock="Bottom" Text="{Binding SubjectNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" />
+        <TextBlock DockPanel.Dock="Bottom" Text="{Binding Summary, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" />
+        <DataGrid x:Name="ActivityGrid" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" AutomationProperties.Name="Activity">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Time" Binding="{Binding At, Mode=OneWay}" Width="150" />
+                <DataGridTextColumn Header="Account" Binding="{Binding Account, Mode=OneWay}" Width="1.2*" />
+                <DataGridTextColumn Header="Folder" Binding="{Binding Folder, Mode=OneWay}" Width="1.6*" />
+                <DataGridTextColumn Header="Action" Binding="{Binding Action, Mode=OneWay}" Width="120" />
+                <DataGridTextColumn Header="Outcome" Binding="{Binding Outcome, Mode=OneWay}" Width="100" />
+                <DataGridTextColumn Header="Duration" Binding="{Binding Duration, Mode=OneWay}" Width="80" />
+                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="80" />
+                <DataGridTextColumn x:Name="SubjectColumn" Header="Subject" Binding="{Binding Subject, Mode=OneWay}" Width="1.6*" />
+                <DataGridTextColumn Header="Detail" Binding="{Binding Detail, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
+            </DataGrid.Columns>
+        </DataGrid>
+    </DockPanel>
+</UserControl>

@@ -330,8 +330,9 @@ public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, S
         OperationState? state = q.State != null && Enum.TryParse<OperationState>(q.State, true, out var s) ? s : null;
         OperationKind? kind = q.Kind != null && Enum.TryParse<OperationKind>(q.Kind, true, out var k) ? k : null;
         // "active" = everything not finished; the default view of the queue.
-        var where = "(? IS NULL OR o.state=?) AND (? IS NULL OR o.kind=?) AND (? IS NULL OR o.set_id=?)" + (q.State == "active" ? " AND o.state NOT IN (3,7)" : "");
-        object?[] args = [state, state, kind, kind, q.SetId, q.SetId];
+        Lane? lane = q.Lane != null && Enum.TryParse<Lane>(q.Lane, true, out var l) ? l : null;
+        var where = "(? IS NULL OR o.state=?) AND (? IS NULL OR o.kind=?) AND (? IS NULL OR o.set_id=?) AND (? IS NULL OR o.lane=?)" + (q.State == "active" ? " AND o.state NOT IN (3,7)" : "");
+        object?[] args = [state, state, kind, kind, q.SetId, q.SetId, lane, lane];
         var total = Store.Db.Scalar<long>($"SELECT COUNT(*) FROM operation o WHERE {where}", args);
         var showSubjects = Store.Settings.LogSubjects;
         var rows = Store.Db.Query($"""

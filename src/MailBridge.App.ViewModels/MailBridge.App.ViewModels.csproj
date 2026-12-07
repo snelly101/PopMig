@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>MailBridge.App.ViewModels</RootNamespace>
+    <NoWarn>$(NoWarn);MVVMTK0045</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" />
+    <ProjectReference Include="..\MailBridge.Ipc\MailBridge.Ipc.csproj" />
+    <ProjectReference Include="..\MailBridge.Auth\MailBridge.Auth.csproj" />
+  </ItemGroup>
+</Project>

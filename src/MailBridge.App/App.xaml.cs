@@ -1,0 +1,142 @@
+using System.Windows;
+using System.Windows.Threading;
+using MailBridge.App.Services;
+using MailBridge.App.ViewModels;
+using MailBridge.Hosting;
+using MailBridge.Ipc;
+
+namespace MailBridge.App;
+
+/// <summary>
+/// MailBridge.UI.exe. One instance per Windows user. Started at sign-in with --startup (minimised to the
+/// notification area) or from the Start menu. It makes sure the per-user agent is running and shows only
+/// what the agent reports; it never opens the state database itself.
+/// </summary>
+public partial class App : Application
+{
+    private Mutex? _single;
+    private EventWaitHandle? _activate;
+    private RegisteredWaitHandle? _activateWait;
+    private TrayIcon? _tray;
+    private MainWindow? _window;
+    private ShellViewModel? _shell;
+    private DispatcherTimer? _timer;
+    private AgentGateway? _gateway;
+    private AppPaths _paths = null!;
+    private bool _exiting;
+
+    private sealed class DeferredNotifier : INotifier
+    {
+        public INotifier? Target { get; set; }
+        public void Notify(string title, string message, NotificationKind kind) => Target?.Notify(title, message, kind);
+    }
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        var startup = e.Args.Any(a => a.Equals("--startup", StringComparison.OrdinalIgnoreCase));
+        _paths = new AppPaths();
+
+        // Single instance per user: a second launch asks the first to show its window and exits.
+        var key = AppPaths.UserKey();
+        _single = new Mutex(true, "SnelsonServer.MailBridge.UI." + key, out var first);
+        _activate = new EventWaitHandle(false, EventResetMode.AutoReset, "SnelsonServer.MailBridge.UI.Activate." + key);
+        if (!first)
+        {
+            if (!startup) _activate.Set();
+            _single.Dispose();
+            _single = null;
+            Shutdown(0);
+            return;
+        }
+
+        var uiState = new FileUiStateStore(Path.Combine(_paths.UserData, "ui-state.json"));
+        // The installation starts MailBridge for every user at sign-in. For a user who has never configured it,
+        // or who switched "start at sign-in" off, that start ends here without doing anything.
+        if (startup && (!File.Exists(_paths.Database) || !uiState.Load().StartAtSignIn))
+        {
+            Shutdown(0);
+            return;
+        }
+
+        DispatcherUnhandledException += OnUnhandledException;
+
+        var theme = new ThemeService();
+        theme.Apply("System");
+        Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/Themes/Styles.xaml") });
+
+        var notifier = new DeferredNotifier();
+        _gateway = new AgentGateway(ct => AgentClient.ConnectAsync(2000, null, ct), new ProcessAgentLauncher(Path.Combine(AppContext.BaseDirectory, "MailBridge.Agent.exe")));
+        var services = new AppServices(_gateway, new DialogService(() => _window), new FilePicker(() => _window), new SignInService(_paths, () => _window),
+            new SystemClock(), new ShellService(), notifier, theme, uiState);
+        _shell = new ShellViewModel(services);
+        _window = new MainWindow(_shell, HideToTray);
+        MainWindow = _window;
+        _tray = new TrayIcon(_shell, ShowWindow, page => { ShowWindow(); _ = _shell.NavigateAsync(page); }, ExitAsync);
+        notifier.Target = _tray;
+
+        _activateWait = ThreadPool.RegisterWaitForSingleObject(_activate, (_, _) => Dispatcher.BeginInvoke(ShowWindow), null, Timeout.Infinite, executeOnlyOnce: false);
+        if (!startup) ShowWindow();
+
+        _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _timer.Tick += async (_, _) =>
+        {
+            if (_shell != null && !_exiting) await _shell.TickAsync(_window is { IsVisible: true, WindowState: not WindowState.Minimized });
+        };
+        await _shell.InitialiseAsync();
+        _timer.Start();
+    }
+
+    private void ShowWindow()
+    {
+        if (_window == null) return;
+        _window.Show();
+        if (_window.WindowState == WindowState.Minimized) _window.WindowState = WindowState.Normal;
+        _window.Activate();
+    }
+
+    /// <summary>Closing the window keeps MailBridge running in the notification area; the engineer is told once.</summary>
+    private void HideToTray()
+    {
+        _window?.Hide();
+        if (_shell != null && _shell.ShouldShowCloseNotice())
+            _tray?.Notify(ShellViewModel.ProductName, ShellViewModel.CloseNotice, NotificationKind.Info);
+    }
+
+    /// <summary>Exit from the notification-area menu: confirm, stop the agent, then leave.</summary>
+    private async Task ExitAsync()
+    {
+        if (_shell == null || _exiting) return;
+        if (!await _shell.ConfirmExitAsync()) return;
+        _exiting = true;
+        _timer?.Stop();
+        _window?.AllowClose();
+        _window?.Close();
+        Shutdown(0);
+    }
+
+    private void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        // Type, message and stack only: view models never hold passwords or tokens, so none can end up here.
+        try
+        {
+            Directory.CreateDirectory(_paths.Logs);
+            File.AppendAllText(Path.Combine(_paths.Logs, "ui-errors.log"), $"{DateTimeOffset.Now:u} {e.Exception.GetType().FullName}: {e.Exception.Message}{Environment.NewLine}{e.Exception.StackTrace}{Environment.NewLine}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        MessageBox.Show("MailBridge's window met an unexpected problem and may not show everything correctly. Migration in the background is not affected.\n\n" +
+                        e.Exception.Message + "\n\nDetails were written to ui-errors.log in the log folder.",
+            ShellViewModel.ProductName, MessageBoxButton.OK, MessageBoxImage.Warning);
+        e.Handled = true;
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _activateWait?.Unregister(null);
+        _tray?.Dispose();
+        _activate?.Dispose();
+        if (_single != null) { try { _single.ReleaseMutex(); } catch (ApplicationException) { } _single.Dispose(); }
+        if (_gateway != null) _ = _gateway.DisposeAsync();
+        base.OnExit(e);
+    }
+}

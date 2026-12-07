@@ -49,7 +49,8 @@ public sealed record ValidateArgs(ReplicationSet Set, IReadOnlyList<Mapping> Map
 public sealed record ValidateResult(IReadOnlyList<MappingFinding> Findings, IReadOnlyList<PreviewRow> Preview, bool CanSave);
 public sealed record SaveSetArgs(ReplicationSet Set, IReadOnlyList<Mapping> Mappings, string Reason, bool AcknowledgeWarnings = false);
 
-public sealed record QueueArgs(string? State = null, string? SetId = null, string? Kind = null, int Limit = 200, int Offset = 0);
+/// <summary>State: an OperationState name or "active" (not finished). Kind: an OperationKind name. Lane: a Lane name (Live, Move, Historical, Verification).</summary>
+public sealed record QueueArgs(string? State = null, string? SetId = null, string? Kind = null, int Limit = 200, int Offset = 0, string? Lane = null);
 public sealed record OperationView(long Id, string Kind, string State, string Lane, string SetId, string Source, string SourceFolder, string Mailbox, string? FromPath, string? ToPath,
     long? Size, int Attempts, DateTimeOffset Created, DateTimeOffset Updated, DateTimeOffset? NextAttempt, string? Reason, string? ErrorClass, string? Error, string? Subject, long? ApprovalId);
 public sealed record QueuePage(IReadOnlyList<OperationView> Items, long Total);

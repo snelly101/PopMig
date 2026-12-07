@@ -1,0 +1,61 @@
+<UserControl x:Class="MailBridge.App.Views.SetBehaviourView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
+             mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:SetEditorViewModel}">
+    <!-- Name, policy and change switches of a replication set. DataContext: SetEditorViewModel. -->
+    <Border Style="{StaticResource Card}">
+        <StackPanel>
+            <TextBlock Text="Replication set" Style="{StaticResource SectionTitle}" />
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="170" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock Grid.Row="0" Text="Name" Style="{StaticResource FieldLabel}" />
+                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" MaxWidth="420" HorizontalAlignment="Left" MinWidth="320" Margin="0,3"
+                         AutomationProperties.Name="Name of the replication set" />
+                <TextBlock Grid.Row="1" Text="Policy" Style="{StaticResource FieldLabel}" />
+                <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding PolicyOptions, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value"
+                          SelectedValue="{Binding Policy, Mode=TwoWay}" Width="320" HorizontalAlignment="Left" Margin="0,3" AutomationProperties.Name="Replication policy" />
+                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding PolicyDescription, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,0,0,6" />
+            </Grid>
+            <Border Style="{StaticResource WarnBanner}" Visibility="{Binding IsFullMirror, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                <StackPanel>
+                    <TextBlock Text="Full Mirror — read before continuing" FontWeight="SemiBold" Style="{StaticResource Body}" />
+                    <TextBlock Text="{Binding FullMirrorWarningText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,4,0,0" AutomationProperties.LiveSetting="Assertive" />
+                </StackPanel>
+            </Border>
+
+            <TextBlock Text="Changes to follow after the first copy" Style="{StaticResource Muted}" Margin="0,6,0,4" />
+            <WrapPanel>
+                <CheckBox Content="Item moves" IsChecked="{Binding ItemMoves, Mode=TwoWay}" Margin="0,0,18,4" ToolTip="Follow messages moved between mapped folders (Mirror Moves and Full Mirror)" />
+                <CheckBox Content="Folder renames" IsChecked="{Binding FolderRenames, Mode=TwoWay}" Margin="0,0,18,4" ToolTip="Rename the destination folder when the source folder is renamed; larger restructures need approval" />
+                <CheckBox Content="Read state" IsChecked="{Binding ReadState, Mode=TwoWay}" Margin="0,0,18,4" />
+                <CheckBox Content="Flags" IsChecked="{Binding Flags, Mode=TwoWay}" Margin="0,0,18,4" />
+                <CheckBox Content="Categories" IsChecked="{Binding Categories, Mode=TwoWay}" Margin="0,0,18,4" />
+                <CheckBox Content="Deletion handling (Full Mirror only, soft delete after approval)" IsChecked="{Binding DeletionHandling, Mode=TwoWay}"
+                          IsEnabled="{Binding IsFullMirror, Mode=OneWay}" Margin="0,0,18,4"
+                          ToolTip="Off by default. When on, deletions at the source are proposed as batches that move MailBridge's own copies to Deleted Items, only after you approve each batch." />
+            </WrapPanel>
+
+            <Expander Header="Advanced" Margin="0,6,0,0">
+                <WrapPanel Margin="0,6,0,0">
+                    <TextBlock Text="Settle time before acting on a change (seconds)" Style="{StaticResource FieldLabel}" />
+                    <TextBox Text="{Binding SettlementSeconds, Mode=TwoWay}" Width="70" Margin="0,0,18,4" AutomationProperties.Name="Settlement seconds" />
+                    <TextBlock Text="Moves in one pass that need approval" Style="{StaticResource FieldLabel}" />
+                    <TextBox Text="{Binding BulkChangeThreshold, Mode=TwoWay}" Width="70" Margin="0,0,18,4" AutomationProperties.Name="Bulk change threshold" />
+                    <TextBlock Text="Soft-delete grace period (hours)" Style="{StaticResource FieldLabel}" />
+                    <TextBox Text="{Binding SoftDeleteGraceHours, Mode=TwoWay}" Width="70" Margin="0,0,0,4" AutomationProperties.Name="Soft delete grace hours" />
+                </WrapPanel>
+            </Expander>
+        </StackPanel>
+    </Border>
+</UserControl>

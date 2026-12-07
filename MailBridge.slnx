@@ -1,6 +1,8 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/MailBridge.Agent/MailBridge.Agent.csproj" />
+    <Project Path="src/MailBridge.App.ViewModels/MailBridge.App.ViewModels.csproj" />
+    <Project Path="src/MailBridge.App/MailBridge.App.csproj" />
     <Project Path="src/MailBridge.Auth/MailBridge.Auth.csproj" />
     <Project Path="src/MailBridge.Cli/MailBridge.Cli.csproj" />
     <Project Path="src/MailBridge.Connectors.Imap/MailBridge.Connectors.Imap.csproj" />
@@ -16,6 +18,7 @@
     <Project Path="src/MailBridge.Storage/MailBridge.Storage.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/MailBridge.App.Tests/MailBridge.App.Tests.csproj" />
     <Project Path="tests/MailBridge.Host.Tests/MailBridge.Host.Tests.csproj" />
     <Project Path="tests/MailBridge.IntegrationTests/MailBridge.IntegrationTests.csproj" />
     <Project Path="tests/MailBridge.Outlook.Tests/MailBridge.Outlook.Tests.csproj" />
