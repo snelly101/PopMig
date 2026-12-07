@@ -202,4 +202,51 @@ public class EdgeCaseTests
         Assert.Contains(preview, p => p.SourcePath == "Archive" && p.TargetPath == "Historical Archive");
         Assert.Equal(7, preview.Count);
     }
+
+    [Fact]
+    public async Task Malformed_item_does_not_stop_the_folder_and_is_either_migrated_as_is_or_reported()
+    {
+        await using var rig = new Rig();
+        var src = rig.AddSource(S);
+        var dst = rig.AddMailbox("d@new.example");
+        src.Folder("Inbox");
+        rig.AddSet("s");
+        rig.Map("s", S, "Inbox", "d@new.example", "INBOX");
+        src.Deliver("Inbox", Mime.Build("before the damaged one"));
+        src.Deliver("Inbox", [0x00, 0xFF, 0xFE, 0x0D, 0x0A, 0x0D, 0x0A, 0x80, 0x81]);        // no headers at all
+        src.Deliver("Inbox", System.Text.Encoding.ASCII.GetBytes("Subject: header block never ends"));
+        src.Deliver("Inbox", Mime.Build("after the damaged one"));
+        await rig.SyncAsync();
+        rig.Time.Advance(TimeSpan.FromHours(3));
+        await rig.SyncAsync();
+
+        var dump = string.Join(" | ", rig.Store.Db.Query("SELECT o.state, IFNULL(o.error,''), IFNULL(o.reason,'') FROM operation o", r => $"{r.I(0)}:{r.S(1)}:{r.S(2)}")) + " || " + string.Join(" | ", rig.Store.Issues().Select(i => i.Code + ":" + i.Message)) + " || items=" + rig.Count("SELECT COUNT(*) FROM tracked_item") + " src=" + rig.Engine.Status().Sources[0].State + ":" + rig.Engine.Status().Sources[0].LastError;
+        Assert.True(dst.Subjects("INBOX").Contains("before the damaged one"), dump);
+        Assert.Contains("after the damaged one", dst.Subjects("INBOX"));
+        // Each damaged item is accounted for: uploaded unchanged, or failed with an issue. Never silently dropped.
+        var accounted = dst.Count("INBOX") + rig.Ops(OperationKind.Upload, OperationState.Failed);
+        Assert.Equal(4, accounted);
+        if (rig.Ops(OperationKind.Upload, OperationState.Failed) > 0)
+            Assert.True(rig.Count("SELECT COUNT(*) FROM issue WHERE resolved=0") > 0);
+    }
+
+    [Fact]
+    public async Task Concurrent_runs_over_the_same_scope_do_not_duplicate_work()
+    {
+        await using var rig = new Rig();
+        var src = rig.AddSource(S);
+        var dst = rig.AddMailbox("d@new.example");
+        src.Folder("Inbox"); src.Folder("A");
+        rig.AddSet("s");
+        rig.Map("s", S, "Inbox", "d@new.example", "INBOX");
+        rig.Map("s", S, "A", "d@new.example", "A");
+        var items = Enumerable.Range(0, 200).Select(i => src.Deliver("Inbox", Mime.Build($"race {i}"))).ToList();
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => rig.Engine.RunUntilIdleAsync(true, default))));
+        foreach (var i in items.Take(50)) src.Move("Inbox", i, "A");
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(() => rig.Engine.RunUntilIdleAsync(true, default))));
+        await rig.SettleAsync();
+        Assert.Equal(200, dst.AppendCalls);
+        Assert.Equal(150, dst.Count("INBOX"));
+        Assert.Equal(50, dst.Count("A"));
+    }
 }

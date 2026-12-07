@@ -37,7 +37,25 @@ public static class Fingerprints
     /// <summary>Parse a raw header block (or a full message) and fingerprint it.</summary>
     public static (string Fingerprint, string? MessageId, DateTimeOffset? Date, string? Subject) HeaderFromStream(Stream headers)
     {
-        return HeaderFromList(HeaderList.Load(headers));
+        var start = headers.CanSeek ? headers.Position : 0;
+        try { return HeaderFromList(HeaderList.Load(headers)); }
+        catch (FormatException)
+        {
+            // A message whose headers cannot be parsed must not stop its folder or its account. It is identified
+            // by its raw bytes instead and carries no Message-ID, so it is never matched to anything on weak evidence.
+            if (!headers.CanSeek) return ("raw:unparseable", null, null, null);
+            headers.Position = start;
+            return ("raw:" + RawHash(headers), null, null, null);
+        }
+    }
+
+    /// <summary>Hash of the first 256 KiB of a stream, for content that cannot be parsed as a message.</summary>
+    private static string RawHash(Stream stream)
+    {
+        var buffer = new byte[256 * 1024];
+        int read, total = 0;
+        while (total < buffer.Length && (read = stream.Read(buffer, total, buffer.Length - total)) > 0) total += read;
+        return Convert.ToHexStringLower(SHA256.HashData(buffer.AsSpan(0, total)))[..40];
     }
 
     public static (string Fingerprint, string? MessageId, DateTimeOffset? Date, string? Subject) HeaderFromList(HeaderList list)
@@ -85,8 +103,19 @@ public static class Fingerprints
     {
         if (mime.CanSeek) mime.Position = 0;
         // persistent: content stays in the (file-backed) stream instead of being copied into memory.
-        var message = new MimeParser(mime, MimeFormat.Entity, mime.CanSeek ? MimeContentStorage.Source : MimeContentStorage.Memory).ParseMessage();
-        var fp = Content(message);
+        ContentFingerprint fp;
+        try
+        {
+            var message = new MimeParser(mime, MimeFormat.Entity, mime.CanSeek ? MimeContentStorage.Source : MimeContentStorage.Memory).ParseMessage();
+            fp = Content(message);
+        }
+        catch (FormatException) when (mime.CanSeek)
+        {
+            // Not parseable as MIME: compare the raw bytes. Identical bytes still verify as identical.
+            mime.Position = 0;
+            var raw = "raw:" + RawHash(mime);
+            fp = new ContentFingerprint(raw, raw, []);
+        }
         if (mime.CanSeek) mime.Position = 0;
         return fp;
     }

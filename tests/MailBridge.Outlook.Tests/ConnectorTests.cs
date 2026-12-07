@@ -279,15 +279,15 @@ public sealed class ConnectorTests : IDisposable
     }
 
     [Fact]
-    public async Task A_header_only_item_fails_with_a_clear_retryable_fidelity_error()
+    public async Task A_header_only_item_is_reported_as_not_ready_so_the_engine_waits_for_the_body()
     {
         _fake.Items["IN"] = [new FakeItem { Id = "AA", HeaderOnly = true }];
         var (connector, _) = Create();
 
-        var ex = await Assert.ThrowsAsync<OutlookBodyNotAvailableException>(() => connector.FetchMimeAsync("IN", "AA", CancellationToken.None));
+        var ex = await Assert.ThrowsAsync<ItemNotReadyException>(() => connector.FetchMimeAsync("IN", "AA", CancellationToken.None));
 
         Assert.Contains("Fidelity error", ex.Message);
-        Assert.Equal(ErrorClass.Transient, ErrorClass.Classify(ex)); // retried later; never a permanent failure, never an empty upload
+        Assert.IsType<OutlookBodyNotAvailableException>(ex.InnerException); // waits without using the retry budget; never an empty upload
         Assert.Empty(Directory.GetFiles(_temp));
     }
 

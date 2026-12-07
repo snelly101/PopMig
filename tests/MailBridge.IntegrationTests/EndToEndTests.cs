@@ -303,4 +303,70 @@ public class EndToEndTests(DovecotFixture dovecot)
         Assert.Equal(4, (await SubjectsAsync(dest, "Migrated/POP Inbox")).Count);
         Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE kind=?", OperationKind.SoftDelete));
     }
+
+    [DovecotFact]
+    public async Task Fidelity_html_unicode_inline_image_bcc_attached_email_and_large_attachment_arrive_byte_identical()
+    {
+        Require();
+        await using var rig = new RealRig(dovecot);
+        var src = rig.AddSource("fid");
+        var dest = rig.AddMailbox("fidd");
+        rig.AddSet("s");
+        rig.Map("s", src, "Sent Items", dest, "Sent Items");
+
+        var inner = new MimeMessage();
+        inner.From.Add(new MailboxAddress("Zoë Müller", "zoe@abc.example"));
+        inner.To.Add(new MailboxAddress("Sales", "sales@old.example"));
+        inner.Subject = "Originalnachricht – 見積もり";
+        inner.Body = new TextPart("plain") { Text = "Grüße aus Köln. 日本語のテキスト。" };
+
+        var message = new MimeMessage();
+        message.From.Add(new MailboxAddress("Sales", "sales@old.example"));
+        message.To.Add(new MailboxAddress("Żaneta Łukasiewicz", "zaneta@abc.example"));
+        message.Cc.Add(new MailboxAddress("Accounts", "accounts@old.example"));
+        message.Bcc.Add(new MailboxAddress("Archive", "archive@old.example"));
+        message.ReplyTo.Add(new MailboxAddress("Sales desk", "desk@old.example"));
+        message.Subject = "Quotation № 42 — £1,250 (naïve café) 🚀";
+        message.Date = new DateTimeOffset(2023, 7, 14, 16, 5, 9, TimeSpan.FromHours(1));
+        message.MessageId = "fidelity-1@old.example";
+        message.InReplyTo = "enquiry-9@abc.example";
+        message.References.Add("enquiry-9@abc.example");
+        message.Importance = MessageImportance.High;
+        var builder = new BodyBuilder { TextBody = "Plain alternative – £1,250", HtmlBody = "<html><body><p>Total: <b>£1,250</b> ✓</p><img src=\"cid:logo@old.example\"></body></html>" };
+        var logo = builder.LinkedResources.Add("logo.png", Enumerable.Range(0, 2048).Select(i => (byte)(i * 7)).ToArray(), new ContentType("image", "png"));
+        logo.ContentId = "logo@old.example";
+        var large = new byte[9 * 1024 * 1024];
+        new Random(42).NextBytes(large);
+        builder.Attachments.Add("drawings.zip", large);
+        builder.Attachments.Add(new MessagePart("rfc822") { Message = inner });
+        message.Body = builder.ToMessageBody();
+
+        var sent = new DateTimeOffset(2023, 7, 14, 15, 5, 30, TimeSpan.Zero);
+        using var mua = await dovecot.UserClientAsync(src);
+        var sentFolder = await mua.GetFolderAsync("Sent Items");
+        var uid = (await sentFolder.AppendAsync(new AppendRequest(message, MessageFlags.Seen | MessageFlags.Answered, sent)))!.Value;
+        var original = await RawAsync(sentFolder, uid);
+        Assert.True(original.Length > 12_000_000);          // base64 of 9 MiB: streamed in ranges, never held in one buffer by the connector
+
+        await rig.SyncAsync();
+
+        using var check = await dovecot.UserClientAsync(dest);
+        var folder = await check.GetFolderAsync("Sent Items");
+        await folder.OpenAsync(FolderAccess.ReadOnly);
+        var summary = (await folder.FetchAsync(0, -1, MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.UniqueId)).Single();
+        Assert.Equal(original, await RawAsync(folder, summary.UniqueId));                     // every header (BCC, threading), part and byte
+        Assert.Equal(sent, summary.InternalDate);                                              // received time kept apart from the Date header
+        Assert.Equal(MessageFlags.Seen | MessageFlags.Answered, summary.Flags!.Value & (MessageFlags.Seen | MessageFlags.Answered | MessageFlags.Draft));
+
+        var parsed = MimeMessage.Load(new MemoryStream(await RawAsync(folder, summary.UniqueId)));
+        Assert.Equal("archive@old.example", parsed.Bcc.Mailboxes.Single().Address);
+        Assert.Equal("Quotation № 42 — £1,250 (naïve café) 🚀", parsed.Subject);
+        Assert.Contains("cid:logo@old.example", parsed.HtmlBody);
+        Assert.Contains(parsed.BodyParts.OfType<MimePart>(), a => a.FileName == "drawings.zip");
+        Assert.Equal("Originalnachricht – 見積もり", parsed.BodyParts.OfType<MessagePart>().Single().Message!.Subject);
+
+        var report = await rig.Engine.VerifyAsync(VerifyLevel.Deep, default);
+        Assert.True(report.Clean);
+        Assert.Equal(1, report.Folders.Sum(f => f.DeepChecked));
+    }
 }

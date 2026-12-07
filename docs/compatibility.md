@@ -425,17 +425,17 @@ No row marked "NOT YET VALIDATED LIVE" has been exercised against a real system.
 
 | Component | Version | Role | Result | Date tested | Notes |
 | --- | --- | --- | --- | --- | --- |
-| .NET SDK on Ubuntu 24.04 | 10.0.404 | Build host | _to be recorded_ | | Latest SDK in the 10.0 channel on the research date. Building (not running) the WPF project on Linux was not researched here. |
-| Dovecot | 2.3.21 | IMAP/POP3 integration-test server | _to be recorded_ | | Stand-in for IMAP/POP3 sources and for APPEND semantics; not a substitute for Exchange Online capability testing. |
-| MailKit | 5.0.0 | IMAP/POP3 client | _to be recorded_ | | Major version with breaking changes from 4.x. |
-| Microsoft.Identity.Client | 4.93.0 | OAuth (MSAL.NET) | _to be recorded_ | | Interactive and WAM paths cannot be exercised on the Linux build host. |
-| Microsoft.Data.Sqlite | 11.0.0 | Local ledger database | _to be recorded_ | | Targets `net10.0`; see section 11 on the 10.0.x alternative. |
+| .NET SDK on Ubuntu 24.04 | 10.0.404 | Build host | Whole solution builds, including the WPF and Outlook-helper projects (compile only; they cannot run on Linux). All automated suites pass. | 2026-12-07 | `EnableWindowsTargeting` is set in `Directory.Build.props`. |
+| Dovecot | 2.3.21 | IMAP/POP3 integration-test server | Pass: byte-identical APPEND, INTERNALDATE, flags, APPENDUID, UID MOVE, read-only EXAMINE, IDLE hint, POP3 without DELE, TLS validation, full engine end to end (`tests/MailBridge.IntegrationTests`). | 2026-12-07 | Stand-in for IMAP/POP3 sources and for APPEND/MOVE semantics. It is not Exchange Online and proves nothing about it. |
+| MailKit | 5.0.0 | IMAP/POP3 client | Pass against Dovecot 2.3.21 (see above). | 2026-12-07 | Major version with breaking changes from 4.x. Not yet run against Exchange Online. |
+| Microsoft.Identity.Client | 4.93.0 | OAuth (MSAL.NET) | Compiles; tenant/identity binding unit-tested. **Sign-in itself NOT YET VALIDATED LIVE.** | 2026-12-07 | Interactive, WAM and silent-refresh paths cannot be exercised on the Linux build host. |
+| Microsoft.Data.Sqlite | 10.0.15 | Local ledger database | Pass on Linux (all engine suites use a real database file, WAL, `synchronous=FULL`). Not yet run on Windows. | 2026-12-07 | The 10.0.x servicing line was chosen to match the .NET 10 LTS runtime. |
 | Exchange Online (IMAP APPEND with OAuth) | – | Migration target | **NOT YET VALIDATED LIVE** | | CAPABILITY, APPENDUID, size limits, throttling, shared mailbox login, security defaults / Conditional Access. |
 | Classic Outlook (COM / MAPI, `IConverterSession`) | – | Migration source | **NOT YET VALIDATED LIVE** | | 32-bit and 64-bit; MSI and Click-to-Run; Object Model Guard prompts; event reliability. |
 | Windows 11 (24H2 / 25H2 / 26H1) | – | Runtime platform | **NOT YET VALIDATED LIVE** | | WPF UI, WAM broker, DPAPI token cache, MSI install. |
 | Windows 10 22H2 | – | Runtime platform (out of support) | **NOT YET VALIDATED LIVE** | | Not on the .NET 10 supported list; support stance to be decided. |
 | WiX Toolset | 7.0.1 | MSI authoring | **NOT YET VALIDATED LIVE** | | Requires a Windows build agent and OSMF EULA acceptance. |
-| XstReader.Api | 1.0.6 | PST reading | **NOT YET VALIDATED LIVE** | | ANSI and Unicode PSTs, compressible encryption, large files. |
+| XstReader.Api | 1.0.6 | PST reading | Loads and runs on .NET 10; adapter unit-tested with an in-memory reader. **NOT YET VALIDATED against a real PST file.** | 2026-12-07 | ANSI and Unicode PSTs, compressible encryption, large files. Opt-in test: `MAILBRIDGE_TEST_PST=<path>`. |
 
 ---
 

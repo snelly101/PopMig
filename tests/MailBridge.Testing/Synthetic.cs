@@ -336,7 +336,12 @@ public sealed class SyntheticMailbox
     public IReadOnlyList<string> Subjects(string path)
     {
         lock (Gate)
-            return Folders.TryGetValue(path, out var f) ? f.Messages.Select(m => MimeMessage.Load(new MemoryStream(m.Data)).Subject ?? "").Order().ToList() : [];
+            return Folders.TryGetValue(path, out var f) ? f.Messages.Select(SubjectOf).Order().ToList() : [];
+    }
+    private static string SubjectOf(SynMessage m)
+    {
+        try { return MimeMessage.Load(new MemoryStream(m.Data)).Subject ?? ""; }
+        catch (FormatException) { return "(unparseable)"; }
     }
     public int Total { get { lock (Gate) return Folders.Values.Sum(f => f.Messages.Count); } }
 
