@@ -1,0 +1,278 @@
+{
+  "product": "SnelsonServer MailBridge",
+  "version": "0.1.0",
+  "exported": "2026-12-07T09:30:00+00:00",
+  "note": "Contains no passwords, tokens or message content. Passwords must be entered again after import.",
+  "job": {
+    "customer": "Example Customer Ltd",
+    "engineer": "A. Engineer",
+    "reference": "JOB-0001",
+    "notes": "Sample configuration. Not taken from a real migration."
+  },
+  "settings": {
+    "incrementalPollSeconds": 60,
+    "folderDiscoverySeconds": 300,
+    "lightReconcileSeconds": 900,
+    "fullReconcileSeconds": 86400,
+    "maxAttempts": 8,
+    "backoffBaseSeconds": 15,
+    "backoffMaxSeconds": 1800,
+    "perMailboxConcurrency": 2,
+    "perSourceConcurrency": 2,
+    "bandwidthBytesPerSecond": 0,
+    "liveBurst": 4,
+    "circuitBreakerFailures": 5,
+    "circuitBreakerCooldownSeconds": 120,
+    "minFreeDiskBytes": 536870912,
+    "logSubjects": false,
+    "activityRetentionDays": 30,
+    "pauseOnBattery": false,
+    "pauseOnMetered": false,
+    "backfillHours": "",
+    "startAtSignIn": true,
+    "notifications": false,
+    "theme": "System",
+    "safetyStop": false,
+    "healthSnapshotEnabled": true
+  },
+  "sources": [
+    {
+      "id": "a1b2c3d4e5f6",
+      "name": "sales@old.example (Outlook)",
+      "kind": "Outlook",
+      "address": "sales@old.example",
+      "settings": {
+        "storeId": "0000000038A1BB1005E5101AA1BB08002B2A56C20000ABABABABABABABABABABABABABABABABABABABABABABABAB",
+        "storeFile": "C:\\Users\\sales\\Documents\\Outlook Files\\sales@old.example.pst",
+        "profile": "Outlook"
+      },
+      "enabled": true
+    },
+    {
+      "id": "b2c3d4e5f6a1",
+      "name": "accounts@old.example (IMAP)",
+      "kind": "Imap",
+      "address": "accounts@old.example",
+      "settings": {
+        "host": "mail.old.example",
+        "port": "993",
+        "security": "tls",
+        "user": "accounts@old.example"
+      },
+      "enabled": true
+    },
+    {
+      "id": "c3d4e5f6a1b2",
+      "name": "Archive.pst",
+      "kind": "Pst",
+      "address": "",
+      "settings": {
+        "path": "D:\\Mail\\Archive.pst"
+      },
+      "enabled": true
+    }
+  ],
+  "mailboxes": [
+    {
+      "id": "d4e5f6a1b2c3",
+      "name": "sales@new.example",
+      "tenantId": "00000000-0000-0000-0000-000000000001",
+      "signedInIdentity": "sales@new.example",
+      "mailboxAddress": "sales@new.example",
+      "authMode": "Delegated",
+      "settings": {},
+      "enabled": true
+    },
+    {
+      "id": "e5f6a1b2c3d4",
+      "name": "finance@new.example",
+      "tenantId": "00000000-0000-0000-0000-000000000001",
+      "signedInIdentity": "finance@new.example",
+      "mailboxAddress": "finance@new.example",
+      "authMode": "Delegated",
+      "settings": {},
+      "enabled": true
+    }
+  ],
+  "sets": [
+    {
+      "id": "f6a1b2c3d4e5",
+      "name": "Sales to Microsoft 365",
+      "policy": "MirrorMoves",
+      "switches": {
+        "itemMoves": true,
+        "folderRenames": false,
+        "readState": false,
+        "flags": false,
+        "categories": false,
+        "deletionHandling": false
+      },
+      "enabled": true,
+      "paused": false,
+      "revision": 1,
+      "settlementSeconds": 120,
+      "bulkChangeThreshold": 500,
+      "softDeleteGraceHours": 72
+    },
+    {
+      "id": "0a1b2c3d4e5f",
+      "name": "Accounts to Finance",
+      "policy": "MirrorMoves",
+      "switches": {
+        "itemMoves": true,
+        "folderRenames": false,
+        "readState": false,
+        "flags": false,
+        "categories": false,
+        "deletionHandling": false
+      },
+      "enabled": true,
+      "paused": false,
+      "revision": 1,
+      "settlementSeconds": 120,
+      "bulkChangeThreshold": 500,
+      "softDeleteGraceHours": 72
+    },
+    {
+      "id": "1b2c3d4e5f6a",
+      "name": "Archive PST to Finance",
+      "policy": "MirrorMoves",
+      "switches": {
+        "itemMoves": true,
+        "folderRenames": false,
+        "readState": false,
+        "flags": false,
+        "categories": false,
+        "deletionHandling": false
+      },
+      "enabled": true,
+      "paused": false,
+      "revision": 1,
+      "settlementSeconds": 120,
+      "bulkChangeThreshold": 500,
+      "softDeleteGraceHours": 72
+    }
+  ],
+  "mappings": [
+    {
+      "id": "2c3d4e5f6a1b",
+      "setId": "f6a1b2c3d4e5",
+      "sourceAccountId": "a1b2c3d4e5f6",
+      "sourceFolderId": "0000000001010101010101010101010101010101010011111111111111111111111111111111111111110000",
+      "sourcePath": "Inbox",
+      "includeChildren": false,
+      "discoverNewChildren": true,
+      "excludedFolderIds": [],
+      "targetMailboxId": "d4e5f6a1b2c3",
+      "targetPath": "Inbox",
+      "flatten": false,
+      "autoCreateFolders": true,
+      "history": "FullHistory",
+      "timeZoneId": "",
+      "monitor": true,
+      "duplicates": "SkipExisting",
+      "priority": 0,
+      "paused": false
+    },
+    {
+      "id": "3d4e5f6a1b2c",
+      "setId": "f6a1b2c3d4e5",
+      "sourceAccountId": "a1b2c3d4e5f6",
+      "sourceFolderId": "0000000002020202020202020202020202020202010012121212121212121212121212121212121212120000",
+      "sourcePath": "Sent Items",
+      "includeChildren": false,
+      "discoverNewChildren": true,
+      "excludedFolderIds": [],
+      "targetMailboxId": "d4e5f6a1b2c3",
+      "targetPath": "Sent Items",
+      "flatten": false,
+      "autoCreateFolders": true,
+      "history": "FullHistory",
+      "timeZoneId": "",
+      "monitor": true,
+      "duplicates": "SkipExisting",
+      "priority": 0,
+      "paused": false
+    },
+    {
+      "id": "4e5f6a1b2c3d",
+      "setId": "f6a1b2c3d4e5",
+      "sourceAccountId": "a1b2c3d4e5f6",
+      "sourceFolderId": "0000000003030303030303030303030303030303010013131313131313131313131313131313131313130000",
+      "sourcePath": "Customers",
+      "includeChildren": true,
+      "discoverNewChildren": true,
+      "excludedFolderIds": [],
+      "targetMailboxId": "d4e5f6a1b2c3",
+      "targetPath": "Customers",
+      "flatten": false,
+      "autoCreateFolders": true,
+      "history": "FullHistory",
+      "timeZoneId": "",
+      "monitor": true,
+      "duplicates": "SkipExisting",
+      "priority": 0,
+      "paused": false
+    },
+    {
+      "id": "5f6a1b2c3d4e",
+      "setId": "0a1b2c3d4e5f",
+      "sourceAccountId": "b2c3d4e5f6a1",
+      "sourceFolderId": "INBOX",
+      "sourcePath": "INBOX",
+      "includeChildren": false,
+      "discoverNewChildren": true,
+      "excludedFolderIds": [],
+      "targetMailboxId": "e5f6a1b2c3d4",
+      "targetPath": "Legacy Accounts/Inbox",
+      "flatten": false,
+      "autoCreateFolders": true,
+      "history": "FullHistory",
+      "timeZoneId": "",
+      "monitor": true,
+      "duplicates": "SkipExisting",
+      "priority": 0,
+      "paused": false
+    },
+    {
+      "id": "6a1b2c3d4e5f",
+      "setId": "0a1b2c3d4e5f",
+      "sourceAccountId": "b2c3d4e5f6a1",
+      "sourceFolderId": "Sent Items",
+      "sourcePath": "Sent Items",
+      "includeChildren": false,
+      "discoverNewChildren": true,
+      "excludedFolderIds": [],
+      "targetMailboxId": "e5f6a1b2c3d4",
+      "targetPath": "Legacy Accounts/Sent Items",
+      "flatten": false,
+      "autoCreateFolders": true,
+      "history": "FullHistory",
+      "timeZoneId": "",
+      "monitor": true,
+      "duplicates": "SkipExisting",
+      "priority": 0,
+      "paused": false
+    },
+    {
+      "id": "7b2c3d4e5f6a",
+      "setId": "1b2c3d4e5f6a",
+      "sourceAccountId": "c3d4e5f6a1b2",
+      "sourceFolderId": "8082",
+      "sourcePath": "Archive",
+      "includeChildren": true,
+      "discoverNewChildren": true,
+      "excludedFolderIds": [],
+      "targetMailboxId": "e5f6a1b2c3d4",
+      "targetPath": "Historical Archive",
+      "flatten": false,
+      "autoCreateFolders": true,
+      "history": "HistoricalOnly",
+      "timeZoneId": "",
+      "monitor": false,
+      "duplicates": "SkipExisting",
+      "priority": 0,
+      "paused": false
+    }
+  ]
+}
