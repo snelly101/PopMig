@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="..\MailBridge.Hosting\MailBridge.Hosting.csproj" />
     <ProjectReference Include="..\MailBridge.Connectors.Pst\MailBridge.Connectors.Pst.csproj" />
+    <ProjectReference Include="..\MailBridge.Connectors.Outlook\MailBridge.Connectors.Outlook.csproj" />
   </ItemGroup>
 </Project>

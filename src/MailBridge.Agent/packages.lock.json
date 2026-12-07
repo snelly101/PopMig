@@ -64,6 +64,13 @@
           "MailKit": "[5.0.0, )"
         }
       },
+      "mailbridge.connectors.outlook": {
+        "type": "Project",
+        "dependencies": {
+          "MailBridge.Core": "[0.1.0, )",
+          "MailBridge.Engine": "[0.1.0, )"
+        }
+      },
       "mailbridge.connectors.pst": {
         "type": "Project",
         "dependencies": {
