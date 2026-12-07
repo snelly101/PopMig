@@ -1,0 +1,20 @@
+# SnelsonServer MailBridge - the ONE list of projects that make up the installed product.
+# Read by scripts/build.ps1 (Windows release build) and scripts/build.sh (Linux/macOS/CI).
+#
+# Format, one entry per line:   project path | runtime identifier | sub-directory of the publish layout
+#   * paths are relative to the repository root and use forward slashes
+#   * "." means the root of the layout (artifacts/publish/win-x64)
+#   * every entry is published self-contained
+#   * a listed project that does not exist makes both build scripts fail with a clear message
+#
+# Resulting layout (installed to %ProgramFiles%\SnelsonServer\MailBridge):
+#   MailBridge.exe, MailBridge.UI.exe, MailBridge.Agent.exe + runtime files
+#   OutlookHelper/x64/MailBridge.OutlookHelper.exe   (64-bit Outlook)
+#   OutlookHelper/x86/MailBridge.OutlookHelper.exe   (32-bit Outlook)
+#   licences/, docs/                                 (copied by the build scripts)
+
+src/MailBridge.Cli/MailBridge.Cli.csproj                     | win-x64 | .
+src/MailBridge.App/MailBridge.App.csproj                     | win-x64 | .
+src/MailBridge.Agent/MailBridge.Agent.csproj                 | win-x64 | .
+src/MailBridge.OutlookHelper/MailBridge.OutlookHelper.csproj | win-x64 | OutlookHelper/x64
+src/MailBridge.OutlookHelper/MailBridge.OutlookHelper.csproj | win-x86 | OutlookHelper/x86

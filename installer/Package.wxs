@@ -1,0 +1,245 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SnelsonServer MailBridge: per-machine x64 MSI (WiX v7, WixToolset.Sdk 7.0.1).
+
+  NOT YET BUILT OR INSTALLED ANYWHERE. Authored on a Linux host; see README.md for the
+  "Not yet validated on Windows" checklist.
+
+  Layout installed:
+    %ProgramFiles%\SnelsonServer\MailBridge\            everything from the publish layout (harvested)
+    %ProgramData%\SnelsonServer\MailBridge\Health\      per-user health snapshots (ACL below)
+  Never touched by install, upgrade, repair or uninstall:
+    %LocalAppData%\SnelsonServer\MailBridge\            per-user migration state (state.db, logs, token cache)
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <!--
+    UpgradeCode is fixed for the lifetime of the product. Never change it: major upgrades, the
+    deployment kit (deploy\*.ps1) and RMM detection all depend on it.
+    The ProductCode is generated afresh for every build, so every new version is a major upgrade.
+    Windows Installer compares only the first three version fields (major.minor.build).
+  -->
+  <Package Name="SnelsonServer MailBridge"
+           Manufacturer="SnelsonServer"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="19773C68-79B3-4114-BB1C-D00F22EA6F50"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="SnelsonServer MailBridge: Microsoft 365 Email Migration"
+                        Manufacturer="SnelsonServer"
+                        Keywords="Installer" />
+
+    <!--
+      Major upgrade.
+      * Downgrades are blocked (a newer installed version stops the installation with the message below).
+      * Schedule afterInstallInitialize: the old version is removed inside the installation transaction,
+        so a failed upgrade rolls back to the previously installed version.
+      * Per-user state lives in each user's LocalAppData, which this package never references, so it is
+        preserved by construction.
+    -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowDowngrades="no"
+                  AllowSameVersionUpgrades="no"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed. Downgrading is not supported because the local migration database may already have been upgraded. Setup will now exit." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Add/Remove Programs metadata. The URLs are PLACEHOLDERS: replace them before release. -->
+    <Property Id="ARPHELPLINK" Value="https://example.invalid/mailbridge/support" />
+    <Property Id="ARPURLINFOABOUT" Value="https://example.invalid/mailbridge" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://example.invalid/mailbridge/downloads" />
+    <Property Id="ARPCONTACT" Value="SnelsonServer support" />
+    <Property Id="ARPCOMMENTS" Value="Microsoft 365 Email Migration. Uninstalling does not delete any user's migration state or any mailbox content." />
+    <Property Id="ARPNOMODIFY" Value="1" />
+<?if $(var.HasAppIcon) = "true" ?>
+    <Icon Id="AppIcon.ico" SourceFile="assets\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+<?endif?>
+
+    <!-- ============================== Directories ============================== -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="CompanyFolder" Name="SnelsonServer">
+        <Directory Id="INSTALLFOLDER" Name="MailBridge" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="CommonDataCompanyFolder" Name="SnelsonServer">
+        <Directory Id="CommonDataProductFolder" Name="MailBridge">
+          <Directory Id="HealthFolder" Name="Health" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- ============================== Features ============================== -->
+    <Feature Id="Main" Title="SnelsonServer MailBridge" Level="1" AllowAbsent="no" AllowAdvertise="no">
+      <ComponentGroupRef Id="ApplicationFiles" />
+      <ComponentGroupRef Id="MachineIntegration" />
+      <ComponentGroupRef Id="HealthData" />
+    </Feature>
+
+    <!-- ============================== Application files ============================== -->
+    <ComponentGroup Id="ApplicationFiles" Directory="INSTALLFOLDER">
+      <!--
+        Harvest the whole publish layout, sub-directories included (OutlookHelper\x64, OutlookHelper\x86,
+        licences, docs and whatever runtime files the self-contained publish produces). New runtime files
+        therefore never need manual authoring. One component per file with stable, path-derived GUIDs.
+        MailBridge.UI.exe is excluded only because it is authored explicitly below (the shortcut and the
+        Run entry need a stable File Id).
+      -->
+      <Files Include="!(bindpath.Publish)\**">
+        <Exclude Files="!(bindpath.Publish)\MailBridge.UI.exe" />
+      </Files>
+
+      <Component Id="MailBridgeUiExecutable">
+        <File Id="MailBridgeUiExe" Source="!(bindpath.Publish)\MailBridge.UI.exe" KeyPath="yes">
+<?if $(var.HasAppIcon) = "true" ?>
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="SnelsonServer MailBridge"
+                    Description="Microsoft 365 Email Migration"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="AppIcon.ico"
+                    Advertise="no" />
+<?else?>
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="SnelsonServer MailBridge"
+                    Description="Microsoft 365 Email Migration"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="no" />
+<?endif?>
+        </File>
+      </Component>
+    </ComponentGroup>
+
+    <!-- ============================== Machine integration ============================== -->
+    <ComponentGroup Id="MachineIntegration" Directory="INSTALLFOLDER">
+      <!--
+        Per-machine autostart for every user who signs in. The value is the quoted path of
+        MailBridge.UI.exe followed by the "startup" switch (two leading hyphens). The application
+        itself exits immediately when the user has no configuration or has disabled start at sign-in.
+        The agent is NEVER installed as a Windows service and never runs as SYSTEM or in Session 0.
+      -->
+      <Component Id="AutostartRunEntry" Guid="3D3217F2-232E-4DE5-AE74-1D62CF731316">
+        <RegistryValue Root="HKLM"
+                       Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                       Name="SnelsonServer MailBridge"
+                       Type="string"
+                       Value="&quot;[#MailBridgeUiExe]&quot; --startup"
+                       KeyPath="yes" />
+      </Component>
+
+      <!-- Machine-wide product facts for scripts and RMM detection. No secrets, no user data. -->
+      <Component Id="ProductRegistration" Guid="36A63730-9D2E-4B50-9341-A85C5E466D18">
+        <RegistryKey Root="HKLM" Key="Software\SnelsonServer\MailBridge">
+          <RegistryValue Name="InstallFolder" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+          <RegistryValue Name="Version" Type="string" Value="[ProductVersion]" />
+          <RegistryValue Name="HealthDirectory" Type="string" Value="[HealthFolder]" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <!-- ============================== Health snapshot directory ============================== -->
+    <ComponentGroup Id="HealthData">
+      <!--
+        %ProgramData%\SnelsonServer\MailBridge
+          O:BA                         owner: BUILTIN\Administrators
+          D:P                          protected DACL: nothing inherited from %ProgramData%
+          (A;OICI;FA;;;SY)             SYSTEM: full control, inherited by children
+          (A;OICI;FA;;;BA)             Administrators: full control, inherited by children
+          (A;;0x1200a9;;;BU)           Users: read and execute on THIS folder only (traverse to Health);
+                                       not inherited, so the Logs folder written by the deployment
+                                       scripts is readable by administrators and SYSTEM only.
+        Applied with the Windows Installer MsiLockPermissionsEx table (declarative; MSI 5.0 or later).
+      -->
+      <Component Id="CommonDataProductFolderAcl" Directory="CommonDataProductFolder" Guid="73888AF1-0A9C-4E96-87C5-A3F83E51469C">
+        <CreateFolder>
+          <PermissionEx Id="CommonDataProductFolderSddl"
+                        Sddl="O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)" />
+        </CreateFolder>
+      </Component>
+
+      <!--
+        %ProgramData%\SnelsonServer\MailBridge\Health   (a "drop box")
+          O:BA                         owner: BUILTIN\Administrators
+          D:P                          protected DACL: the default %ProgramData% ACEs (Users: read) are NOT inherited
+          (A;OICI;FA;;;SY)             SYSTEM: full control of the folder and every snapshot (RMM health check)
+          (A;OICI;FA;;;BA)             Administrators: full control of the folder and every snapshot
+          (A;OIIO;FA;;;CO)             CREATOR OWNER: full control, inherit-only, applies to FILES only;
+                                       each user therefore gets full control of the snapshot files that
+                                       user creates, and of nothing else
+          (A;;0x1000a2;;;AU)           Authenticated Users, THIS folder only, not inherited:
+                                         0x000002 FILE_ADD_FILE          create files (snapshot and its temporary file)
+                                         0x000020 FILE_TRAVERSE          open a file inside by its exact name
+                                         0x000080 FILE_READ_ATTRIBUTES   test that the folder exists
+                                         0x100000 SYNCHRONIZE
+                                       Deliberately absent: FILE_LIST_DIRECTORY (users cannot enumerate other
+                                       users' snapshots), FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD (users cannot
+                                       delete or replace files they do not own), WRITE_DAC, WRITE_OWNER.
+        Result: a user can create, read, overwrite, rename and delete only that user's own snapshot files;
+        other users' snapshots can be neither listed, read nor modified. README.md discusses the residual
+        risks (file-name squatting) and how the health script mitigates them.
+
+        Uninstall removes every file in the folder and then the folder. Snapshots are transient: each
+        running agent rewrites its own snapshot at its next heartbeat (this also happens after an upgrade,
+        because the old version is uninstalled as part of the upgrade).
+      -->
+      <Component Id="HealthFolderAcl" Directory="HealthFolder" Guid="4F47D157-15B6-452D-939E-9B30521C7291">
+        <CreateFolder>
+          <PermissionEx Id="HealthFolderSddl"
+                        Sddl="O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OIIO;FA;;;CO)(A;;0x1000a2;;;AU)" />
+        </CreateFolder>
+        <RemoveFile Id="RemoveHealthSnapshots" Name="*" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- ============================== Clean shutdown before files are replaced ============================== -->
+    <!--
+      Step 1 (preferred): ask the per-user agent and UI of the INSTALLING session to exit cleanly by
+      running the already-installed CLI with its "shutdown" switch. It is an immediate custom action, so
+      it runs with the identity and in the session of whoever started msiexec:
+        * interactive or per-user-context launch: reaches that user's agent and UI;
+        * launched by an RMM as SYSTEM in Session 0: reaches nobody (there is no agent in Session 0).
+          The RMM must first run "MailBridge.exe" with the shutdown switch as the logged-on user
+          (deploy\NinjaOne.md shows how).
+      Runs only when a version is already installed (upgrade, repair, uninstall). The result is ignored:
+      the CLI contract is exit code 0 when the processes exited or were not running, and the installer
+      must not fail merely because nothing was running. The CLI must bound its own waiting time, because
+      Windows Installer waits for this action to finish.
+      Outlook is never signalled, closed or automated by this package.
+    -->
+    <CustomAction Id="RequestCleanShutdown"
+                  Directory="INSTALLFOLDER"
+                  ExeCommand="&quot;[INSTALLFOLDER]MailBridge.exe&quot; --shutdown"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RequestCleanShutdown" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+    </InstallExecuteSequence>
+
+    <!--
+      Step 2 (fallback): if the UI is still running in the installing session, send it the standard
+      Windows end-of-session messages (WM_QUERYENDSESSION / WM_ENDSESSION). WM_CLOSE is deliberately not
+      used: closing the main window only minimises MailBridge to the notification area.
+      No process is ever terminated (TerminateProcess is not set) and no reboot prompt is raised here.
+      Window messages do not cross sessions, so other signed-in users' instances are left alone; files
+      they hold open are replaced at the next restart and msiexec returns 3010.
+    -->
+    <util:CloseApplication Id="CloseMailBridgeUi"
+                           Target="MailBridge.UI.exe"
+                           Description="SnelsonServer MailBridge is running and needs to close before setup can continue."
+                           EndSessionMessage="yes"
+                           CloseMessage="no"
+                           RebootPrompt="no"
+                           Timeout="20"
+                           Condition="Installed OR WIX_UPGRADE_DETECTED" />
+
+  </Package>
+</Wix>
