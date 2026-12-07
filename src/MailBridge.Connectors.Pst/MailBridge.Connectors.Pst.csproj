@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\MailBridge.Core\MailBridge.Core.csproj" />
+    <PackageReference Include="XstReader.Api" />
+    <!-- XstReader.Api 1.0.6 asks for 6.0.1, which has a published advisory (GHSA-555c-2p6r-68mm); lift it to a patched build. -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="MailBridge.Pst.Tests" />
+  </ItemGroup>
+</Project>
