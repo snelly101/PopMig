@@ -1,0 +1,474 @@
+using System.IO.Compression;
+using System.Text.Json;
+using MailBridge.Core;
+using MailBridge.Core.Mappings;
+using MailBridge.Engine;
+using MailBridge.Ipc;
+using MailBridge.Reporting;
+using MailBridge.Storage;
+
+namespace MailBridge.Hosting;
+
+/// <summary>
+/// Everything the desktop application and the command line can ask the agent to do. Each change is audited
+/// with the actor that asked for it. No call returns a credential, and none accepts or returns message content.
+/// </summary>
+public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, SourceFactory sources, IDestinationFactory destinations, AppPaths paths, IEngineLog log)
+{
+    private static readonly JsonSerializerOptions J = IpcProtocol.Json;
+    private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
+    private Store Store => engine.Store;
+
+    /// <summary>Set by the host; completes when a client asks the agent to exit.</summary>
+    public TaskCompletionSource ShutdownRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>Why history import is currently held back by a device condition, if it is.</summary>
+    public string? BackfillHold { get; set; }
+
+    private static T Args<T>(JsonElement? args) where T : class =>
+        args?.Deserialize<T>(J) ?? throw new ArgumentException("This request needs arguments.");
+    private static T ArgsOr<T>(JsonElement? args) where T : class => (args ?? JsonDocument.Parse("{}").RootElement).Deserialize<T>(J)!;
+
+    public async Task<object?> HandleAsync(string method, JsonElement? a, CancellationToken ct)
+    {
+        const string actor = "user";
+        switch (method)
+        {
+            case Api.Hello:
+                return new HelloResult(IpcProtocol.Version, MigrationEngine.Version, Environment.UserName, Environment.ProcessId, _started, paths.UserData);
+            case Api.Status:
+                return Status();
+
+            // ---- source accounts ----
+            case Api.SourcesList: return ListSources();
+            case Api.SourcesSave: return await SaveSourceAsync(Args<SaveSourceArgs>(a), actor);
+            case Api.SourcesDelete: DeleteSource(Args<IdArgs>(a).Id, actor); return null;
+            case Api.SourcesTest: return await TestSourceAsync(Args<IdArgs>(a).Id, ct);
+            case Api.SourcesFolders: return await SourceFoldersAsync(Args<FoldersArgs>(a), ct);
+            case Api.SourcesDiscover:
+                {
+                    var kind = Args<DiscoverArgs>(a).Kind;
+                    var d = sources.Discovery(kind) ?? throw new IpcException($"Nothing can be discovered automatically for {kind} sources.", IpcErrors.Invalid);
+                    return await d.DiscoverAsync(ct);
+                }
+
+            // ---- Microsoft 365 mailboxes ----
+            case Api.MailboxesList: return ListMailboxes();
+            case Api.MailboxesSave: return await SaveMailboxAsync(Args<TargetMailbox>(a), actor);
+            case Api.MailboxesDelete: DeleteMailbox(Args<IdArgs>(a).Id, actor); return null;
+            case Api.MailboxesTest: return await TestMailboxAsync(Args<IdArgs>(a).Id, ct);
+            case Api.MailboxesFolders: return await MailboxFoldersAsync(Args<IdArgs>(a).Id, ct);
+            case Api.MailboxesSignedIn: await engine.AccountChangedAsync(Args<IdArgs>(a).Id); Store.Audit(actor, "target.signed-in", Args<IdArgs>(a).Id); return null;
+
+            // ---- replication sets and mappings ----
+            case Api.SetsList:
+                {
+                    var mappings = Store.Mappings().ToLookup(m => m.SetId);
+                    return Store.Sets().Select(s => new SetView(s, mappings[s.Id].ToList())).ToList();
+                }
+            case Api.SetsValidate: { var v = Args<ValidateArgs>(a); return Validate(v.Set, v.Mappings); }
+            case Api.SetsSave: return SaveSet(Args<SaveSetArgs>(a), actor);
+            case Api.SetsDelete:
+                Store.DeleteSet(Args<IdArgs>(a).Id, actor);
+                engine.ConfigurationChanged();
+                return null;
+
+            // ---- queue, activity, issues, conflicts, approvals ----
+            case Api.QueueList: return Queue(ArgsOr<QueueArgs>(a));
+            case Api.QueueRetry: return new CountResult(engine.Retry(actor, a == null ? null : Args<IdsArgs>(a).Ids));
+            case Api.QueueCancel: return new CountResult(Cancel(Args<IdsArgs>(a).Ids ?? [], actor));
+            case Api.ActivityList: { var q = ArgsOr<ActivityArgs>(a); return Store.Activities(Math.Clamp(q.Limit, 1, 5000), q.Since, q.Account, q.Action, q.Outcome); }
+            case Api.IssuesList: { var q = ArgsOr<ListArgs>(a); return Store.Issues(q.OpenOnly, Math.Clamp(q.Limit, 1, 5000)); }
+            case Api.IssuesAcknowledge:
+                {
+                    var q = Args<AcknowledgeArgs>(a);
+                    RequireReason(q.Reason);
+                    Store.AcknowledgeIssue(q.Id, q.Reason, actor);
+                    return null;
+                }
+            case Api.ConflictsList: { var q = ArgsOr<ListArgs>(a); return Store.Conflicts(q.OpenOnly, Math.Clamp(q.Limit, 1, 5000)); }
+            case Api.ConflictsResolve: ResolveConflict(Args<ResolveArgs>(a), actor); return null;
+            case Api.ApprovalsList: return Approvals(ArgsOr<ListArgs>(a));
+            case Api.ApprovalsDecide:
+                {
+                    var q = Args<DecideArgs>(a);
+                    RequireReason(q.Reason);
+                    var n = engine.Correlation.DecideApproval(q.Id, q.Approve, actor, q.Reason);
+                    engine.Wake();
+                    return new CountResult(n);
+                }
+
+            // ---- control ----
+            case Api.Pause: { var s = ArgsOr<ScopeArgs>(a); engine.Pause(actor, s.SetId, s.MappingId); return null; }
+            case Api.Resume: { var s = ArgsOr<ScopeArgs>(a); engine.Resume(actor, s.SetId, s.MappingId); return null; }
+            case Api.Delta: { var s = ArgsOr<ScopeArgs>(a); return new CountResult(engine.RequestDelta(actor, s.SetId, s.MappingId)); }
+            case Api.SafetyStop: engine.SetSafetyStop(Args<SafetyArgs>(a).On, actor); return null;
+            case Api.Verify:
+                {
+                    var v = ArgsOr<VerifyArgs>(a);
+                    var report = await engine.VerifyAsync(v.Level, ct, v.SetId, v.MappingId);
+                    if (v.QueueMissing) { engine.Verifier.QueueMissing(actor); engine.Wake(); }
+                    return report;
+                }
+            case Api.Cutover: return await engine.CutoverCheckAsync(ArgsOr<CutoverArgs>(a).Level, ct);
+            case Api.ReportExport: return await ExportReportAsync(Args<ReportArgs>(a), ct);
+
+            // ---- settings ----
+            case Api.SettingsGet: return Store.Settings;
+            case Api.SettingsSet:
+                Store.Settings = Args<EngineSettings>(a);
+                Store.Audit(actor, "settings.change", null);
+                engine.ConfigurationChanged();
+                return null;
+            case Api.JobGet: return Store.Job;
+            case Api.JobSet: Store.Job = Args<JobDetails>(a); Store.Audit(actor, "job.change", null); return null;
+            case Api.DiagnosticsExport: return new PathResult(ExportDiagnostics(Args<PathArgs>(a).Path));
+            case Api.ConfigExport: return new PathResult(ExportConfiguration(Args<PathArgs>(a).Path));
+            case Api.Shutdown:
+                Store.Audit(actor, "agent.shutdown", null);
+                ShutdownRequested.TrySetResult();
+                return null;
+            default:
+                throw new IpcException($"Unknown request '{method}'.", IpcErrors.Invalid);
+        }
+    }
+
+    private static void RequireReason(string reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) throw new ArgumentException("A reason is required; it is recorded in the audit trail.");
+    }
+
+    public EngineStatus Status()
+    {
+        var status = engine.Status();
+        return BackfillHold == null || status.State is not ("idle" or "syncing") ? status : status with { StateText = status.StateText + " " + BackfillHold };
+    }
+
+    // ---- sources ---------------------------------------------------------------------------------------------
+
+    private List<SourceView> ListSources()
+    {
+        var counts = Store.Mappings().GroupBy(m => m.SourceAccountId).ToDictionary(g => g.Key, g => g.Count());
+        return Store.SourceAccounts().Select(acc =>
+        {
+            var st = Store.SourceStatus(acc.Id);
+            IReadOnlyList<string> warnings = [];
+            try { if (sources.Supports(acc.Kind)) warnings = engine.Context.Source(acc).Capabilities.Warnings; }
+            catch (Exception ex) when (ex is ProviderUnavailableException or AuthenticationRequiredException) { }
+            return new SourceView(acc, st.State, st.LastSuccess, st.LastError, secrets.Get(SourceFactory.SecretKey(acc.Id)) != null, warnings, counts.GetValueOrDefault(acc.Id));
+        }).ToList();
+    }
+
+    private async Task<SourceAccount> SaveSourceAsync(SaveSourceArgs args, string actor)
+    {
+        var account = args.Account;
+        if (string.IsNullOrWhiteSpace(account.Id)) account = account with { Id = Guid.NewGuid().ToString("N")[..12] };
+        if (string.IsNullOrWhiteSpace(account.Name)) throw new ArgumentException("Give the account a name.");
+        if (!sources.Supports(account.Kind)) throw new ArgumentException($"{account.Kind} sources are not available in this installation.");
+        if (account.Kind is SourceKind.Imap or SourceKind.Pop3)
+        {
+            if (string.IsNullOrWhiteSpace(account.Setting("host"))) throw new ArgumentException("Enter the mail server name.");
+            if (account.Setting("security", "tls").ToLowerInvariant() is not ("tls" or "starttls"))
+                throw new ArgumentException("Security must be TLS or STARTTLS. Unencrypted connections are not supported.");
+        }
+        var existing = Store.SourceAccount(account.Id);
+        var duplicate = Store.SourceAccounts().FirstOrDefault(o => o.Id != account.Id && o.StoreIdentity == account.StoreIdentity && !account.StoreIdentity.StartsWith("id:"));
+        if (duplicate != null) throw new ArgumentException($"This is the same mail store as the account '{duplicate.Name}'. Adding it twice would migrate its mail twice.");
+        if (!string.IsNullOrEmpty(args.Secret)) secrets.Set(SourceFactory.SecretKey(account.Id), args.Secret);
+        Store.Save(account);
+        Store.Audit(actor, existing == null ? "source.add" : "source.change", $"{account.Id} ({account.Kind})");
+        await engine.AccountChangedAsync(account.Id);
+        engine.ConfigurationChanged();
+        return account;
+    }
+
+    private void DeleteSource(string id, string actor)
+    {
+        var used = Store.Mappings().Count(m => m.SourceAccountId == id);
+        if (used > 0) throw new IpcException($"This account is used by {used} folder mapping(s). Remove those mappings first.", IpcErrors.Blocked);
+        Store.DeleteSourceAccount(id, actor);
+        secrets.Remove(SourceFactory.SecretKey(id));
+        _ = engine.AccountChangedAsync(id);
+        engine.ConfigurationChanged();
+    }
+
+    private async Task<ConnectionTestResult> TestSourceAsync(string id, CancellationToken ct)
+    {
+        var account = Store.SourceAccount(id) ?? throw new KeyNotFoundException("That source account no longer exists.");
+        try
+        {
+            var result = await engine.Context.Source(account).TestAsync(ct);
+            if (result.Ok) await engine.AccountChangedAsync(id);
+            return result;
+        }
+        catch (Exception ex) when (ex is AuthenticationRequiredException or ProviderUnavailableException or IOException or UnauthorizedAccessException)
+        {
+            return new ConnectionTestResult(false, ex.Message, []);
+        }
+    }
+
+    private async Task<List<FolderView>> SourceFoldersAsync(FoldersArgs args, CancellationToken ct)
+    {
+        var account = Store.SourceAccount(args.Id) ?? throw new KeyNotFoundException("That source account no longer exists.");
+        var known = Store.Folders(account.Id).Where(f => f.Present).ToList();
+        if (args.Refresh || known.Count == 0)
+        {
+            await engine.Scanner.DiscoverAsync(account, ct);   // read-only listing; also what the engine itself uses
+            engine.Context.InvalidateMapping();
+            known = Store.Folders(account.Id).Where(f => f.Present).ToList();
+        }
+        return known.OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase)
+            .Select(f => new FolderView(f.ProviderId, f.Path, f.Special, f.Selectable, f.ItemCount, f.Note)).ToList();
+    }
+
+    // ---- mailboxes -------------------------------------------------------------------------------------------
+
+    private List<MailboxView> ListMailboxes()
+    {
+        var counts = Store.Mappings().GroupBy(m => m.TargetMailboxId).ToDictionary(g => g.Key, g => g.Count());
+        return Store.TargetMailboxes().Select(m =>
+        {
+            var st = Store.TargetStatus(m.Id);
+            return new MailboxView(m, st.State, st.LastSuccess, st.LastError, Store.TargetCaps(m.Id), counts.GetValueOrDefault(m.Id));
+        }).ToList();
+    }
+
+    private async Task<TargetMailbox> SaveMailboxAsync(TargetMailbox mailbox, string actor)
+    {
+        if (string.IsNullOrWhiteSpace(mailbox.Id)) mailbox = mailbox with { Id = Guid.NewGuid().ToString("N")[..12] };
+        if (!mailbox.MailboxAddress.Contains('@')) throw new ArgumentException("Enter the mailbox's e-mail address. It is never guessed from the sign-in.");
+        if (mailbox.AuthMode == TargetAuthMode.Delegated && !mailbox.SignedInIdentity.Contains('@')) throw new ArgumentException("Sign in first, so MailBridge knows which identity to use.");
+        var existing = Store.TargetMailbox(mailbox.Id);
+        var same = Store.TargetMailboxes().FirstOrDefault(o => o.Id != mailbox.Id && string.Equals(o.MailboxAddress, mailbox.MailboxAddress, StringComparison.OrdinalIgnoreCase));
+        if (same != null) throw new ArgumentException($"The mailbox {mailbox.MailboxAddress} is already set up as '{same.Name}'.");
+        if (existing != null && !string.Equals(existing.MailboxAddress, mailbox.MailboxAddress, StringComparison.OrdinalIgnoreCase) && Store.Mappings().Any(m => m.TargetMailboxId == mailbox.Id))
+            throw new IpcException("Mail has been mapped to this mailbox. Its address cannot be changed; add the other mailbox as a new entry instead.", IpcErrors.Blocked);
+        Store.Save(mailbox);
+        Store.Audit(actor, existing == null ? "target.add" : "target.change", $"{mailbox.Id} tenant={mailbox.TenantId} shared={mailbox.IsSharedMailbox}");
+        await engine.AccountChangedAsync(mailbox.Id);
+        engine.ConfigurationChanged();
+        return mailbox;
+    }
+
+    private void DeleteMailbox(string id, string actor)
+    {
+        var used = Store.Mappings().Count(m => m.TargetMailboxId == id);
+        if (used > 0) throw new IpcException($"This mailbox is the target of {used} folder mapping(s). Remove those mappings first.", IpcErrors.Blocked);
+        Store.DeleteTargetMailbox(id, actor);
+        _ = engine.AccountChangedAsync(id);
+        engine.ConfigurationChanged();
+    }
+
+    private async Task<ConnectionTestResult> TestMailboxAsync(string id, CancellationToken ct)
+    {
+        var mailbox = Store.TargetMailbox(id) ?? throw new KeyNotFoundException("That mailbox no longer exists.");
+        try
+        {
+            await using var conn = destinations.Create(mailbox);
+            var caps = await conn.ConnectAsync(ct);
+            var warnings = new List<string>();
+            if (!caps.Move) warnings.Add("The server did not offer UID MOVE. Mirror Moves cannot move destination copies; such moves will be reported for manual action and nothing is copied-and-deleted instead.");
+            if (!caps.UidPlus) warnings.Add("The server did not offer UIDPLUS. Each upload is confirmed by looking the message up afterwards, which is slower but equally safe.");
+            await engine.AccountChangedAsync(id);
+            Store.SetTargetStatus(id, "connected", null, JsonSerializer.Serialize(caps, Store.Json));
+            return new ConnectionTestResult(true, $"Connected to the mailbox {mailbox.MailboxAddress}" + (mailbox.IsSharedMailbox ? $" as {mailbox.SignedInIdentity}." : "."), warnings);
+        }
+        catch (Exception ex) when (ex is AuthenticationRequiredException or ProviderUnavailableException or IOException)
+        {
+            var hint = ex is AuthenticationRequiredException && mailbox.IsSharedMailbox
+                ? " For a shared mailbox the signed-in user needs Full Access to it, and IMAP must be enabled for the mailbox." : "";
+            return new ConnectionTestResult(false, ex.Message + hint, []);
+        }
+    }
+
+    private async Task<List<DestFolderView>> MailboxFoldersAsync(string id, CancellationToken ct)
+    {
+        var mailbox = Store.TargetMailbox(id) ?? throw new KeyNotFoundException("That mailbox no longer exists.");
+        await using var conn = destinations.Create(mailbox);
+        await conn.ConnectAsync(ct);
+        return (await conn.ListFoldersAsync(ct)).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase).Select(f => new DestFolderView(f.Path, f.Special, f.Selectable)).ToList();
+    }
+
+    // ---- mappings --------------------------------------------------------------------------------------------
+
+    private ValidateResult Validate(ReplicationSet set, IReadOnlyList<Mapping> mappings)
+    {
+        var sets = Store.Sets().Where(s => s.Id != set.Id).Append(set).ToList();
+        var all = Store.Mappings().Where(m => m.SetId != set.Id).Concat(mappings).ToList();
+        var folders = Store.Folders().Where(f => f.Present).Select(EngineContext.ToRef).ToList();
+        var mapping = new MappingEngine(all, folders);
+        var accounts = Store.SourceAccounts();
+        var mailboxes = Store.TargetMailboxes();
+        var findings = mapping.Validate(sets, accounts, mailboxes, folders);
+        var preview = mapping.Preview(sets, accounts, mailboxes, folders).Where(p => p.SetName == set.Name).ToList();
+        return new ValidateResult(findings, preview, !findings.Any(f => f.Blocks));
+    }
+
+    private ReplicationSet SaveSet(SaveSetArgs args, string actor)
+    {
+        var set = args.Set;
+        if (string.IsNullOrWhiteSpace(set.Name)) throw new ArgumentException("Give the replication set a name.");
+        if (string.IsNullOrWhiteSpace(set.Id)) set = set with { Id = Guid.NewGuid().ToString("N")[..12] };
+        var mappings = args.Mappings.Select(m => m with { SetId = set.Id, Id = string.IsNullOrWhiteSpace(m.Id) ? Guid.NewGuid().ToString("N")[..12] : m.Id }).ToList();
+        var result = Validate(set, mappings);
+        var blocking = result.Findings.Where(f => f.Blocks).ToList();
+        if (blocking.Count > 0) throw new IpcException("The mappings cannot be saved: " + string.Join(" ", blocking.Select(f => f.Message)), IpcErrors.Invalid);
+        var touched = mappings.Select(m => m.Id).ToHashSet();
+        var warnings = result.Findings.Where(f => f.Severity == IssueSeverity.Warning && f.MappingIds.Any(touched.Contains)).ToList();
+        if (warnings.Count > 0 && !args.AcknowledgeWarnings)
+            throw new IpcException("Review and acknowledge the warnings before saving: " + string.Join(" ", warnings.Select(f => f.Message)), IpcErrors.Blocked);
+        if (set.Policy == ReplicationPolicy.FullMirror && string.IsNullOrWhiteSpace(args.Reason))
+            throw new ArgumentException("Full Mirror can remove mail from Microsoft 365 after approval. A reason is required to enable it.");
+        var saved = Store.SaveSetWithMappings(set, mappings, args.Reason, actor);
+        engine.ConfigurationChanged();
+        return saved;
+    }
+
+    // ---- queue -----------------------------------------------------------------------------------------------
+
+    private QueuePage Queue(QueueArgs q)
+    {
+        OperationState? state = q.State != null && Enum.TryParse<OperationState>(q.State, true, out var s) ? s : null;
+        OperationKind? kind = q.Kind != null && Enum.TryParse<OperationKind>(q.Kind, true, out var k) ? k : null;
+        // "active" = everything not finished; the default view of the queue.
+        var where = "(? IS NULL OR o.state=?) AND (? IS NULL OR o.kind=?) AND (? IS NULL OR o.set_id=?)" + (q.State == "active" ? " AND o.state NOT IN (3,7)" : "");
+        object?[] args = [state, state, kind, kind, q.SetId, q.SetId];
+        var total = Store.Db.Scalar<long>($"SELECT COUNT(*) FROM operation o WHERE {where}", args);
+        var showSubjects = Store.Settings.LogSubjects;
+        var rows = Store.Db.Query($"""
+            SELECT o.id,o.kind,o.state,o.lane,o.set_id,IFNULL(a.id,''),IFNULL(f.path,''),o.mailbox_id,o.from_path,o.to_path,o.size,o.attempts,o.created,o.updated,o.next_attempt,
+                   o.reason,o.error_class,o.error,i.subject,o.approval_id
+            FROM operation o
+            LEFT JOIN tracked_item i ON i.id=o.tracked_item_id
+            LEFT JOIN source_folder f ON f.id=i.folder_id
+            LEFT JOIN source_account a ON a.id=f.account_id
+            WHERE {where}
+            ORDER BY CASE WHEN o.state IN (3,7) THEN 1 ELSE 0 END, o.updated DESC LIMIT ? OFFSET ?
+            """, r => new OperationView(r.L(0), r.E<OperationKind>(1).ToString(), r.E<OperationState>(2).ToString(), r.E<Lane>(3).ToString(), r.S(4), r.S(5), r.S(6), r.S(7), r.SN(8), r.SN(9),
+                r.LN(10), r.I(11), r.D(12)!.Value, r.D(13)!.Value, r.L(14) > 0 ? r.D(14) : null, r.SN(15), r.SN(16), r.SN(17), showSubjects ? r.SN(18) : null, r.LN(19)),
+            [.. args, Math.Clamp(q.Limit, 1, 2000), Math.Max(0, q.Offset)]);
+        return new QueuePage(rows, total);
+    }
+
+    private int Cancel(IReadOnlyList<long> ids, string actor)
+    {
+        var n = 0;
+        foreach (var id in ids)
+            n += Store.Db.Exec("UPDATE operation SET state=?, updated=?, reason='cancelled by the engineer' WHERE id=? AND state IN (0,4,5,6)", OperationState.Cancelled, Store.Now, id);
+        // In-flight and uncertain writes are never cancelled: their outcome must first be reconciled against the mailbox.
+        Store.Audit(actor, "queue.cancel", $"requested={ids.Count} cancelled={n}");
+        return n;
+    }
+
+    private void ResolveConflict(ResolveArgs q, string actor)
+    {
+        RequireReason(q.Reason);
+        var conflict = Store.Conflict(q.Id) ?? throw new KeyNotFoundException("That conflict no longer exists.");
+        if (conflict.Status != ConflictStatus.Open) return;
+        if (conflict.Kind is ConflictKind.BulkChangeApproval or ConflictKind.SoftDeleteApproval or ConflictKind.FolderRestructure)
+            throw new IpcException("This item is an approval request. Approve or reject it instead.", IpcErrors.Invalid);
+        switch (q.Resolution.ToLowerInvariant())
+        {
+            case "copy":
+                engine.Correlation.ResolveAmbiguousAsCopy(q.Id, actor, q.Reason);
+                if (Store.Conflict(q.Id)?.Status == ConflictStatus.Open) Store.CloseConflict(q.Id, ConflictStatus.Acknowledged, "kept", q.Reason, actor);
+                break;
+            case "dismiss":
+                // Nothing in the destination is changed: both copies stay where they are and the exception is recorded.
+                Store.CloseConflict(q.Id, ConflictStatus.Acknowledged, "kept", q.Reason, actor);
+                break;
+            default:
+                throw new ArgumentException("Resolution must be 'copy' or 'dismiss'.");
+        }
+        engine.Wake();
+    }
+
+    private List<ApprovalView> Approvals(ListArgs q)
+    {
+        var names = Store.Sets().ToDictionary(s => s.Id, s => s.Name);
+        return Store.Db.Query($"SELECT id,kind,set_id,created,status,summary,items,decided,decided_by FROM approval {(q.OpenOnly ? "WHERE status='pending'" : "")} ORDER BY id DESC LIMIT ?",
+            r => new ApprovalView(r.L(0), r.S(1), r.S(2), names.GetValueOrDefault(r.S(2), r.S(2)), r.D(3)!.Value, r.S(4), r.SN(5), r.I(6), r.D(7), r.SN(8)), Math.Clamp(q.Limit, 1, 5000));
+    }
+
+    // ---- exports ---------------------------------------------------------------------------------------------
+
+    private async Task<PathResult> ExportReportAsync(ReportArgs args, CancellationToken ct)
+    {
+        var formats = args.Format.ToLowerInvariant() switch
+        {
+            "pdf" => ReportFormats.Pdf, "csv" => ReportFormats.Csv, "json" => ReportFormats.Json, "all" or "" => ReportFormats.All,
+            _ => throw new ArgumentException("Format must be pdf, csv, json or all."),
+        };
+        var directory = string.IsNullOrWhiteSpace(args.Path) ? paths.Reports : Path.GetFullPath(args.Path);
+        Directory.CreateDirectory(directory);
+        // "cutover" runs a fresh check; otherwise the report uses the most recent stored verification and says so.
+        CutoverReport? cutover = args.Kind.Equals("cutover", StringComparison.OrdinalIgnoreCase) ? await engine.CutoverCheckAsync(VerifyLevel.Standard, ct) : null;
+        var verification = cutover?.Verification ?? (args.Kind.Equals("verification", StringComparison.OrdinalIgnoreCase) ? await engine.VerifyAsync(VerifyLevel.Standard, ct) : null);
+        var model = ReportBuilder.Build(Store, engine.Status(), verification, cutover, new ReportOptions { Redact = args.Redact });
+        var files = ReportExporter.Export(model, directory, formats);
+        Store.Audit("user", "report.export", $"{args.Format} redacted={args.Redact} files={files.Count}");
+        return new PathResult(files.Count == 1 ? files[0] : directory);
+    }
+
+    /// <summary>Configuration without anything secret: passwords and tokens live outside the database and are not included.</summary>
+    public object RedactedConfiguration() => new
+    {
+        product = "SnelsonServer MailBridge",
+        version = MigrationEngine.Version,
+        exported = DateTimeOffset.UtcNow,
+        note = "Contains no passwords, tokens or message content. Passwords must be entered again after import.",
+        job = Store.Job,
+        settings = Store.Settings,
+        sources = Store.SourceAccounts(),
+        mailboxes = Store.TargetMailboxes().Select(m => m with { Settings = m.Settings.Where(kv => !kv.Key.Equals("homeAccountId", StringComparison.OrdinalIgnoreCase)).ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.OrdinalIgnoreCase) }),
+        sets = Store.Sets(),
+        mappings = Store.Mappings(),
+    };
+
+    private string ExportConfiguration(string path)
+    {
+        path = Path.GetFullPath(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, JsonSerializer.Serialize(RedactedConfiguration(), new JsonSerializerOptions(J) { WriteIndented = true }));
+        Store.Audit("user", "config.export", null);
+        return path;
+    }
+
+    /// <summary>A support bundle: status, issues, recent activity without subjects, configuration without secrets, and the scrubbed logs.</summary>
+    private string ExportDiagnostics(string path)
+    {
+        path = Path.GetFullPath(path);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        if (File.Exists(path)) File.Delete(path);
+        var indented = new JsonSerializerOptions(J) { WriteIndented = true };
+        using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+        {
+            void Add(string name, object value)
+            {
+                using var w = new StreamWriter(zip.CreateEntry(name).Open());
+                w.Write(JsonSerializer.Serialize(value, indented));
+            }
+            Add("status.json", engine.Status());
+            Add("configuration.json", RedactedConfiguration());
+            Add("issues.json", Store.Issues(false, 5000));
+            Add("conflicts.json", Store.Conflicts(false, 5000));
+            Add("activity.json", Store.Activities(5000).Select(x => x with { Subject = null }));
+            Add("environment.json", new
+            {
+                os = System.Runtime.InteropServices.RuntimeInformation.OSDescription,
+                runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
+                architecture = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString(),
+                freeDiskBytes = engine.Context.FreeDiskBytes(),
+            });
+            if (Directory.Exists(paths.Logs))
+                foreach (var f in Directory.GetFiles(paths.Logs, "*.log").OrderByDescending(f => f).Take(7))
+                {
+                    using var w = new StreamWriter(zip.CreateEntry("logs/" + Path.GetFileName(f)).Open());
+                    using var r = new StreamReader(new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+                    while (r.ReadLine() is { } line) w.WriteLine(FileLog.Scrub(line));   // scrubbed a second time on the way out
+                }
+        }
+        Store.Audit("user", "diagnostics.export", null);
+        log.Write("info", "Diagnostics bundle exported.");
+        return path;
+    }
+}
