@@ -86,7 +86,7 @@ network or Exchange Online throttling, which will dominate in practice.
 | Peak working set (includes the synthetic mailboxes held in memory) | 243 MiB | 327 MiB |
 | Database size | 9.2 MiB (≈1.9 kB/item) | 86.7 MiB (≈1.8 kB/item) |
 
-UI responsiveness has **not** been measured: WPF cannot run in this environment (L11).
+UI responsiveness has **not** been measured, and the WPF application has never been rendered: WPF cannot run in this environment (L11). `tests/MailBridge.App.Tests` (41) covers the view models against a real in-process agent and static checks of the XAML only.
 
 ## Smallest remaining live validation
 
@@ -107,5 +107,5 @@ test mailboxes, a throwaway POP3/IMAP source account, the Entra registration fro
 | L8 | Add a mailbox from a second test tenant and a second replication set | Each set uploads only to its own tenant |
 | L9 | Repeat L3 with 32-bit Outlook; lock the PC, sleep it for 15 minutes, restart Outlook, reboot | Migration resumes each time; the gap is listed in Live Activity; no duplicates |
 | L10 | Kill `MailBridge.Agent.exe` during a large upload and restart; run `Upgrade-MailBridge.ps1` with a higher version; run `Get-MailBridgeHealth.ps1` as SYSTEM; `Uninstall-MailBridge.ps1` | No duplicates after the kill; state survives the upgrade; health reports stale after 10 minutes without the agent; uninstall leaves 365 content and the user's data folder as documented |
-| L11 | Scroll and filter the Migration Queue during a 50,000-item backfill | The window stays responsive |
+| L11 | Open every page in light and dark themes at 1366×768 and at 150 % scaling; use keyboard only; use the tray menu; drag folders in Folder Mappings; scroll and filter the Migration Queue during a 50,000-item backfill | Every page renders and works; the window stays responsive |
 | L12 | Certificate sign-in (optional) | Confirms which `.default` scope the IMAP endpoint accepts (see entra-setup.md §6) |
