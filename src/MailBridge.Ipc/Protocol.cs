@@ -10,7 +10,7 @@ namespace MailBridge.Ipc;
 /// <summary>
 /// Local-only control channel between the per-user agent, the desktop application and the command line.
 /// A named pipe restricted to the current Windows user; remote (network) clients are explicitly denied.
-/// One JSON document per line in each direction. No credentials or message content ever cross it.
+/// One JSON document per line in each direction. No message content ever crosses it; a source password crosses it once, when the user saves an account, and is never returned.
 /// </summary>
 public static class IpcProtocol
 {

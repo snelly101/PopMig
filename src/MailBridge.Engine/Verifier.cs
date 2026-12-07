@@ -181,7 +181,10 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
         var report = new VerificationReport(runId, level, started, ctx.Now, results);
         Db.Exec("UPDATE verification_run SET finished=?, summary=? WHERE id=?", report.Finished,
             JsonSerializer.Serialize(new { clean = report.Clean, folders = results.Count, migrated = results.Sum(r => r.Migrated), missing = results.Sum(r => r.Missing) }, Store.Json), runId);
-        Store.SetMeta("lastVerification", JsonSerializer.Serialize(new LastVerification(runId, level.ToString(), report.Finished, report.Clean, setId == null && mappingId == null), Store.Json));
+        // A verification of one set or mapping must not replace the record of the last verification of everything.
+        var hard = results.Any(r => r.Missing > 0 || r.DeepMismatch > 0 || r.Unverified > 0 || !r.ScanCurrent);
+        Store.SetMeta(setId == null && mappingId == null ? "lastVerification" : "lastScopedVerification",
+            JsonSerializer.Serialize(new LastVerification(runId, level.ToString(), report.Finished, report.Clean, setId == null && mappingId == null, hard), Store.Json));
         Store.Activity(null, null, "verify", report.Clean ? "clean" : "discrepancies", (long)(report.Finished - started).TotalMilliseconds, detail: $"{level}: {results.Count} folder(s)");
         return report;
 
@@ -285,4 +288,5 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
     }
 }
 
-public sealed record LastVerification(long RunId, string Level, DateTimeOffset Finished, bool Clean, bool AllScopes);
+/// <param name="Hard">Mail is missing, unverified, differs in content, or a folder could not be listed: never excusable by acknowledged exceptions.</param>
+public sealed record LastVerification(long RunId, string Level, DateTimeOffset Finished, bool Clean, bool AllScopes, bool Hard = false);

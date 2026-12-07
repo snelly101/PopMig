@@ -13,7 +13,7 @@ public sealed record EngineStatus
 {
     public string Version { get; init; } = "";
     public DateTimeOffset GeneratedAt { get; init; }
-    /// <summary>paused, safety-stop, auth-required, offline, backfilling, reconciling, attention, monitoring, idle</summary>
+    /// <summary>paused, auth-required, offline, backfilling, reconciling, attention, monitoring, idle</summary>
     public string State { get; init; } = "idle";
     public string StateText { get; init; } = "";
     public bool Paused { get; init; }
@@ -229,7 +229,8 @@ public sealed class StatusBuilder(EngineContext ctx)
         {
             var lastChange = Database.Date(Db.Scalar<long?>("SELECT MAX(updated) FROM operation"));
             if (lastChange > lastVerify.Finished) reasons.Add("Mail was copied or moved after the last verification; verify again.");
-            if (!lastVerify.Clean && reasons.Count == 0 && exceptions.Count == 0) reasons.Add("The last verification reported discrepancies.");
+            if (lastVerify.Hard) reasons.Add("The last verification found mail that is missing, unverified or different in the destination.");
+            else if (!lastVerify.Clean && reasons.Count == 0 && exceptions.Count == 0) reasons.Add("The last verification reported discrepancies.");
             if (lastVerify.Level == nameof(VerifyLevel.Quick)) reasons.Add("Only a quick ledger check was run; run a standard or deep verification.");
         }
 

@@ -104,7 +104,8 @@ It changes nothing else. In particular it does not pause anything.
 | "No verification of all mappings has been run." | A verification of **all** mappings has been run. A verification limited to one set or mapping replaces the stored result and brings this reason back. |
 | "Mail was copied or moved after the last verification; verify again." | A verification is newer than the last destination write. With monitoring still running, any later upload brings this reason back. |
 | "Only a quick ledger check was run; run a standard or deep verification." | A standard or deep verification has been run. |
-| "The last verification reported discrepancies." | The verification is clean. **Caution:** in the current code this reason is only raised when there are no acknowledged exceptions at all. With any acknowledged exception present, a verification that is not clean no longer blocks and the state is *ReadyWithAcknowledgedExceptions*. Always read the verification itself. |
+| "The last verification found mail that is missing, unverified or different in the destination." | The verification finds no missing, unverified or content-mismatched mail and every folder could be listed. Acknowledged exceptions never excuse this. |
+| "The last verification reported discrepancies." | The verification is clean, or its remaining discrepancies (failed items, destination changes by the user, items awaiting a decision) are acknowledged as exceptions. Always read the verification itself. |
 
 ### What each verification level proves
 

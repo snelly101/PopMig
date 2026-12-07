@@ -67,7 +67,7 @@ public sealed record DecideArgs(long Id, bool Approve, string Reason);
 public sealed record SafetyArgs(bool On);
 public sealed record VerifyArgs(VerifyLevel Level = VerifyLevel.Standard, string? SetId = null, string? MappingId = null, bool QueueMissing = false);
 public sealed record CutoverArgs(VerifyLevel Level = VerifyLevel.Standard);
-/// <summary>Format: pdf, csv or json. Kind: summary, verification, exceptions, audit or cutover.</summary>
+/// <summary>Format: pdf, csv or json. Kind: summary (uses the last stored verification), verification (verifies first) or cutover (runs the cutover check first). Every report includes exceptions and the audit trail.</summary>
 public sealed record ReportArgs(string Format, string Path, string Kind = "summary", bool Redact = true);
 public sealed record PathArgs(string Path);
 public sealed record PathResult(string Path);

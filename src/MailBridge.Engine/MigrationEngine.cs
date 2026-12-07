@@ -320,6 +320,17 @@ public sealed class MigrationEngine : IAsyncDisposable
                 var summary = await CorrelateAsync(ct);
                 await Executor.FulfilContentRequestsAsync(ct);
                 var now = Context.Now;
+                // The process can stay alive across sleep or hibernation: a heartbeat that is suddenly old is a gap too.
+                if (long.TryParse(Store.GetMeta("heartbeat"), out var hb))
+                {
+                    var last = DateTimeOffset.FromUnixTimeMilliseconds(hb);
+                    if (now - last > TimeSpan.FromSeconds(Math.Max(180, Context.Settings.IncrementalPollSeconds * 3)))
+                    {
+                        Store.SetMeta("monitoringGap", $"{hb}|{now.ToUnixTimeMilliseconds()}");
+                        Store.Db.Exec("UPDATE source_folder SET hint=1");
+                        Store.Activity(null, null, "gap-detected", "observed", detail: $"not monitoring between {last:u} and {now:u} (sleep or suspension); all folders will be reconciled");
+                    }
+                }
                 Store.SetMeta("heartbeat", now.ToUnixTimeMilliseconds().ToString());
                 if (now - _lastDailyReconcile >= TimeSpan.FromSeconds(Context.Settings.FullReconcileSeconds))
                 {

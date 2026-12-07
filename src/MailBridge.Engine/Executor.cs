@@ -190,7 +190,8 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         var scope = sourceSide ? "src:" + (folder?.AccountId ?? "?") : "dst:" + mailbox.Id;
         var who = sourceSide ? $"source account '{Store.SourceAccount(folder?.AccountId ?? "")?.Name}'" : $"Microsoft 365 mailbox {mailbox.MailboxAddress}";
         var breaker = sourceSide ? ctx.SourceBreaker(folder?.AccountId ?? "?") : ctx.TargetBreaker(mailbox.Id);
-        breaker.Fail(cls, ex.Message, ctx.Now, s, (ex as ThrottledException)?.RetryAfter);
+        // A full local disk is this computer's problem, not the account's: it must not open the account's breaker.
+        if (cls != ErrorClass.Disk) breaker.Fail(cls, ex.Message, ctx.Now, s, (ex as ThrottledException)?.RetryAfter);
         ctx.Log.Write("warn", $"operation {op.Id} ({op.Kind}) failed [{cls}] on {scope}: {ex.GetType().Name}");
 
         // A write that had begun and did not end with a definite server refusal has an unknown outcome.
@@ -361,7 +362,9 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
                 return;
             }
 
-            if (target.Mapping.Duplicates != DuplicatePolicy.CopyAll)
+            // An engineer who reviewed a possible match and chose 'copy' has decided: upload without matching again.
+            var forcedCopy = Db.Scalar<long>("SELECT COUNT(*) FROM conflict WHERE operation_id=? AND kind=? AND resolution='copy'", op.Id, ConflictKind.UncertainMatch) > 0;
+            if (target.Mapping.Duplicates != DuplicatePolicy.CopyAll && !forcedCopy)
             {
                 var matches = index.Unclaimed(mailbox.Id, path, indexed.RowId, indexed.UidValidity, headerFp, 0);
                 if (matches.Count > 0)
@@ -525,6 +528,9 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         {
             if (set.Policy != ReplicationPolicy.FullMirror || !set.Switches.DeletionHandling) { Cancel(op, "deletion handling is not enabled for this replication set"); return; }
             if (item.State != ItemState.Departed) { Cancel(op, "source message is present again; deletion withdrawn"); return; }
+            var origin = Store.Folder(item.FolderId);
+            var originTarget = origin == null ? null : ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(origin));
+            if (originTarget?.Mapping.Paused == true) throw new Deferred("mapping is paused", TimeSpan.FromSeconds(60));
             var trash = await conn.GetDeletedItemsPathAsync(ct);
             if (trash == null) { Store.SetOpState(op.Id, OperationState.Blocked, "Deleted Items folder could not be identified"); return; }
             toPath = trash;

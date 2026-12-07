@@ -98,7 +98,7 @@ Error codes and how the agent maps them:
 | `outlook-not-running`, `store-unavailable`, `folder-not-found`, `profile-changed`, `new-outlook-unsupported`, `outlook-busy`* | `ProviderUnavailableException` (class *unavailable*) |
 | `item-not-found` | `FetchMimeAsync` returns `null`; `FetchMetadataAsync` simply omits the item |
 | `security-prompt-denied` | `UnauthorizedAccessException` (class *permission*) |
-| `body-not-available`* | `OutlookBodyNotAvailableException` (class *transient*; retried later) |
+| `body-not-available`* | `ItemNotReadyException` (wrapping `OutlookBodyNotAvailableException`): the item waits, is retried every five minutes without using its retry budget, and a `body-not-downloaded` warning is shown |
 | `internal`, `bad-request`*, unknown codes | `OutlookHelperException` (class *transient*) |
 
 \* additions to the minimum set of codes.

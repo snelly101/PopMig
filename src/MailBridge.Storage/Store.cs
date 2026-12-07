@@ -122,7 +122,7 @@ public sealed class Store : IDisposable
     /// <summary>Removing configuration never deletes mailbox content; local tracking rows are kept for evidence unless purged explicitly.</summary>
     public void DeleteSet(string id, string actor) => Db.Tx(() =>
     {
-        Db.Exec("UPDATE operation SET state=?, updated=?, reason='replication set removed' WHERE set_id=? AND state IN (0,4,5)", OperationState.Cancelled, Now, id);
+        Db.Exec("UPDATE operation SET state=?, updated=?, reason='replication set removed' WHERE set_id=? AND state IN (0,2,4,5)", OperationState.Cancelled, Now, id);
         Db.Exec("DELETE FROM replication_set WHERE id=?", id);
         Audit(actor, "set.delete", id);
     });

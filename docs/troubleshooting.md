@@ -74,7 +74,7 @@ hours, on battery, metered connection).
 | No snapshot file is ever written | The Health folder does not exist (it is created only by the installer), or snapshots are switched off (`healthSnapshotEnabled`, or registry `HealthSnapshots` = 0). The log shows "Health snapshot could not be written" for permission problems. | Repair the installation; check the two switches. |
 | "health snapshot unreadable" (exit 4 from the CLI, 1 from the script) | A snapshot file is damaged or unreadable. | Delete it; the agent rewrites it within 30 seconds. |
 | Status shows a monitoring gap (`monitoringGapFrom`/`To`), activity "gap-detected" | At agent start the last heartbeat was older than the larger of 180 s and three poll intervals: MailBridge was not running in between (shutdown, sign-out, crash, or sleep that ended with an agent restart). Every folder has been flagged for a complete rescan. | Let the rescans finish; moves and deletions made during the gap are worked out from the complete listings. Run a verification afterwards. The gap stays in the status and in reports as a record. |
-| Computer slept and resumed while the agent kept running | **No gap is recorded in this case**: the gap check runs only when the agent starts. After resume the elapsed poll and reconcile intervals make every monitored folder due for a scan. | If the outage mattered, request a delta (`--delta`) and verify. |
+| Computer slept and resumed while the agent kept running | The engine notices that its heartbeat is suddenly older than the same threshold, records the gap ("gap-detected … sleep or suspension") and marks every folder for reconciliation. | Nothing; verify if the outage mattered. |
 | "The local state database failed its integrity check" (`database-integrity`) | SQLite reported corruption at start. | Stop MailBridge. Restore the data folder from a backup, or start a new migration state. Ownership cannot be rebuilt from content alone; see [admin-guide.md](admin-guide.md#12-backup-and-moving-a-job-to-another-computer). |
 | History is not being imported although the state is healthy | Backfill is held back: outside `backfillHours`, on battery with `pauseOnBattery`, or on a metered connection with `pauseOnMetered`. New mail and moves still run. | Change the setting or wait. |
 | Uploads stop, issue `disk` "The local disk is full or nearly full." | Less than `minFreeDiskBytes` (default 512 MiB) free on the drive holding the spool folder, or a disk-full error while spooling. Retried every 5 minutes. | Free space. Work resumes by itself. |
@@ -211,15 +211,16 @@ Conflicts are decisions only a person may take. An open conflict keeps cutover r
 | `UncertainMatch` | Duplicate policy *Review uncertain*: a message without Message-ID looks like one already in the destination folder. The upload is *Blocked*. | See the note below. |
 | `UncertainWrite` | An interrupted upload or move could not be reconciled unambiguously. The operation is frozen so that no duplicate is created. | Inspect the destination folder (the conflict detail lists candidate UIDs). See the note below. |
 
-> **Note on `UncertainMatch` and `UncertainWrite` (current behaviour of the code).** Closing
-> the conflict, with either option, does **not** release the blocked operation: it stays
-> *Blocked* and keeps readiness at *Not ready* until it is cancelled from the queue. A cancelled
-> upload then shows as *missing* in verification; re-queuing it runs the same duplicate check
-> again. There is no "upload anyway" or "accept the existing message" action for a single item.
-> Practical routes: for `UncertainMatch`, change the mapping's duplicate policy (`SkipExisting`
-> to accept the existing message, `CopyAll` to upload regardless), cancel the blocked operation
-> and re-queue missing items from a verification; for `UncertainWrite`, check the destination by
-> hand first so that the choice does not create a duplicate.
+> **Resolving `UncertainMatch` and `UncertainWrite`.** Both hold one operation in state *Blocked*.
+> Resolve the conflict with a reason:
+> - **copy** (held uploads only): the operation is released and the message is uploaded as a new copy,
+>   without matching again. Use it when you have checked that the destination does not already hold it,
+>   or a second copy is acceptable.
+> - **dismiss**: the operation is cancelled and the destination is left exactly as it is; the decision is
+>   recorded as an acknowledged exception.
+>
+> A move with an uncertain outcome can only be dismissed; it is never sent again on a guess. Check the
+> destination folders named in the conflict, then run a verification, which reports the true state.
 
 ## 7. Mapping validation messages
 

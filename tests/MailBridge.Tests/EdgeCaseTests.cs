@@ -249,4 +249,55 @@ public class EdgeCaseTests
         Assert.Equal(150, dst.Count("INBOX"));
         Assert.Equal(50, dst.Count("A"));
     }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Possible_match_held_for_review_is_released_or_dismissed_by_the_engineer(bool uploadCopy)
+    {
+        await using var rig = new Rig();
+        var src = rig.AddSource("held@old.example");
+        var dst = rig.AddMailbox("held@new.example");
+        rig.AddSet("s");
+        src.Folder("Inbox");
+        rig.Map("s", "held@old.example", "Inbox", "held@new.example", "INBOX", customise: m => m with { Duplicates = DuplicatePolicy.ReviewUncertain });
+        var bytes = Mime.Build("no id, maybe already there", messageId: "");
+        dst.UserAdd("INBOX", bytes);
+        src.Deliver("Inbox", bytes);
+        await rig.SyncAsync();
+        Assert.Equal(1, dst.Count("INBOX"));
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM operation WHERE state=5"));
+        var conflict = rig.Count("SELECT MAX(id) FROM conflict WHERE status=0");
+
+        Assert.True(rig.Engine.Correlation.ResolveHeldOperation(conflict, uploadCopy, "engineer", "reviewed"));
+        await rig.SyncAsync();
+        Assert.Equal(uploadCopy ? 2 : 1, dst.Count("INBOX"));
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE state=5"));
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM conflict WHERE status=0"));
+    }
+
+    [Fact]
+    public async Task Missing_mail_is_never_ready_even_with_acknowledged_exceptions_and_a_scoped_verify_keeps_the_full_record()
+    {
+        await using var rig = new Rig();
+        var src = rig.AddSource("ready@old.example");
+        var dst = rig.AddMailbox("ready@new.example");
+        rig.AddSet("s");
+        src.Folder("Inbox");
+        rig.Map("s", "ready@old.example", "Inbox", "ready@new.example", "INBOX");
+        for (var i = 0; i < 3; i++) src.Deliver("Inbox", Mime.Build($"ready {i}"));
+        await rig.SyncAsync();
+        Assert.Equal("Ready", (await rig.Engine.CutoverCheckAsync(VerifyLevel.Standard, default)).Readiness);
+
+        // A verification of one set must not erase the record of the full verification.
+        await rig.Engine.VerifyAsync(VerifyLevel.Standard, default, "s");
+        Assert.Equal("Ready", rig.Engine.Status().CutoverReadiness);
+
+        // An acknowledged, unrelated warning must not excuse mail that is missing from the destination.
+        rig.Store.RaiseIssue(IssueSeverity.Warning, "test-warning", "local", "unrelated", "none");
+        rig.Store.Db.Exec("UPDATE issue SET acknowledged=1");
+        Assert.Equal("ReadyWithAcknowledgedExceptions", (await rig.Engine.CutoverCheckAsync(VerifyLevel.Standard, default)).Readiness);
+        dst.UserDelete("INBOX", dst.Folders["INBOX"].Messages[0].Uid);
+        Assert.Equal("NotReady", (await rig.Engine.CutoverCheckAsync(VerifyLevel.Standard, default)).Readiness);
+    }
 }

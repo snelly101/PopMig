@@ -338,6 +338,7 @@ public sealed class CorrelationService(EngineContext ctx)
     {
         var conflict = Store.Conflict(conflictId);
         if (conflict?.ItemId == null || conflict.Status != ConflictStatus.Open) return;
+        if (conflict.Kind != ConflictKind.AmbiguousMove) return;
         var item = Store.Item(conflict.ItemId.Value);
         if (item == null) return;
         var set = Store.Set(item.SetId);
@@ -348,5 +349,29 @@ public sealed class CorrelationService(EngineContext ctx)
             PlanUpload(set, item, Store.Folders().ToDictionary(f => f.Id), ctx.Mapping);
             Store.CloseConflict(conflictId, ConflictStatus.Resolved, "copy", reason, actor);
         });
+    }
+
+    /// <summary>
+    /// Engineer decision on an operation frozen for review (possible existing match, or a write with an unknown
+    /// outcome). <paramref name="proceed"/> releases the operation: a held upload is sent as a new copy.
+    /// Otherwise the operation is cancelled and the destination is left exactly as it is. A frozen move can
+    /// only be cancelled: it is never re-sent on a guess.
+    /// </summary>
+    public bool ResolveHeldOperation(long conflictId, bool proceed, string actor, string reason)
+    {
+        var conflict = Store.Conflict(conflictId);
+        if (conflict?.OperationId == null || conflict.Status != ConflictStatus.Open) return false;
+        if (conflict.Kind is not (ConflictKind.UncertainMatch or ConflictKind.UncertainWrite)) return false;
+        var op = Store.Operation(conflict.OperationId.Value);
+        if (proceed && op != null && op.Kind != OperationKind.Upload)
+            throw new InvalidOperationException("A move with an uncertain outcome cannot be sent again. Check the destination, then dismiss the conflict; a later verification reports the true state.");
+        Db.Tx(() =>
+        {
+            Store.CloseConflict(conflictId, proceed ? ConflictStatus.Resolved : ConflictStatus.Acknowledged, proceed ? "copy" : "kept", reason, actor);
+            if (op == null || op.State != OperationState.Blocked) return;
+            if (proceed) Store.SetOpState(op.Id, OperationState.Planned, "released by engineer: upload as a new copy");
+            else Store.SetOpState(op.Id, OperationState.Cancelled, "engineer decision: destination left as it is");
+        });
+        return true;
     }
 }

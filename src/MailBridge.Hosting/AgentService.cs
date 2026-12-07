@@ -369,10 +369,12 @@ public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, S
         switch (q.Resolution.ToLowerInvariant())
         {
             case "copy":
+                if (engine.Correlation.ResolveHeldOperation(q.Id, true, actor, q.Reason)) break;
                 engine.Correlation.ResolveAmbiguousAsCopy(q.Id, actor, q.Reason);
                 if (Store.Conflict(q.Id)?.Status == ConflictStatus.Open) Store.CloseConflict(q.Id, ConflictStatus.Acknowledged, "kept", q.Reason, actor);
                 break;
             case "dismiss":
+                if (engine.Correlation.ResolveHeldOperation(q.Id, false, actor, q.Reason)) break;
                 // Nothing in the destination is changed: both copies stay where they are and the exception is recorded.
                 Store.CloseConflict(q.Id, ConflictStatus.Acknowledged, "kept", q.Reason, actor);
                 break;
@@ -398,6 +400,7 @@ public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, S
             "pdf" => ReportFormats.Pdf, "csv" => ReportFormats.Csv, "json" => ReportFormats.Json, "all" or "" => ReportFormats.All,
             _ => throw new ArgumentException("Format must be pdf, csv, json or all."),
         };
+        if (args.Kind.ToLowerInvariant() is not ("" or "summary" or "verification" or "cutover")) throw new ArgumentException("Kind must be summary, verification or cutover.");
         var directory = string.IsNullOrWhiteSpace(args.Path) ? paths.Reports : Path.GetFullPath(args.Path);
         Directory.CreateDirectory(directory);
         // "cutover" runs a fresh check; otherwise the report uses the most recent stored verification and says so.
