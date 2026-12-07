@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <ProjectReference Include="..\..\src\MailBridge.Connectors.Outlook\MailBridge.Connectors.Outlook.csproj" />
+    <!-- Platform-neutral helper logic is compiled into the tests as source: the helper itself targets Windows only. -->
+    <Compile Include="..\..\src\MailBridge.OutlookHelper\HelperLogic.cs" Link="Helper\HelperLogic.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+</Project>
