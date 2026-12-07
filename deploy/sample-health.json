@@ -1,0 +1,23 @@
+{
+  "version": "0.1.0",
+  "user": "CONTOSO\\alice",
+  "sessionAvailable": true,
+  "heartbeat": "2026-12-07T09:41:30Z",
+  "state": "syncing",
+  "activeAccounts": 2,
+  "activeMappings": 3,
+  "progress": {
+    "inScope": 48210,
+    "done": 31876,
+    "pending": 16331,
+    "failed": 3
+  },
+  "bytesCopied": 5368709120,
+  "queueDepth": 412,
+  "pendingMoves": 7,
+  "conflicts": 1,
+  "errors": 3,
+  "lastSuccessfulCheck": "2026-12-07T09:40:02Z",
+  "authRequired": false,
+  "cutoverReadiness": "notReady"
+}

@@ -1,0 +1,142 @@
+<!--
+  SnelsonServer MailBridge - per-machine x64 MSI.
+
+  Builds on Windows only:
+      dotnet build installer\MailBridge.Installer.wixproj -c Release ^
+          -p:MailBridgePublishDir=<repo>\artifacts\publish\win-x64 -p:AcceptEula=wix7
+
+  Normally invoked by scripts\build.ps1. See installer\README.md for the properties, the WiX
+  licence / Open Source Maintenance Fee position and the list of things not yet validated on Windows.
+
+  NOT YET BUILT: this project was authored on a Linux host where WiX cannot run.
+-->
+<Project Sdk="WixToolset.Sdk/7.0.1" InitialTargets="MailBridgeCheckInputs">
+
+  <PropertyGroup>
+    <OutputType>Package</OutputType>
+    <InstallerPlatform>x64</InstallerPlatform>
+
+    <!-- Version: Directory.Build.props supplies $(Version); scripts\build.ps1 passes -p:Version explicitly. -->
+    <ProductVersion Condition="'$(ProductVersion)' == ''">$(Version)</ProductVersion>
+    <OutputName>SnelsonServer.MailBridge-$(ProductVersion)-x64</OutputName>
+
+    <!--
+      The repository uses central package management and lock files for the product projects.
+      Directory.Packages.props is owned by the application engineers and does not list WiX packages,
+      so the installer project opts out and pins exact versions itself (see the PackageReference below).
+    -->
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+
+    <!--
+      Directory holding the self-contained publish layout (MailBridge.exe, MailBridge.UI.exe,
+      MailBridge.Agent.exe, OutlookHelper\x64, OutlookHelper\x86, licences, docs).
+      Deliberately NOT called PublishDir: that name is a well-known MSBuild property with SDK defaults.
+    -->
+    <MailBridgePublishDir Condition="'$(MailBridgePublishDir)' == ''">$(MSBuildThisFileDirectory)..\artifacts\publish\win-x64</MailBridgePublishDir>
+    <MailBridgePublishDir>$([MSBuild]::EnsureTrailingSlash('$(MailBridgePublishDir)'))</MailBridgePublishDir>
+
+    <!-- Optional icon. installer\assets\app.ico is a generated placeholder (see assets\README.md). -->
+    <MailBridgeIconPath>$(MSBuildThisFileDirectory)assets\app.ico</MailBridgeIconPath>
+    <HasAppIcon>false</HasAppIcon>
+    <HasAppIcon Condition="Exists('$(MailBridgeIconPath)')">true</HasAppIcon>
+
+    <DefineConstants>$(DefineConstants);ProductVersion=$(ProductVersion);HasAppIcon=$(HasAppIcon)</DefineConstants>
+  </PropertyGroup>
+
+  <!--
+    WiX v7 EULA / Open Source Maintenance Fee (OSMF).
+    WiX v7 refuses to be used until the OSMF EULA has been accepted. Accepting it is a business
+    decision (the fee applies to revenue-generating use by organisations with annual gross revenue of
+    US$10,000 or more), so acceptance is NOT hard-coded here. Accept explicitly by ONE of:
+      * scripts\build.ps1 -AcceptWixEula            (passes -p:AcceptEula=wix7)
+      * environment variable MAILBRIDGE_WIX_ACCEPT_EULA=wix7 on the build agent
+      * dotnet build ... -p:AcceptEula=wix7
+      * once per user and machine:  wix eula accept wix7
+    See installer\README.md, section "WiX licence and maintenance fee".
+  -->
+  <PropertyGroup Condition="'$(AcceptEula)' == '' and '$(MAILBRIDGE_WIX_ACCEPT_EULA)' != ''">
+    <AcceptEula>$(MAILBRIDGE_WIX_ACCEPT_EULA)</AcceptEula>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Named bind path used by Package.wxs: !(bindpath.Publish) -->
+    <BindPath Include="$(MailBridgePublishDir)" BindName="Publish" />
+    <PackageReference Include="WixToolset.Util.wixext" Version="[7.0.1]" />
+  </ItemGroup>
+
+  <!--
+    ===================================================================================================
+    SIGNING HOOKS
+    No certificate, key or password is stored in or referenced from the repository. Configuration comes
+    from MSBuild properties or the environment variables shown (MSBuild exposes environment variables as
+    properties). The signing key must live in the Windows certificate store / an HSM / Azure.
+
+      MailBridgeSign=true                        request signing (scripts\build.ps1 -Sign sets this)
+      SignToolPath          | MAILBRIDGE_SIGNTOOL_PATH             path to signtool.exe (default: signtool.exe on PATH)
+      SignTimestampUrl      | MAILBRIDGE_SIGN_TIMESTAMP_URL        RFC 3161 timestamp server
+    Either a certificate in the certificate store (private key stays in the store / on a token):
+      CertificateThumbprint | MAILBRIDGE_SIGN_CERT_THUMBPRINT      SHA-1 thumbprint of the code-signing certificate
+    or Azure Trusted Signing (credentials are supplied by the Azure identity environment, never here):
+      TrustedSigningDlibPath     | MAILBRIDGE_TRUSTED_SIGNING_DLIB       path to Azure.CodeSigning.Dlib.dll
+      TrustedSigningMetadataPath | MAILBRIDGE_TRUSTED_SIGNING_METADATA   path to metadata.json (endpoint, account, profile)
+
+    Behaviour:
+      * MailBridgeSign not true                  -> MSI is not signed; a visible warning is emitted.
+      * MailBridgeSign=true and configured       -> WiX calls the SignMsi target below after building the MSI.
+      * MailBridgeSign=true but not configured   -> the build fails (an explicit request must not be silently skipped).
+    The executables inside the package are signed beforehand by scripts\build.ps1 using the same settings.
+    ===================================================================================================
+  -->
+  <PropertyGroup>
+    <SignToolPath Condition="'$(SignToolPath)' == ''">$(MAILBRIDGE_SIGNTOOL_PATH)</SignToolPath>
+    <SignToolPath Condition="'$(SignToolPath)' == ''">signtool.exe</SignToolPath>
+    <CertificateThumbprint Condition="'$(CertificateThumbprint)' == ''">$(MAILBRIDGE_SIGN_CERT_THUMBPRINT)</CertificateThumbprint>
+    <TrustedSigningDlibPath Condition="'$(TrustedSigningDlibPath)' == ''">$(MAILBRIDGE_TRUSTED_SIGNING_DLIB)</TrustedSigningDlibPath>
+    <TrustedSigningMetadataPath Condition="'$(TrustedSigningMetadataPath)' == ''">$(MAILBRIDGE_TRUSTED_SIGNING_METADATA)</TrustedSigningMetadataPath>
+
+    <MailBridgeSignMode>none</MailBridgeSignMode>
+    <MailBridgeSignMode Condition="'$(CertificateThumbprint)' != ''">thumbprint</MailBridgeSignMode>
+    <MailBridgeSignMode Condition="'$(TrustedSigningDlibPath)' != '' and '$(TrustedSigningMetadataPath)' != ''">trustedSigning</MailBridgeSignMode>
+
+    <SignTimestampUrl Condition="'$(SignTimestampUrl)' == ''">$(MAILBRIDGE_SIGN_TIMESTAMP_URL)</SignTimestampUrl>
+    <SignTimestampUrl Condition="'$(SignTimestampUrl)' == '' and '$(MailBridgeSignMode)' == 'trustedSigning'">http://timestamp.acs.microsoft.com</SignTimestampUrl>
+    <SignTimestampUrl Condition="'$(SignTimestampUrl)' == ''">http://timestamp.digicert.com</SignTimestampUrl>
+
+    <!-- SignOutput is the WiX SDK switch that makes the build call the SignMsi target. -->
+    <SignOutput Condition="'$(MailBridgeSign)' == 'true' and '$(MailBridgeSignMode)' != 'none'">true</SignOutput>
+  </PropertyGroup>
+
+  <Target Name="MailBridgeCheckInputs" Condition="'$(MSBuildRestoreSessionId)' == ''">
+    <Error Condition="'$(OS)' != 'Windows_NT'"
+           Text="The MailBridge MSI can only be built on Windows (WiX depends on Windows Installer). Use scripts/build.sh for the non-MSI build." />
+    <Error Condition="'$(ProductVersion)' == ''"
+           Text="ProductVersion is empty. Pass -p:Version=x.y.z or build from inside the repository so that Directory.Build.props is found." />
+    <Error Condition="!Exists('$(MailBridgePublishDir)MailBridge.UI.exe') or !Exists('$(MailBridgePublishDir)MailBridge.exe') or !Exists('$(MailBridgePublishDir)MailBridge.Agent.exe')"
+           Text="Publish layout not found or incomplete in '$(MailBridgePublishDir)' (expected MailBridge.exe, MailBridge.UI.exe and MailBridge.Agent.exe). Run scripts\build.ps1, or pass -p:MailBridgePublishDir=&lt;path&gt;." />
+    <Error Condition="!Exists('$(MailBridgePublishDir)OutlookHelper\x64\MailBridge.OutlookHelper.exe') or !Exists('$(MailBridgePublishDir)OutlookHelper\x86\MailBridge.OutlookHelper.exe')"
+           Text="Publish layout in '$(MailBridgePublishDir)' lacks OutlookHelper\x64 or OutlookHelper\x86\MailBridge.OutlookHelper.exe. Both helper bitnesses must be published." />
+    <Error Condition="'$(MailBridgeSign)' == 'true' and '$(MailBridgeSignMode)' == 'none'"
+           Text="Signing was requested (MailBridgeSign=true) but no signing identity is configured. Set CertificateThumbprint / MAILBRIDGE_SIGN_CERT_THUMBPRINT, or TrustedSigningDlibPath and TrustedSigningMetadataPath. See installer\README.md." />
+    <Warning Condition="'$(SignOutput)' != 'true'"
+             Text="UNSIGNED BUILD: the MSI will not be Authenticode-signed. Windows will show 'Unknown publisher' and SmartScreen may block it. Do not distribute outside test machines. See installer\README.md, section 'Code signing'." />
+    <Warning Condition="'$(AcceptEula)' == ''"
+             Text="The WiX v7 OSMF EULA has not been accepted through MSBuild (AcceptEula is empty). The build will only work if it was accepted per user with 'wix eula accept wix7'. See installer\README.md, section 'WiX licence and maintenance fee'." />
+    <Message Importance="high" Text="MailBridge MSI: version $(ProductVersion), publish layout $(MailBridgePublishDir), signing mode $(MailBridgeSignMode), SignOutput='$(SignOutput)'." />
+  </Target>
+
+  <!--
+    Called by the WiX SDK (when SignOutput=true) with the item @(SignMsi) once the MSI has been built.
+    Cabinets are embedded in the MSI (MediaTemplate EmbedCab="yes"), so the MSI signature covers them;
+    SignCabs is declared empty in case the SDK invokes it.
+  -->
+  <Target Name="SignCabs" />
+
+  <Target Name="SignMsi">
+    <Exec Condition="'$(MailBridgeSignMode)' == 'thumbprint'"
+          Command="&quot;$(SignToolPath)&quot; sign /v /fd SHA256 /tr &quot;$(SignTimestampUrl)&quot; /td SHA256 /sha1 $(CertificateThumbprint) /d &quot;SnelsonServer MailBridge&quot; &quot;%(SignMsi.FullPath)&quot;" />
+    <Exec Condition="'$(MailBridgeSignMode)' == 'trustedSigning'"
+          Command="&quot;$(SignToolPath)&quot; sign /v /fd SHA256 /tr &quot;$(SignTimestampUrl)&quot; /td SHA256 /dlib &quot;$(TrustedSigningDlibPath)&quot; /dmdf &quot;$(TrustedSigningMetadataPath)&quot; /d &quot;SnelsonServer MailBridge&quot; &quot;%(SignMsi.FullPath)&quot;" />
+  </Target>
+
+</Project>
