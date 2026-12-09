@@ -32,7 +32,7 @@ Every format carries the same facts:
 | Identification | Product name and version; generated-at in UTC and in local time with its explicit UTC offset; customer, engineer and reference from the job details; device name and Windows user. |
 | Readiness | Ready / Ready with acknowledged exceptions / Not ready, with the reasons. |
 | Verification | Level and what that level proves, start and finish times, clean or not; cutover checkpoint and late arrivals when a cutover check was run; whether the source is still active; any monitoring gap (`MonitoringGapFrom`/`To`) and whether it is unresolved. |
-| Accounts | Each source and target: type, address, state, last success, last error, folder and item counts. |
+| Accounts | Each source and target: type, address, state, last success, last error, folder and item counts. For a target mailbox on which the consented write test was run: "Write test: …" with its date, what passed and what did not, and the test folder (redacted like any other folder path). |
 | Replication sets | Policy and its meaning, the six change switches, revision, and for each mapping: source account + path ⇒ target mailbox + path, scope text, history mode, monitoring, paused, folders covered, never-scanned folders, oldest and newest complete scan, in scope / done / pending / failed / excluded. |
 | Per-folder evidence | One row per source folder and set, exactly as verification reported it: source present, migrated, matched existing, missing, pending, failed, excluded, unverified, stale location, destination changed, extra owned retained, awaiting decision, deep checked / mismatch, bytes, last complete scan and whether it is current, discrepancies. |
 | Totals | Sums of the per-folder evidence; ledger totals: occurrences tracked, copies created and their bytes, moves performed, intentional copies, duplicate skips, failed operations (and how many were accepted), queued, uncertain and blocked operations. |
@@ -67,12 +67,22 @@ A single file. The first column, `recordType`, says what a row is:
 
 | recordType | One row per |
 |---|---|
+| `report` | the report: the first data row. It identifies the job (`customer`, `engineer`, `reference`, `device`, `windowsUser`), when and by which version it was produced (`generatedAtUtc`, `generatedAtLocal` with its UTC offset, `productVersion`), whether it is redacted (`redacted`), the readiness in `status`, and the ledger totals `itemsTracked`, `copiesCreated`, `bytesCopied`, `movesPerformed`, `intentionalCopies`, `duplicatesSkipped` |
 | `folder` | source folder and replication set (the per-folder evidence) |
 | `total` | the report (sums of the folder rows, readiness in `status`) |
 | `conflict` | open or acknowledged conflict |
 | `acceptedException` | acknowledged issue or conflict, with `reason`, `acknowledgedAtUtc`, `acknowledgedBy` |
 | `openIssue` | cause code of open errors/warnings |
 | `failure` | operation kind and error class of failed operations |
+
+The CSV therefore stands on its own: a file found later says which customer, job, device and moment it
+belongs to, and carries the same moves, intentional copies and duplicate skips as the PDF and the JSON. In a
+redacted report the customer, engineer and reference stay readable and the device and Windows user are
+tokens, as everywhere else. The job fields are text supplied by an engineer and go through the formula
+protection below like any other text.
+
+New columns are only ever added at the end of the header, so the position of an existing column never
+changes; the columns of the `report` row are the last fifteen.
 
 All record types share one header row; columns that do not apply to a record type are empty. The format is
 RFC 4180: comma separated, CRLF line ends, a field is quoted when it contains a comma, a quote, CR or LF (or

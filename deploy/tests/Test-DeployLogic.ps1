@@ -285,7 +285,7 @@ Test-Case 'Every script parses and uses no PowerShell-7-only syntax' {
     foreach ($file in $files) {
         $parsed = Get-ScriptAst -Path $file.FullName
         foreach ($problem in $parsed.Errors) { $problems += ('{0}:{1}: {2}' -f $file.Name, [int]$problem.Extent.StartLineNumber, [string]$problem.Message) }
-        foreach ($node in $parsed.Ast.FindAll({ param($n) $true }, $true)) {
+        foreach ($node in $parsed.Ast.FindAll({ param($n) $null -ne $n }, $true)) {
             $kind = [string]$node.GetType().Name
             if ($kind -eq 'TernaryExpressionAst' -or $kind -eq 'PipelineChainAst') { $problems += ('{0}:{1}: {2}' -f $file.Name, [int]$node.Extent.StartLineNumber, $kind) }
         }

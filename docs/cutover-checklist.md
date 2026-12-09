@@ -47,6 +47,8 @@ It changes nothing else. In particular it does not pause anything.
 - [ ] MailBridge is running in the user's session and **not paused** (`--status`). While globally paused the check cannot scan or write and will simply report *Not ready*.
 - [ ] Every source is reachable: Classic Outlook is open (Outlook sources), the old server is reachable (IMAP/POP3), PST files are closed in Outlook and present.
 - [ ] No account is in `auth-required`, `unavailable` or `quota`.
+- [ ] The safety stop is **released**. While it is engaged nothing is written to Microsoft 365, so the queue cannot drain and the check will report *Not ready*.
+- [ ] Optional, once per mailbox and with the customer's consent: the destination write test has been run and passed. It creates the folder `MailBridge Test` and one small message in it, proves folder creation, upload, flags, dates and server-side moves before the real work depends on them, and is recorded in the report. Remove the test folder afterwards if the customer does not want to see it.
 - [ ] Backfill is finished or nearly so: state `monitoring` or `reconciling`, not `backfilling`. Check that backfill is not being held back by hours, battery or metered-connection settings.
 - [ ] Open conflicts have been decided, approvals approved or rejected ([troubleshooting.md](troubleshooting.md#6-conflicts)).
 - [ ] Failed operations have been retried, or acknowledged with a reason.
@@ -122,12 +124,12 @@ client already removed from the server, or folders that are not mapped).
 
 ## After
 
-- [ ] Export the cutover report in all formats and file it with the job: `MailBridge.exe --export-report all --kind cutover --out <folder>`. Reports are redacted by default; `--full` shows addresses, folder paths, device and user names in clear (never subjects or content; see [privacy.md](privacy.md)).
+- [ ] Export the cutover report in all formats and file it with the job: `MailBridge.exe --export-report all --kind cutover --out <folder>`. `--out` is a folder, not a file name: MailBridge names the files itself (without a format it writes the PDF only). Reports are redacted by default; `--full` shows addresses, folder paths, device and user names in clear (never subjects or content; see [privacy.md](privacy.md)).
 - [ ] Record the readiness state, the checkpoint time, and who decided to cut over.
 - [ ] Carry out the external cutover steps (MX/DNS, client profiles). Not MailBridge's work.
 - [ ] Decide how long monitoring continues. While the source can still receive or change mail, leaving MailBridge running catches stragglers; each upload after the last verification returns readiness to *NotReady* until verification is repeated. This is expected.
 - [ ] When the source is confirmed quiet: run a last verification and export a final report.
-- [ ] **Engineer decision: stop monitoring.** Pause (`--pause`) or shut down (`--shutdown`) and then uninstall. Until then MailBridge continues to act on source changes: with *Mirror moves* a tidy-up of the old mailbox would be mirrored into Microsoft 365, and with *Full mirror* deletions at the source would be proposed for soft-delete. Stop monitoring **before** the old mailbox is cleared or decommissioned.
-- [ ] Uninstall when the job is closed; decide whether the per-user state is kept or deleted ([rollback.md](rollback.md#6-uninstalling)).
+- [ ] **Engineer decision: stop monitoring.** Pause (`--pause`) or shut down (`--shutdown`, which stops the desktop application and the agent for that user and returns 0 only when both have gone) and then uninstall. Until then MailBridge continues to act on source changes: with *Mirror moves* a tidy-up of the old mailbox would be mirrored into Microsoft 365, and with *Full mirror* deletions at the source would be proposed for soft-delete. Stop monitoring **before** the old mailbox is cleared or decommissioned.
+- [ ] Uninstall when the job is closed; decide whether the per-user state is kept or deleted ([rollback.md](rollback.md#6-uninstalling)). Deleting it (`MailBridge.exe --remove-local-state --confirm "DELETE MIGRATION STATE"` for one user, or the uninstall script's `-RemoveUserData` for all) loses MailBridge's record of which copies it owns and touches no mailbox content; export the final report first.
 - [ ] Revoke what was granted for the migration: source passwords, consent/app registration if job-specific, temporary mailbox permissions ([permissions-matrix.md](permissions-matrix.md)).
 - [ ] Keep the source system untouched for the agreed retention period. It is the fallback.

@@ -160,14 +160,29 @@ Consequences and residual risks (accepted, documented):
 
 `MajorUpgrade` with the fixed UpgradeCode `{19773C68-79B3-4114-BB1C-D00F22EA6F50}` (**never change
 it**; the deployment scripts and RMM detection use it too). Every build gets a new ProductCode,
-so installing a higher version over a lower one is a major upgrade.
+so installing a build over an older one, or over another build of the same version, is a major
+upgrade.
 
 * **No downgrades.** A lower version refuses to install over a higher one (msiexec fails with
   1603; the log shows the downgrade message). Reason: a newer version may already have upgraded
   the local database schema. See `docs/installation.md` for rollback.
-* **Same version again:** Windows Installer reports the product as already installed; use repair.
-  Versions are compared on the first three fields only, so every release must change
-  `major.minor.build`.
+* **The same version built again replaces the installed build**
+  (`AllowSameVersionUpgrades="yes"`). Without that, Windows Installer treats two builds with equal
+  versions and different ProductCodes as unrelated products and registers both: two entries in
+  "Installed apps", two sets of the same files, and an uninstall that removes only one of them.
+  The consequences of the setting:
+  * every MSI build shows one validation warning, **ICE61** ("This product should remove only
+    older versions of itself. The Maximum version is not less than the current product."). It is
+    expected. Do not suppress it by changing the setting back;
+  * Windows Installer compares only `major.minor.build`. A fourth field would make an *older*
+    build with a higher fourth field look "the same" and be accepted as an upgrade in either
+    direction, so `scripts\build.ps1` and `scripts/build.sh` refuse any version that is not
+    exactly three numeric fields;
+  * installing the **very same package** again (same ProductCode) is still not an upgrade:
+    Windows Installer enters maintenance mode; use repair. The deployment scripts recognise this
+    case and do nothing;
+  * give every build that leaves the build machine a new version all the same. Equal versions
+    replace each other correctly, but nobody can tell from "0.1.0" which build is installed.
 * **Scheduling:** `afterInstallInitialize`. The old version is removed inside the same
   transaction, so if the new version fails to install, Windows Installer rolls back to the old one.
 * **Preserved:** all per-user state (never referenced by the package). **Not preserved:** the
@@ -186,8 +201,13 @@ order and never terminates anything:
 
 1. **`MailBridge.exe --shutdown`** (custom action `RequestCleanShutdown`, immediate, before
    `InstallValidate`, only when a version is already installed, result ignored). It runs with the
-   identity and in the session of whoever started msiexec and asks that user's agent and UI to
-   exit (exit code 0 when they exited or were not running).
+   identity and in the session of whoever started msiexec and stops the whole application for
+   that user: the desktop application is signalled (through a per-user, per-session event that
+   only that user can set) to stop restarting the agent, to ask it to stop and to exit, the agent
+   is asked directly as well, and the command waits until both processes have gone. Exit code 0:
+   both exited, or neither was running. Exit code 8: one is still running after the time limit
+   (30 seconds). The custom action ignores the result either way; a process that is still there
+   is left to steps 2 and 3.
 2. **`util:CloseApplication`** for `MailBridge.UI.exe` as a fallback: standard end-of-session
    messages (`WM_QUERYENDSESSION`/`WM_ENDSESSION`), 20-second wait, no reboot prompt, **no
    `TerminateProcess`**. `WM_CLOSE` is not used because closing the window only minimises
@@ -213,22 +233,32 @@ Limitations (by design; documented in `docs/installation.md` and `deploy/NinjaOn
   conservatively.
 * **An elevated installer started under a different administrator account** (over-the-shoulder
   UAC) runs step 1 as that administrator, not as the desktop user.
-* `MailBridge.exe --shutdown` must limit its own waiting time: Windows Installer waits for it.
-  A brief console window may flash during an interactive (non-silent) upgrade.
-* The agent is expected to exit when asked by `--shutdown`; `util:CloseApplication` only covers
-  the UI process, because a windowless agent cannot receive window messages.
+* `MailBridge.exe --shutdown` limits its own waiting time to 30 seconds (every command-line call
+  has a time limit), which matters because Windows Installer waits for it. A brief console window
+  may flash during an interactive (non-silent) upgrade.
+* The agent exits when asked by `--shutdown`, and the desktop application does not start it
+  again after a deliberate stop (it does after a crash); `util:CloseApplication` only covers the
+  UI process, because a windowless agent cannot receive window messages.
 * After an upgrade nothing restarts MailBridge automatically (starting it from SYSTEM would be
   wrong). It starts at each user's next sign-in, from the Start menu, or from an RMM step run as
   the logged-on user.
 
 ### Uninstall
 
-Removes: program files, shortcut, Run entry, the `HKLM\Software\SnelsonServer\MailBridge` values,
-every file in the Health directory and the Health directory itself. Leaves: every user's
-`%LocalAppData%\SnelsonServer\MailBridge` (always), and `%ProgramData%\SnelsonServer\MailBridge\Logs`
-(deployment logs). Deleting migration state is only possible through
-`deploy\Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'`;
-it is never a side effect of uninstalling.
+Removes: program files, shortcut, Run entry, the `HKLM\Software\SnelsonServer\MailBridge` values
+the package wrote (`InstallFolder`, `Version`, `HealthDirectory`), every file in the Health
+directory and the Health directory itself. Leaves: every user's
+`%LocalAppData%\SnelsonServer\MailBridge` (always), `%ProgramData%\SnelsonServer\MailBridge\Logs`
+(deployment logs), and the machine-wide settings that are not part of the package
+(`EntraClientId`, written by `Install-MailBridge.ps1 -EntraClientId`, and the optional `UseBroker`
+and `HealthSnapshots`). The package has **no property for the Entra client ID**: it is set by the
+install script or by your own tooling, in the registry, and nowhere else machine-wide.
+
+Deleting migration state is only possible through
+`deploy\Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'`
+(every profile; never follows a junction or symbolic link; see `docs/installation.md`) or, for one
+user, `MailBridge.exe --remove-local-state --confirm "DELETE MIGRATION STATE"`. It is never a side
+effect of uninstalling.
 
 ## Code signing
 
@@ -330,10 +360,22 @@ On the Linux authoring host, 2026-12-07:
 | `scripts/build.sh` (full) | Stops, as designed, with a clear message listing the product projects that do not exist yet |
 | `assets/app.ico` | Recognised by `file(1)` and opened by Pillow |
 | `deploy/sample-health.json` | Parsed as JSON |
-| PowerShell scripts (`scripts/build.ps1`, `deploy/*.ps1`) | **Not parsed by PowerShell** (`pwsh` is not installed on the host). Only a home-made structural check (balanced brackets, terminated strings and comments) was run; it is not a parser. |
+| PowerShell scripts (`scripts/build.ps1`, `deploy/*.ps1`) | On 2026-12-07: not parsed by PowerShell. Superseded by the rows below. |
 
-Not done at all: WiX compilation, ICE validation, any installation, any execution of a
-PowerShell script, signing.
+On the Linux authoring host, 2026-12-09, after the audit changes (same-version upgrades, the
+`--shutdown` text, the deployment scripts, the licence texts):
+
+| Check | Result |
+| --- | --- |
+| `Package.wxs`: XML well-formedness (`xmllint --noout`) | Passed |
+| `MajorUpgrade/@AllowSameVersionUpgrades` and its consequences (inclusive upper bound, ICE61, only three version fields compared) checked against the WiX documentation of `MajorUpgrade` | Read, not compiled |
+| Every `.ps1` under `deploy\` and `scripts\`: parsed by PowerShell 7.6; no PowerShell-7-only syntax (ternary, `??`, `?.`, `&&`, `\|\|`); pure ASCII; PSScriptAnalyzer warnings and errors | Passed (one accepted analyser warning: the scripts' own `Write-Log` function has the name of a cmdlet that exists in PowerShell 6.1 and later) |
+| `deploy/tests/Test-DeployLogic.ps1` under PowerShell 7.6 | 32 passed, 0 failed, 3 skipped (the three tests of the deletion of user data need Windows) |
+| The C# embedded in `Uninstall-MailBridge.ps1` (handle-based deletion) compiled with C# 5 language rules, which is what `Add-Type` uses in Windows PowerShell 5.1 | Compiled without warnings; **never executed** (it calls Windows APIs) |
+| `scripts/build.sh --skip-tests` | Passed: publish layout produced, 14 licence texts and the list in `licences/` |
+
+Not done at all, by the author: WiX compilation, ICE validation, any installation, any execution
+of a script under Windows PowerShell 5.1, any deletion of user data, signing.
 
 ## Not yet validated on Windows
 
@@ -349,10 +391,24 @@ Get-ChildItem .\scripts\*.ps1, .\deploy\*.ps1 | ForEach-Object {
     [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
     '{0}: {1} parse error(s)' -f $_.Name, @($errors).Count
 }
+# the kit's own tests, under Windows PowerShell 5.1 (not pwsh): every test must pass, none skipped
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\tests\Test-DeployLogic.ps1; "exit code: $LASTEXITCODE"   # expect 0
+# a mistake in the arguments is exit code 2 for every script
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\Install-MailBridge.ps1 -Bogus 1; "exit code: $LASTEXITCODE"   # expect 2
 # the release build, including WiX compilation and ICE validation
 .\scripts\build.ps1 -AcceptWixEula
 $msi = (Get-ChildItem .\artifacts\installer\*.msi).FullName
+Get-ChildItem .\artifacts\publish\win-x64\licences                    # the list and every licence text it names
 ```
+
+`Test-DeployLogic.ps1` includes the only tests of the deletion of user data
+(`-RemoveUserData`): a junction inside a state folder must be removed as a link with its target
+intact, and a state folder reached through a junction must be refused. They have never run; if
+one fails, do not use `-RemoveUserData` until it is fixed.
+
+Expect one **ICE61** warning from the MSI build ("This product should remove only older versions
+of itself"): it is the documented consequence of `AllowSameVersionUpgrades="yes"` and not a
+defect. Any other ICE warning or error is new information.
 
 Expect to confirm or fix: the WiX v7 schema details that could only be read, not compiled (in
 particular `Files`/`Exclude` patterns, the shortcut nested in `File`, `PermissionEx` with an
@@ -391,6 +447,15 @@ Get-Content "$h\<DOMAIN>_<other user>.json"                            # must FA
 Remove-Item "$h\<DOMAIN>_<other user>.json"                            # must FAIL (access denied)
 ```
 
+The Entra client ID, which the script must record even when there is nothing to install:
+
+```powershell
+.\deploy\Install-MailBridge.ps1 -InstallerPath $msi -Sha256 $hash -EntraClientId '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0'; "exit code: $LASTEXITCODE"
+# expect "already installed. Nothing to do", "Entra application (client) ID recorded", and 0
+Get-ItemProperty 'HKLM:\SOFTWARE\SnelsonServer\MailBridge' | Select-Object EntraClientId   # as a standard user too: must be readable
+.\deploy\Install-MailBridge.ps1 -InstallerPath $msi -EntraClientId 'not-a-guid'; "exit code: $LASTEXITCODE"       # expect 2
+```
+
 Also sign out and in again: MailBridge should start through the Run entry (and exit at once for a
 user with no configuration). Check the unsigned-build experience (UAC "Unknown publisher") once
 interactively: `msiexec /i "<path>.msi"`.
@@ -411,6 +476,22 @@ Get-ChildItem $state -Recurse -File | Get-FileHash | Export-Clixml "$env:TEMP\st
 $before = Import-Clixml "$env:TEMP\state-before.xml"
 Compare-Object $before (Get-ChildItem $state -Recurse -File | Get-FileHash) -Property Path, Hash       # expect no output
 ```
+
+The same version built twice must never leave two products behind:
+
+```powershell
+.\scripts\build.ps1 -Version 0.1.1 -AcceptWixEula; Copy-Item $msi "$env:TEMP\build-a.msi"   # build A
+.\scripts\build.ps1 -Version 0.1.1 -AcceptWixEula; Copy-Item $msi "$env:TEMP\build-b.msi"   # build B: same version, new ProductCode
+.\deploy\Install-MailBridge.ps1 -InstallerPath "$env:TEMP\build-a.msi"; "exit code: $LASTEXITCODE"   # expect 0
+.\deploy\Install-MailBridge.ps1 -InstallerPath "$env:TEMP\build-b.msi"; "exit code: $LASTEXITCODE"   # expect 0 and "replaces it"
+.\deploy\Install-MailBridge.ps1 -InstallerPath "$env:TEMP\build-b.msi"; "exit code: $LASTEXITCODE"   # expect 0 and "Nothing to do"
+.\deploy\Upgrade-MailBridge.ps1 -InstallerPath "$env:TEMP\build-a.msi"; "exit code: $LASTEXITCODE"   # expect 0: A replaces B again
+@(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' |
+    Where-Object { $_.GetValue('DisplayName') -eq 'SnelsonServer MailBridge' }).Count                # expect 1 after every step
+```
+
+Repeat the second step with plain `msiexec /i build-b.msi /qn` to prove the package itself, not
+only the script, replaces build A.
 
 Also verify: only one "SnelsonServer MailBridge" entry in Add/Remove Programs; installing the
 *older* MSI over the newer one fails (msiexec 1603, downgrade message in the log) and leaves the
@@ -450,6 +531,31 @@ Test-Path "C:\Users\<user>\AppData\Local\SnelsonServer\MailBridge\state.db"     
 .\deploy\Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'delete migration state'; "exit code: $LASTEXITCODE"   # expect 2 (case-sensitive)
 .\deploy\Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'; "exit code: $LASTEXITCODE"   # expect 0
 Test-Path "C:\Users\<user>\AppData\Local\SnelsonServer\MailBridge"                         # expect False
+```
+
+Before the last of those commands, as a standard test user, plant a link inside that user's state
+folder and confirm afterwards that its target survived (this is the audit finding the
+handle-based deletion exists for):
+
+```powershell
+New-Item -ItemType Directory C:\Victim | Out-Null; 'keep' | Set-Content C:\Victim\keep.txt        # elevated, once
+cmd /c mklink /J "$env:LOCALAPPDATA\SnelsonServer\MailBridge\spool\link" C:\Victim                # as the test user
+# ... run the confirmed -RemoveUserData as SYSTEM or elevated ...
+Get-Content C:\Victim\keep.txt                                                                    # expect "keep"
+```
+
+Also run the confirmed removal once where PowerShell may not compile code (a test machine with an
+application control policy, or a session switched to constrained language mode): expect exit
+code 1 and **nothing** uninstalled. What matters is that the script stops before it changes
+anything; the scripts of this kit are not meant to work in constrained language mode.
+
+The removal by one user, with MailBridge installed and running for that user:
+
+```powershell
+& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --remove-local-state; "exit code: $LASTEXITCODE"                                     # expect the warning and 2
+& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --remove-local-state --confirm "DELETE MIGRATION STATE"; "exit code: $LASTEXITCODE"   # expect 0
+Get-ChildItem "$env:LOCALAPPDATA\SnelsonServer\MailBridge"                                         # expect only reports\ and ui-state.json
+Get-Process MailBridge.UI, MailBridge.Agent -ErrorAction SilentlyContinue                          # expect nothing
 ```
 
 Then reinstall version N and confirm (when state was kept) that MailBridge resumes from the
@@ -493,7 +599,23 @@ Get-Process MailBridge.UI, MailBridge.Agent
 Get-Process MailBridge.UI, MailBridge.Agent -ErrorAction SilentlyContinue                              # expect nothing
 & "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --shutdown; "exit code: $LASTEXITCODE"   # not running: expect 0
 Get-Process OUTLOOK -ErrorAction SilentlyContinue                                                       # Outlook must still be running
+Start-Sleep -Seconds 60; Get-Process MailBridge.Agent -ErrorAction SilentlyContinue                     # still nothing: a deliberate stop is not undone
 ```
+
+The opposite case, and the time limit:
+
+```powershell
+# start MailBridge again, then end only the agent, as a crash would
+Stop-Process -Name MailBridge.Agent -Force
+Start-Sleep -Seconds 20; Get-Process MailBridge.Agent                                                   # expect it back: the application restarted it
+# with a dialog open in the application (for example the Exit confirmation), so that it cannot exit at once
+& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --shutdown --timeout 5; "exit code: $LASTEXITCODE"   # expect 8 and a line naming what still runs
+# from another user's session on the same computer
+& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --shutdown; "exit code: $LASTEXITCODE"   # expect 0 and "not running"; the first user's MailBridge must be unaffected
+```
+
+The last case proves that the per-user signal really is per user: the named event and the named
+mutex are created for the current user and session only.
 
 Then the installer paths, each time starting with MailBridge running mid-migration and Outlook open:
 

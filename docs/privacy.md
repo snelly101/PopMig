@@ -98,7 +98,8 @@ a safety net; it does not remove mail addresses or folder names if a message con
 | --- | --- | --- |
 | Source IMAP/POP3 passwords | `…\MailBridge\secrets\<hash>.bin` | Windows DPAPI, current-user scope, with a fixed application entropy value. The file name is a hash of the account key. There is no plain-text mode; on a platform without DPAPI nothing is persisted. A file copied to another user or computer cannot be decrypted and the password is simply asked for again. |
 | Microsoft sign-in tokens (delegated) | `…\MailBridge\identity\identity.cache` | Written by the MSAL cache helper, which encrypts with DPAPI for the current user on Windows ([compatibility.md](compatibility.md) §4). When the Windows account broker is used, how much is held by the broker rather than this file is **not verified**. |
-| Certificate private key (optional app-only mode) | Windows certificate store (`CurrentUser\My`, then `LocalMachine\My`) | Never copied into MailBridge files; the configuration holds the thumbprint only. |
+| Microsoft sign-in tokens of a source hosted by Microsoft 365 (`auth` = `microsoft-oauth`) | The same `identity.cache` | As above. No password exists for such an account. |
+| Certificate private key (optional app-only mode) | Windows certificate store (`CurrentUser\My`, then `LocalMachine\My`) | Never copied into MailBridge files; the configuration holds the thumbprint only. A key that Windows reports as exportable is refused, so the key cannot leave the computer through an export. |
 | Access token in use | Process memory | Never logged or persisted by MailBridge itself. |
 | Entra client id, tenant id | Registry / `state.db` | Not secrets. The app registration is a public client; the product contains no client secret. |
 
@@ -110,7 +111,7 @@ and the CLI of the same Windows user. It is created for the current user only, a
 
 | Direction | Content |
 | --- | --- |
-| Client → agent | Commands; configuration (accounts, sets, mappings, settings, job details); reasons for approvals and acknowledgements; **a source-account password when an account is saved** (`sources.save`, write-only). |
+| Client → agent | Commands; configuration (accounts, sets, mappings, settings, job details); reasons for approvals and acknowledgements; **a source-account password when an account is saved** (`sources.save`, write-only); what a completed Microsoft sign-in reported (tenant id, user name and MSAL's account identifier, never a token). |
 | Agent → client | Status and counters, account and mailbox lists (with `hasSecret` true/false, never the secret), folder lists, queue, activity, issues, conflicts, approvals, verification results, file paths of exports. Subjects only with subject logging on. |
 
 No request returns a password or token, and no request accepts or returns message content.
@@ -156,8 +157,9 @@ subjects or content (the MSAL home-account id is removed from the configuration 
 | Endpoint | Purpose | By |
 | --- | --- | --- |
 | The configured source IMAP/POP3 server (`host`:`port` of each account) | Read mail. TLS from the first byte or mandatory STARTTLS; certificate chain and host name always validated; no unencrypted mode. | Agent |
-| `login.microsoftonline.com` (Microsoft identity platform, through MSAL; the system browser or the Windows account broker during interactive sign-in) | Obtain and refresh tokens for the scope `https://outlook.office.com/IMAP.AccessAsUser.All` (or, in certificate mode, `https://outlook.office365.com/.default`). The exact set of Microsoft hosts MSAL and the broker contact is theirs to define and **not verified** here. | Agent (silent), desktop application (interactive) |
-| `outlook.office365.com:993` (or the host/port set on the mailbox) | IMAP over TLS with OAuth: index folders, APPEND, UID MOVE, flag updates, verification reads. | Agent |
+| `login.microsoftonline.com` (Microsoft identity platform, through MSAL; the system browser or the Windows account broker during interactive sign-in) | Obtain and refresh tokens for the scope `https://outlook.office.com/IMAP.AccessAsUser.All` (for a POP3 source hosted by Microsoft 365, `https://outlook.office.com/POP.AccessAsUser.All`; in certificate mode, `https://outlook.office365.com/.default`). The exact set of Microsoft hosts MSAL and the broker contact is theirs to define and **not verified** here. | Agent (silent), desktop application (interactive) |
+| `outlook.office365.com:993` (or another Exchange Online host from the fixed list in [entra-setup.md](entra-setup.md) §7) | IMAP over TLS with OAuth: index folders, APPEND, UID MOVE, flag updates, verification reads. A Microsoft token is never presented to a host outside that list; the rule is applied when an account is saved and again before each connection. | Agent |
+| The same hosts, port 993 or 995, for a **source** hosted by Microsoft 365 | Read mail over IMAP or POP3 with a Microsoft sign-in (scope `IMAP.AccessAsUser.All` or `POP.AccessAsUser.All`). | Agent |
 | Certificate revocation and trust infrastructure (CRL/OCSP/AIA URLs named in the server certificates) | Made by the operating system's TLS stack because revocation checking is on by default. Per source account it can be switched off with `checkRevocation=false`. | Windows, on the agent's behalf |
 
 Nothing else. The Outlook connector uses no network itself: it reads what Outlook has locally
@@ -174,7 +176,8 @@ marker header and no tracking data to the messages. See [rollback.md](rollback.m
 
 | Data | How to remove |
 | --- | --- |
-| All per-user state (database, secrets, token cache, logs, spool, default reports) | Stop MailBridge, delete `%LocalAppData%\SnelsonServer\MailBridge\`; or `Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'` for every profile on the computer. Read the warning in [installation.md](installation.md#removing-mailbridge) first: this destroys the ownership and duplicate-prevention record. |
+| One user's state (database, stored source passwords, cached sign-ins, logs, spool) | As that user: `MailBridge.exe --remove-local-state --confirm "DELETE MIGRATION STATE"`. It stops MailBridge, signs the user out, deletes those items and says what it removed. Exported reports in `reports\` and the window preferences are kept; delete them by hand if they must go too. Nothing happens without the exact confirmation text. Read the warning in [installation.md](installation.md#removing-mailbridge) first: this destroys the ownership and duplicate-prevention record. No mailbox content is touched. |
+| All per-user state of every profile on the computer (including default reports) | `Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'`, or, with MailBridge stopped, delete `%LocalAppData%\SnelsonServer\MailBridge\` by hand. The same warning applies. |
 | A single source password | Removing the source account removes its secret file. (An account that still has mappings cannot be removed.) |
 | Health snapshots | Removed by uninstall; a running agent rewrites its own. |
 | Deployment logs | `%ProgramData%\SnelsonServer\MailBridge\Logs\`, by hand after uninstall. |

@@ -40,8 +40,10 @@
         points to is never opened, listed or deleted.
       * User data is only removed after a successful uninstall and only when no MailBridge process is
         still running.
-    The handle-based deletion needs a small piece of compiled code (Add-Type). Where PowerShell is
-    restricted to constrained language mode the script says so and removes no user data.
+    The handle-based deletion needs a small piece of compiled code (Add-Type). Where PowerShell may not
+    compile code (an application control policy, constrained language mode) the script stops before it
+    uninstalls anything and removes no user data. A read-only file inside the state directory is
+    deleted on Windows 10 version 1809 and later; on older systems it is reported and left in place.
 
     Logs: %ProgramData%\SnelsonServer\MailBridge\Logs\Uninstall-MailBridge-<UTC timestamp>.log and ...-msi.log.
 
@@ -716,7 +718,7 @@ try {
         # Prepared before anything is uninstalled, so that a computer that cannot do the safe deletion is left untouched.
         try { Initialize-SafeDelete }
         catch {
-            Write-Log "The safe deletion of user data cannot be prepared on this computer (PowerShell could not compile its helper; constrained language mode?): $(Get-InnermostMessage -ErrorRecord $_). Nothing was changed. Run the script without -RemoveUserData, or from an unrestricted PowerShell." 'ERROR'
+            Write-Log "The safe deletion of user data cannot be prepared on this computer (PowerShell could not compile its helper: an application control policy or constrained language mode?): $(Get-InnermostMessage -ErrorRecord $_). Nothing was changed. Run the script without -RemoveUserData, or from an unrestricted PowerShell." 'ERROR'
             exit 1
         }
     }

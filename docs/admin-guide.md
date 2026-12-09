@@ -11,11 +11,9 @@ MailBridge – Microsoft 365 Email Migration*. It describes what the code in thi
 > [outlook-connector.md](outlook-connector.md) §11, [pst-connector.md](pst-connector.md) §7 and
 > `installer/README.md`).
 >
-> **Desktop application.** The installer, the build list (`scripts/publish-projects.txt`) and the
-> existing documents refer to a desktop application, `MailBridge.UI.exe`. Its source is **not in
-> this repository** at the time of writing. Statements about it below are taken from
-> `installer/Package.wxs`, `installer/README.md` and [installation.md](installation.md) and could
-> not be checked against code. Everything else was checked against the agent, engine and CLI code.
+> **Desktop application.** `MailBridge.UI.exe` is built from `src/MailBridge.App`. What this guide
+> says about how it starts, supervises the agent and stops was checked against that code; like the
+> rest, it has not been exercised on Windows.
 
 Related documents: [installation.md](installation.md) · [permissions-matrix.md](permissions-matrix.md) ·
 [privacy.md](privacy.md) · [troubleshooting.md](troubleshooting.md) · [rollback.md](rollback.md) ·
@@ -28,7 +26,7 @@ Related documents: [installation.md](installation.md) · [permissions-matrix.md]
 
 | Program | Role | Runs as |
 | --- | --- | --- |
-| `MailBridge.UI.exe` | Desktop application; started at sign-in with `--startup` by the machine-wide Run entry and from the Start menu. Performs the interactive Microsoft 365 sign-in. *(Source not in this repository.)* | The signed-in user |
+| `MailBridge.UI.exe` | Desktop application; started at sign-in with `--startup` by the machine-wide Run entry and from the Start menu. Performs the interactive Microsoft 365 sign-in, starts the agent and starts it again if it stops unexpectedly. | The signed-in user |
 | `MailBridge.Agent.exe` | Per-user background agent. Owns the state database and the migration engine, serves the local control channel, writes the health snapshot. No window. | The signed-in user, in their interactive session |
 | `MailBridge.exe` | Command line for engineers and RMM tools. Talks to the agent of the user it runs as, or reads health snapshots. | Whoever starts it |
 | `OutlookHelper\x64\MailBridge.OutlookHelper.exe`, `OutlookHelper\x86\…` | Child process of the agent; the only process that talks to Classic Outlook. The build matching Outlook's bitness is used. Attaches to a running Outlook; never starts it. | The signed-in user |
@@ -46,7 +44,7 @@ MailBridge is never installed as a Windows service.
 | Start-menu shortcut (all users) | `%ProgramData%\Microsoft\Windows\Start Menu\Programs\SnelsonServer MailBridge.lnk` |
 | Health snapshots, one JSON file per user | `%ProgramData%\SnelsonServer\MailBridge\Health\<DOMAIN_user>.json` |
 | Deployment script and msiexec logs | `%ProgramData%\SnelsonServer\MailBridge\Logs\` |
-| Optional machine defaults for hand-built set-ups | `%ProgramData%\SnelsonServer\MailBridge\config.json` (`entraClientId`, `useBroker`, `healthSnapshots`) |
+| Machine-wide settings | Registry only (below). There is no machine-wide configuration file. |
 
 The agent writes a health snapshot only if the `Health` folder already exists; it never creates
 it. The folder and its permissions come from the installer (see
@@ -58,13 +56,16 @@ it. The folder and its permissions come from the installer (see
 | --- | --- | --- | --- |
 | `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` → `SnelsonServer MailBridge` | MSI | Windows | `"…\MailBridge.UI.exe" --startup` for every user at sign-in |
 | `HKLM\Software\SnelsonServer\MailBridge` → `InstallFolder`, `Version`, `HealthDirectory` | MSI | deployment scripts | Product facts for detection and health scripts |
-| `HKLM\Software\SnelsonServer\MailBridge` → `EntraClientId` (string, GUID) | `Install-MailBridge.ps1 -EntraClientId` | agent | Application (client) id of the Entra app registration. Not a secret. |
-| `HKLM\Software\SnelsonServer\MailBridge` → `UseBroker` (DWORD) | nothing in this repository | agent | `0` = use the system browser instead of the Windows account broker. Default: broker on. |
-| `HKLM\Software\SnelsonServer\MailBridge` → `HealthSnapshots` (DWORD) | nothing in this repository | agent | `0` = no health snapshots on this computer. Default: on. |
+| `HKLM\Software\SnelsonServer\MailBridge` → `EntraClientId` (string, GUID) | `Install-MailBridge.ps1 -EntraClientId` (also when the package is already installed, so the script can be run again just to set it) | agent | Application (client) id of the Entra app registration. Not a secret. |
+| `HKLM\Software\SnelsonServer\MailBridge` → `UseBroker` (DWORD) | an administrator, by hand or policy | agent | `0` = use the system browser instead of the Windows account broker. Default: broker on. |
+| `HKLM\Software\SnelsonServer\MailBridge` → `HealthSnapshots` (DWORD) | an administrator, by hand or policy | agent | `0` = no health snapshots on this computer. Default: on. |
 
-Registry values win over `config.json`. The 64-bit registry view is used. A per-user client-id
-override can be stored in the state database (meta key `entraClientId`), and a per-mailbox one in
-the mailbox setting `clientId`.
+These three values are the whole machine-wide configuration. They live in the registry because
+every user can read that key and only administrators can write it; the 64-bit view is used. The
+MSI has no property for the client id: use the install script, or write the value with your own
+tooling. A user can override the client id for themselves (agent API `signin.set`, stored in the
+state database under the meta key `entraClientId`; audited), and one mailbox or source account can
+carry its own in its setting `clientId`. The order is: account setting, user override, machine value.
 
 ### Per-user data: `%LocalAppData%\SnelsonServer\MailBridge\`
 
@@ -78,20 +79,28 @@ Created by the agent on first start. Setup never reads or writes it.
 | `logs\` | `mailbridge-yyyyMMdd.log`, one per day, pruned after 14 days. |
 | `spool\` | Temporary message files (`*.tmp`) while a message is in transit or being fingerprinted. Deleted on close; leftovers are deleted at the next agent start. |
 | `reports\` | Default folder for exported reports. |
+| `ui-state.json` | The desktop application's own preferences (window, start at sign-in). No account data. |
 
 The environment variables `MAILBRIDGE_DATA` and `MAILBRIDGE_MACHINE_DATA` override the per-user
 and machine data folders (intended for testing).
 
 ## 2. How it starts and runs
 
-* Per machine, the Run entry starts `MailBridge.UI.exe --startup` at each sign-in. According to
-  the installer documentation the application exits at once for users with no configuration or
-  with "start at sign-in" switched off, and otherwise starts the agent. *(Not verified: UI source
-  absent.)*
+* Per machine, the Run entry starts `MailBridge.UI.exe --startup` at each sign-in. Started that
+  way, the application exits at once for a user who has no `state.db` yet or has switched "start
+  at sign-in" off; otherwise it starts the agent and stays in the notification area.
+* The desktop application supervises the agent: if the agent process ends unexpectedly it is
+  started again and the application reconnects. A deliberate stop is different, see
+  [section 12](#12-stopping-mailbridge-backup-and-moving-a-job-to-another-computer).
 * The agent opens `state.db`, applies schema migrations, recovers from an unclean stop (below),
   starts the engine, opens the control channel and writes the health snapshot every 30 seconds.
 * Control channel: a named pipe `SnelsonServer.MailBridge.<user SID>`, access for the current
   user only, network clients explicitly denied. One JSON document per line.
+* Two named kernel objects exist per user, both restricted to that user and that session: a mutex
+  held by the agent while it runs (`SnelsonServer.MailBridge.Agent.<user key>`; this is what makes
+  a second agent exit) and an event the desktop application waits on
+  (`SnelsonServer.MailBridge.UI.Shutdown.<user key>`; `MailBridge.exe --shutdown` sets it).
+  `<user key>` is the name the health snapshot file has.
 * The engine runs a scheduler loop (scan sources, correlate, housekeeping) and, per destination
   mailbox, `PerMailboxConcurrency` write workers.
 
@@ -109,6 +118,18 @@ read access only; the Outlook helper assigns no property and calls no save, move
 **Destination writes.** Only IMAP APPEND, folder creation for missing path segments, server-side
 UID MOVE of copies MailBridge itself created, and (when switched on) STORE of the read and
 flagged state on those copies. EXPUNGE is never issued and there is no copy-and-delete fallback.
+
+**Destination write test (optional, with consent).** The one thing that writes to a mailbox
+outside migration itself. On request, and only when the request carries explicit consent, the
+agent creates a dedicated folder (default `MailBridge Test`), stores a small test message in it
+and checks what the migration relies on: folder creation, upload, whether the server returns the
+new message's identity, whether flags, the received date and the bytes are preserved, whether
+flags can be changed and whether a server-side move works, plus the size limit and quota the
+server reports. The folder may not be the Inbox, a special folder, or a folder that a mapping
+writes to (or one above or below such a folder). The result is stored with the mailbox, shown in
+the application and in reports ("Write test: …"), and the run is audited as
+`target.write-probe`. The test folder and its message are left in the mailbox for the engineer to
+look at and remove.
 
 ## 3. Replication policies and change switches
 
@@ -181,15 +202,18 @@ operation runs, and is not performed while the safety stop is engaged.
 
 | Control | Scope | What stops | What continues |
 | --- | --- | --- | --- |
-| **Safety stop** (`settings.safetyStop`, API `control.safetyStop`) | Whole agent | Moves and soft deletions are deferred (re-checked every 60 seconds). | Scanning, uploads and read/flag synchronisation. It is not a pause. |
+| **Safety stop** (`settings.safetyStop`, API `control.safetyStop`) | Whole agent | **Every write to Microsoft 365**: uploads, folder creation, moves, read/flag changes and soft deletions are held back (re-checked every 60 seconds) until the stop is released. | Source scanning, classification, verification reads, status and the health snapshot, so the engineer keeps seeing what *would* happen. It is not a pause: sources are still read. |
 | **Pause – everything** (`--pause`) | Whole agent | Source scanning, every destination write, soft-delete proposals, the daily reconciliation. | Classification of already recorded observations (database only), status, health snapshot. |
 | **Pause – set** (`--pause --set ID`) | One replication set | Scanning on behalf of that set, its correlation, its queued operations. | Other sets. |
 | **Pause – mapping** (`--pause --mapping ID`) | One mapping | Scanning on behalf of that mapping; its uploads and moves are deferred. | Other mappings. |
 | **Disable a set** (`enabled: false`, saved through the application) | One replication set | As a set pause, and the set is left out of verification. | Other sets. |
 
-`--resume` with the same scope undoes a pause. The safety stop has no CLI switch. While paused,
-source changes are not observed; after resuming, run a delta (`--delta`) before relying on the
-status. The health state of a globally paused agent is `paused`.
+`--resume` with the same scope undoes a pause. The safety stop has no CLI switch; it is engaged
+and released in the application (or through the agent API) and both are audited. Use it when
+something at the destination looks wrong and nothing more must be written there while you find
+out why; held-back operations stay queued and continue when it is released. While paused, source
+changes are not observed; after resuming, run a delta (`--delta`) before relying on the status.
+The health state of a globally paused agent is `paused`.
 
 ## 8. Settings reference
 
@@ -245,7 +269,8 @@ status. The health state of a globally paused agent is `paused`.
 | `sourceFolderId` | – | Provider folder id (Outlook EntryID, IMAP folder name, PST node id, `INBOX` for POP3). |
 | `sourcePath` | – | Path when the mapping was made; display and fallback. |
 | `includeChildren` | false | Subfolders are covered and mirrored below `targetPath`. |
-| `discoverNewChildren` | true | Stored. **Not evaluated by the current code**: with `includeChildren`, newly discovered subfolders are always included. |
+| `discoverNewChildren` | true | With `includeChildren`: subfolders that appear later are covered too. Off: only the subfolders that exist when the set is saved are covered. Their ids are recorded then in `knownChildFolderIds`; if the agent knows no folders for the account yet it reads the folder list first, and the save is refused when the list cannot be read (so that "none known" can never silently mean "none wanted"). |
+| `knownChildFolderIds` | `[]` | Filled in by the agent as described above; empty whenever `discoverNewChildren` is on. Not meant to be edited. |
 | `excludedFolderIds` | `[]` | Subfolders (and their descendants) left out. |
 | `targetMailboxId`, `targetPath` | – | Destination mailbox and folder path (`/`-separated). |
 | `flatten` | false | Items of all subfolders go directly into `targetPath`. |
@@ -262,10 +287,27 @@ one set, a target inside its own source, an empty date range); warnings must be 
 
 | Account | Keys |
 | --- | --- |
-| IMAP / POP3 source | `host`, `port` (default 993/995 for `tls`, 143/110 for `starttls`), `security` (`tls` or `starttls`; nothing else is accepted), `user`, `timeoutSeconds` (10–600, default 60), `checkRevocation` (`false` switches off online revocation checking only; chain and host-name validation stay on) |
+| IMAP / POP3 source | `host`, `port` (default 993/995 for `tls`, 143/110 for `starttls`), `security` (`tls` or `starttls`; nothing else is accepted), `user`, `timeoutSeconds` (10–600, default 60), `checkRevocation` (`false` switches off online revocation checking only; chain and host-name validation stay on), `auth` (below) |
+| IMAP / POP3 source with `auth` = `microsoft-oauth` | Additionally `tenantId` (GUID of the expected tenant; may be left empty until the first sign-in), `identity` (the address that signed in; written only by a completed sign-in), optional `clientId`, and `homeAccountId` (left out of configuration exports). No password is stored and one cannot be saved for such an account. |
 | Outlook source | `storeId`, `storeFile`, `profile`, optional `deliveryFolderIds`, optional `changeToken=off` |
 | PST source | `path` |
-| Microsoft 365 mailbox | optional `host` (default `outlook.office365.com`), `port` (default 993), `clientId`, `certThumbprint` (certificate mode), `maxMessageBytes`, and `homeAccountId` (left out of configuration exports) |
+| Microsoft 365 mailbox | optional `host` (default `outlook.office365.com`; only the Exchange Online hosts listed in [entra-setup.md](entra-setup.md#7-which-servers-mailbridge-will-talk-to) are accepted), `port` (993 only), `clientId` (GUID), `certThumbprint` (certificate mode), `maxMessageBytes`, and `homeAccountId` (left out of configuration exports) |
+
+**How a source signs in (`auth`).** `password` (the default; also when the key is absent) uses the
+password stored in `secrets\`. `microsoft-oauth` is for an IMAP or POP3 mailbox **hosted by
+Microsoft 365** (for example a tenant-to-tenant move): the user signs in with Microsoft in the
+application, MailBridge asks for exactly one permission (`IMAP.AccessAsUser.All` or
+`POP.AccessAsUser.All`), the account is bound to the tenant and identity that signed in, tokens
+are renewed silently, and when that is no longer possible the account goes to *authentication
+required* instead of failing repeatedly. OAuth of other providers (Google and others) is not
+implemented; such sources need a password or app password. See [entra-setup.md](entra-setup.md).
+
+**What a mailbox is bound to.** A Microsoft 365 mailbox can only be saved with its tenant id (a
+GUID). Once a mailbox exists, its tenant, its signed-in identity and its sign-in mode cannot be
+changed by an ordinary save: the request must say so explicitly (`allowIdentityChange`, which the
+application sets only after asking), and the change is written to the audit trail as
+`target.identity-change`. The same applies to the tenant and identity of an OAuth source
+(`source.identity-change`). A token for another tenant or another user is always refused.
 
 ## 9. Command line reference (`MailBridge.exe`)
 
@@ -279,31 +321,57 @@ to the agent of the user who runs them.
 | `--resume [--set ID \| --mapping ID]` | Resume. |
 | `--delta [--set ID \| --mapping ID]` | Flag every folder in scope for an immediate complete scan and force folder rediscovery. Returns at once; follow with `--status`. |
 | `--verify [--level quick\|standard\|deep] [--set ID \| --mapping ID] [--json]` | Run a verification (default `standard`). |
-| `--export-report pdf\|csv\|json\|all [--out FOLDER] [--kind summary\|verification\|cutover] [--full]` | Write a report; prints the path. Redacted unless `--full`. `verification` runs a fresh Standard verification first; `cutover` runs the full cutover check first; `summary` uses the most recent stored verification. Default folder: the user's `reports\`. |
+| `--export-report [pdf\|csv\|json\|all] [--out FOLDER] [--kind summary\|verification\|cutover] [--full]` | Write a report and print where it is: the file when one format was asked for, the folder for `all`. **Without a format a PDF is written.** `--out` names a **folder** (created if missing); MailBridge chooses the file name (`MailBridge-Report-<reference or customer>-<yyyyMMdd-HHmmss>[-redacted].<ext>`, see [reports.md](reports.md)). A value that is an existing file, or that ends in `.pdf`, `.csv` or `.json` and does not exist, is refused with exit code 2 rather than turned into a folder of that name. Redacted unless `--full`. `verification` runs a fresh Standard verification first; `cutover` runs the full cutover check first; `summary` uses the most recent stored verification. Default folder: the user's `reports\`. |
 | `--health-check [--all-users] [--json]` | For monitoring. Uses the live agent of the current user if reachable, otherwise that user's snapshot file; `--all-users` reads every snapshot file (needs rights to list the Health folder). |
-| `--shutdown` | Ask the agent to exit cleanly. |
+| `--shutdown` | Stop MailBridge for this user **on purpose**: the desktop application stops supervising the agent, asks it to finish the item in hand and stop, removes its notification-area icon and exits. The command waits until both processes have gone. See [section 12](#12-stopping-mailbridge-backup-and-moving-a-job-to-another-computer). |
+| `--remove-local-state --confirm "DELETE MIGRATION STATE"` | Remove this user's local MailBridge state. See [section 14](#14-uninstall-and-removal-of-state). Without the exact confirmation text nothing happens (exit code 2). |
 | `--version`, `--help` | Version; usage. |
+
+`--timeout SECONDS` (1 to 604800) can be added to any command that talks to MailBridge. **Every
+call has a time limit**, so a monitoring job can never hang on an agent that has stopped
+answering:
+
+| Commands | Default limit | When the limit passes |
+| --- | --- | --- |
+| `--status`, `--health-check` | 5 seconds | Exit code 6: the agent is there but not answering. `--health-check` says so in its output. |
+| `--pause`, `--resume`, `--delta` | 30 seconds | Exit code 6. |
+| `--shutdown` | 30 seconds | Exit code 8: something is still running. |
+| `--remove-local-state` | 120 seconds | Exit code 6 when a running agent does not answer (nothing is deleted behind its back); exit code 8 when it was told to stop but has not gone. |
+| `--verify`, `--export-report` | 12 hours | Exit code 6. The work is not cancelled by this: it continues in the agent. |
 
 The following exist in the agent API but have **no CLI switch**: the cutover check on its own,
 the safety stop, approvals, conflict resolution, issue acknowledgement, queue retry/cancel,
-settings, configuration export and the diagnostics bundle.
+settings, the sign-in configuration, the destination write test, configuration export and the
+diagnostics bundle.
 
 ### Exit codes
 
 | Code | Meaning | Returned by |
 | --- | --- | --- |
-| 0 | OK | all; `--shutdown` also when nothing was running |
-| 1 | Error | any agent-side failure not listed below |
-| 2 | Invalid arguments, or the agent rejected the request as invalid / not found | all |
-| 3 | Not running / no user session | agent commands when no agent answers; `--health-check` when a snapshot says `stopped` or there is none |
+| 0 | OK | all; `--shutdown` only when the desktop application and the agent have both exited (or neither was running) |
+| 1 | Error | any agent-side failure not listed below; `--remove-local-state` when something could not be deleted |
+| 2 | Invalid arguments, or the agent rejected the request as invalid / not found | all; `--remove-local-state` without the exact confirmation text |
+| 3 | Not running / no user session | agent commands when no agent is there; `--health-check` when a snapshot says `stopped` or there is none |
 | 4 | Attention: open errors, failed operations, open conflicts or blocked operations | `--status`, `--health-check` |
 | 5 | Sign-in required (Microsoft 365 or a source) | `--status`, `--health-check`, any command refused for that reason |
-| 6 | Stale: snapshot heartbeat older than 10 minutes | `--health-check` (snapshot files only) |
+| 6 | Not reporting: a snapshot heartbeat older than 10 minutes, **or an agent that is running but did not answer within the time limit** | `--health-check`; every command that talks to the agent |
 | 7 | Verification found discrepancies | `--verify` |
+| 8 | MailBridge was asked to stop but is still running after the time limit. Nothing is ever terminated by force. | `--shutdown`, `--remove-local-state` |
 
-`--status` never returns 6 or 7. With several snapshots the worst wins, in the order
-1, 6, 5, 4, 3, 7, 0. `deploy/Get-MailBridgeHealth.ps1` applies the same codes and adds the
-cutover gate (`-RequireCutoverReady` → 7).
+`--status` never returns 7. With several snapshots the worst wins, in the order
+1, 6, 5, 4, 3, 7, 0.
+
+**How one snapshot is judged** (the same order in `MailBridge.exe --health-check` and in
+`deploy/Get-MailBridgeHealth.ps1`):
+
+1. state `stopped` → 3, whatever the age of the snapshot (a clean exit is not a stale agent);
+2. otherwise a heartbeat older than the limit → 6 (the script reports 3 instead when it can see
+   that the user is not signed in; nothing else in a stale snapshot is judged);
+3. otherwise the worst of: sign-in required → 5; state `error` or `attention`, open errors,
+   conflicts or failed items → 4.
+
+The script adds what only it can know (the owner of the snapshot file, no interactive session
+→ 3) and the cutover gate (`-RequireCutoverReady` → 7).
 
 ## 10. Health snapshot
 
@@ -351,11 +419,30 @@ No addresses, folder names, subjects or content. An example is in `deploy/sample
 It contains no passwords, tokens or message content, but it does contain addresses, folder
 paths and provider error texts. Treat it as customer data.
 
-## 12. Backup, and moving a job to another computer
+## 12. Stopping MailBridge, backup, and moving a job to another computer
 
-**Backup.** Stop MailBridge for that user (`MailBridge.exe --shutdown`), then copy the whole
-`%LocalAppData%\SnelsonServer\MailBridge\` folder, including `state.db-wal` if present. Do not
-copy `state.db` alone while the agent runs.
+**Stopping on purpose.** `MailBridge.exe --shutdown`, run as the user, stops the whole application
+for that user and keeps it stopped until the user starts it again or signs in again:
+
+1. it raises a per-user signal that only that user's processes can raise; the desktop application
+   reacts by no longer restarting the agent, asking the agent to stop, removing its
+   notification-area icon and exiting;
+2. it asks the agent directly as well (which matters when no desktop application is running);
+   the agent finishes the item in hand, so no write is left in flight, writes a last health
+   snapshot with state `stopped` and exits;
+3. it waits, up to 30 seconds unless `--timeout` says otherwise, until **both** processes have
+   gone, and only then returns 0. If one is still running it says which and returns **8**.
+   Nothing is terminated by force.
+
+"Exit" in the application's notification-area menu (after a confirmation) stops the agent and
+the application in the same way. This is different from the
+agent crashing or being ended in Task Manager: then the desktop application starts it again.
+Before an upgrade pushed by an RMM as SYSTEM, run `--shutdown` as the logged-on user first and
+treat 8 as "files will be replaced at the next restart" (see `deploy/NinjaOne.md`).
+
+**Backup.** Stop MailBridge for that user (`MailBridge.exe --shutdown`, exit code 0), then copy
+the whole `%LocalAppData%\SnelsonServer\MailBridge\` folder, including `state.db-wal` if present.
+Do not copy `state.db` alone while the agent runs.
 
 **Why the database matters.** `state.db` is the only record of which destination messages
 MailBridge created (and may therefore move or soft-delete) and which source items already have a
@@ -384,8 +471,8 @@ copy. Migrated messages carry no MailBridge marker. Consequences:
 5. Request a delta and run a verification before continuing.
 
 This procedure follows from the code but **has not been exercised**. There is a configuration
-export (`config.export`); there is **no configuration import** in this repository, although the
-export's note mentions one.
+export (`config.export`); there is **no configuration import** in this repository. The export is
+a record of the job, not a restore format.
 
 ## 13. Upgrade behaviour
 
@@ -404,11 +491,30 @@ See [installation.md](installation.md#upgrading) for the installer side. In the 
 
 * `deploy\Uninstall-MailBridge.ps1` removes programs, shortcut, Run entry and the Health folder.
   Per-user state and the deployment logs are kept.
-* `-RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'` additionally deletes
-  `AppData\Local\SnelsonServer\MailBridge` for every profile, after a successful uninstall and
-  only when no MailBridge process runs.
-* Neither step removes anything from Outlook, PST files, the source server or Microsoft 365.
-* Outside both steps: the `EntraClientId` registry value written by the install script (it is
-  not part of the MSI; whether it survives an uninstall is not verified), sign-in state held by
-  the Windows account broker, any certificate in the certificate store, and reports exported to
-  folders outside the data folder. See [privacy.md](privacy.md#removing-data).
+* **One user's state, while MailBridge is installed:** as that user, run
+  `MailBridge.exe --remove-local-state --confirm "DELETE MIGRATION STATE"` (the agent API offers
+  the same as `localState.remove`, with `localState.preview` listing what would go and what
+  stays). It stops the engine, signs the user
+  out of every Microsoft account MailBridge used, deletes the stored source passwords, the cached
+  sign-ins, the state database, the temporary spool and the logs, and exits MailBridge. Exported
+  reports in `reports\` and `ui-state.json` are kept. It works without a running agent too (for
+  a database that no longer opens). The confirmation text must match exactly; without it nothing
+  is contacted, signalled or deleted, and the command explains what would be lost.
+* **Every user's state, with the uninstall:**
+  `Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'`
+  additionally deletes `AppData\Local\SnelsonServer\MailBridge` for every local profile, after a
+  successful uninstall and only when no MailBridge process runs. Because that runs with full
+  privileges inside folders ordinary users control, every item is opened without following
+  links, must really be where it is expected inside the profile, and is deleted through that same
+  open handle; a junction or symbolic link is removed as a link and its target is never touched.
+  It does not sign anyone out (it cannot, as SYSTEM); the cached sign-ins are deleted with the
+  folder.
+* **What is lost with the state:** the record of which destination messages MailBridge created
+  (its ownership of them) and of which source items already have a copy (duplicate prevention).
+  A later job starts from nothing; see section 12, "Why the database matters".
+* **What is never touched by any of this:** Outlook, PST files, the source server and Microsoft
+  365. No mailbox content is deleted.
+* Outside all of these: the `EntraClientId`, `UseBroker` and `HealthSnapshots` registry values
+  (not part of the MSI, so an uninstall is expected to leave them; not verified on Windows),
+  sign-in state held by the Windows account broker, any certificate in the certificate store, and
+  reports exported to folders outside the data folder. See [privacy.md](privacy.md#removing-data).

@@ -2,7 +2,7 @@
   "product": "SnelsonServer MailBridge",
   "version": "0.1.0",
   "exported": "2026-12-07T09:30:00+00:00",
-  "note": "Contains no passwords, tokens or message content. Passwords must be entered again after import.",
+  "note": "Contains no passwords, tokens or message content. Passwords must be entered again, and Microsoft sign-ins repeated, on any other computer or Windows user.",
   "job": {
     "customer": "Example Customer Ltd",
     "engineer": "A. Engineer",
@@ -68,6 +68,22 @@
       "address": "",
       "settings": {
         "path": "D:\\Mail\\Archive.pst"
+      },
+      "enabled": true
+    },
+    {
+      "id": "d4e5f6a1b2c4",
+      "name": "info@former-tenant.example (IMAP, Microsoft sign-in)",
+      "kind": "Imap",
+      "address": "info@former-tenant.example",
+      "settings": {
+        "host": "outlook.office365.com",
+        "port": "993",
+        "security": "tls",
+        "user": "info@former-tenant.example",
+        "auth": "microsoft-oauth",
+        "tenantId": "00000000-0000-0000-0000-000000000002",
+        "identity": "info@former-tenant.example"
       },
       "enabled": true
     }
@@ -162,6 +178,7 @@
       "sourcePath": "Inbox",
       "includeChildren": false,
       "discoverNewChildren": true,
+      "knownChildFolderIds": [],
       "excludedFolderIds": [],
       "targetMailboxId": "d4e5f6a1b2c3",
       "targetPath": "Inbox",
@@ -182,6 +199,7 @@
       "sourcePath": "Sent Items",
       "includeChildren": false,
       "discoverNewChildren": true,
+      "knownChildFolderIds": [],
       "excludedFolderIds": [],
       "targetMailboxId": "d4e5f6a1b2c3",
       "targetPath": "Sent Items",
@@ -202,6 +220,7 @@
       "sourcePath": "Customers",
       "includeChildren": true,
       "discoverNewChildren": true,
+      "knownChildFolderIds": [],
       "excludedFolderIds": [],
       "targetMailboxId": "d4e5f6a1b2c3",
       "targetPath": "Customers",
@@ -222,6 +241,7 @@
       "sourcePath": "INBOX",
       "includeChildren": false,
       "discoverNewChildren": true,
+      "knownChildFolderIds": [],
       "excludedFolderIds": [],
       "targetMailboxId": "e5f6a1b2c3d4",
       "targetPath": "Legacy Accounts/Inbox",
@@ -242,6 +262,7 @@
       "sourcePath": "Sent Items",
       "includeChildren": false,
       "discoverNewChildren": true,
+      "knownChildFolderIds": [],
       "excludedFolderIds": [],
       "targetMailboxId": "e5f6a1b2c3d4",
       "targetPath": "Legacy Accounts/Sent Items",
@@ -262,6 +283,7 @@
       "sourcePath": "Archive",
       "includeChildren": true,
       "discoverNewChildren": true,
+      "knownChildFolderIds": [],
       "excludedFolderIds": [],
       "targetMailboxId": "e5f6a1b2c3d4",
       "targetPath": "Historical Archive",
