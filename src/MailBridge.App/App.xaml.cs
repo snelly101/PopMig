@@ -17,6 +17,9 @@ public partial class App : Application
     private Mutex? _single;
     private EventWaitHandle? _activate;
     private RegisteredWaitHandle? _activateWait;
+    /// <summary>Set by "MailBridge.exe --shutdown": stop for this user on purpose, without asking and without relaunching the agent.</summary>
+    private EventWaitHandle? _shutdownSignal;
+    private RegisteredWaitHandle? _shutdownWait;
     private TrayIcon? _tray;
     private MainWindow? _window;
     private ShellViewModel? _shell;
@@ -64,7 +67,12 @@ public partial class App : Application
         var theme = LoadResources(this, "System");
 
         var notifier = new DeferredNotifier();
-        _gateway = new AgentGateway(ct => AgentClient.ConnectAsync(2000, null, ct), new ProcessAgentLauncher(Path.Combine(AppContext.BaseDirectory, "MailBridge.Agent.exe")));
+        // Created before the agent can be started, and asked by the gateway before every start: once the command
+        // line has signalled a deliberate shutdown, a stopped agent is never brought back by this application.
+        _shutdownSignal = SessionSignals.CreateUiShutdownEvent();
+        var shutdownSignal = _shutdownSignal;
+        _gateway = new AgentGateway(ct => AgentClient.ConnectAsync(2000, null, ct), new ProcessAgentLauncher(Path.Combine(AppContext.BaseDirectory, "MailBridge.Agent.exe")),
+            null, () => shutdownSignal != null && IsSet(shutdownSignal));
         var services = new AppServices(_gateway, new DialogService(() => _window), new FilePicker(() => _window), new SignInService(_paths, () => _window),
             new SystemClock(), new ShellService(), notifier, theme, uiState);
         _shell = new ShellViewModel(services);
@@ -74,6 +82,8 @@ public partial class App : Application
         notifier.Target = _tray;
 
         _activateWait = ThreadPool.RegisterWaitForSingleObject(_activate, (_, _) => Dispatcher.BeginInvoke(ShowWindow), null, Timeout.Infinite, executeOnlyOnce: false);
+        if (_shutdownSignal != null)
+            _shutdownWait = ThreadPool.RegisterWaitForSingleObject(_shutdownSignal, (_, _) => Dispatcher.BeginInvoke(() => { _ = StopOnSignalAsync(); }), null, Timeout.Infinite, executeOnlyOnce: true);
         if (!startup) ShowWindow();
 
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -125,6 +135,29 @@ public partial class App : Application
         Shutdown(0);
     }
 
+    private static bool IsSet(EventWaitHandle signal)
+    {
+        try { return signal.WaitOne(0); }
+        catch (ObjectDisposedException) { return true; }   // only disposed while exiting
+    }
+
+    /// <summary>
+    /// "MailBridge.exe --shutdown" (an upgrade, or an engineer): no question is asked. The agent is not started
+    /// again, it is asked to stop, the notification icon is removed and the application exits.
+    /// </summary>
+    private async Task StopOnSignalAsync()
+    {
+        if (_exiting) return;
+        _exiting = true;
+        _timer?.Stop();
+        if (_gateway != null) await _gateway.StopAgentAsync(TimeSpan.FromSeconds(10));
+        _tray?.Dispose();
+        _tray = null;
+        _window?.AllowClose();
+        _window?.Close();
+        Shutdown(0);
+    }
+
     private void OnUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
     {
         // Type, message and stack only: view models never hold passwords or tokens, so none can end up here.
@@ -143,8 +176,10 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _activateWait?.Unregister(null);
+        _shutdownWait?.Unregister(null);
         _tray?.Dispose();
         _activate?.Dispose();
+        _shutdownSignal?.Dispose();
         if (_single != null) { try { _single.ReleaseMutex(); } catch (ApplicationException) { } _single.Dispose(); }
         if (_gateway != null) _ = _gateway.DisposeAsync();
         base.OnExit(e);

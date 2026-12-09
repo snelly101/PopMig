@@ -170,15 +170,29 @@ log "Copy licences and documentation"
 mkdir -p "${PUBLISH_ROOT}/licences" "${PUBLISH_ROOT}/docs"
 [[ -f docs/third-party-licences.md ]] || fail "docs/third-party-licences.md is missing; it must ship in licences/."
 cp docs/third-party-licences.md "${PUBLISH_ROOT}/licences/"
+# The full licence texts of the bundled third-party components (docs/third-party/) ship next to the list.
+[[ -d docs/third-party ]] || fail "docs/third-party/ is missing; the licence texts of the bundled components must ship in licences/."
+find docs/third-party -maxdepth 1 -type f -name '*.txt' -exec cp {} "${PUBLISH_ROOT}/licences/" \;
 for f in LICENSE LICENSE.txt LICENSE.md LICENCE LICENCE.txt LICENCE.md THIRD-PARTY-NOTICES.txt THIRD-PARTY-NOTICES.md; do
   if [[ -f "${f}" ]]; then cp "${f}" "${PUBLISH_ROOT}/licences/"; fi
 done
 find docs -maxdepth 1 -name '*.md' -exec cp {} "${PUBLISH_ROOT}/docs/" \;
 
+# Every licence text that docs/third-party-licences.md names must really be in the layout.
+LICENCE_TEXTS=()
+while IFS= read -r name; do LICENCE_TEXTS+=("${name}"); done \
+  < <(grep -oE '[A-Za-z0-9.]+(-[A-Za-z0-9.]+)*-(LICENSE|THIRD-PARTY-NOTICES|PUBLIC-DOMAIN)\.txt' docs/third-party-licences.md | LC_ALL=C sort -u)
+[[ ${#LICENCE_TEXTS[@]} -gt 0 ]] || fail "docs/third-party-licences.md names no licence text (expected names such as XstReader-LICENSE.txt)."
+for name in "${LICENCE_TEXTS[@]}"; do
+  [[ -s "${PUBLISH_ROOT}/licences/${name}" ]] \
+    || fail "docs/third-party-licences.md names ${name}, but docs/third-party/${name} does not exist. Add the licence text or correct the list."
+done
+note "${#LICENCE_TEXTS[@]} licence text(s) copied to licences/"
+
 log "Verify layout"
 for required in MailBridge.exe MailBridge.UI.exe MailBridge.Agent.exe \
                 OutlookHelper/x64/MailBridge.OutlookHelper.exe OutlookHelper/x86/MailBridge.OutlookHelper.exe \
-                licences/third-party-licences.md; do
+                licences/third-party-licences.md licences/XstReader-LICENSE.txt licences/dotnet-runtime-LICENSE.txt; do
   [[ -f "${PUBLISH_ROOT}/${required}" ]] || fail "Expected file missing from the publish layout: ${required}"
   note "ok  ${required}"
 done

@@ -1,7 +1,11 @@
 using System.IO.Pipes;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Security.Principal;
 using System.Text;
+using MailBridge.Auth;
+using MailBridge.Core;
 using MailBridge.Hosting;
 using MailBridge.Ipc;
 
@@ -54,6 +58,49 @@ public class WindowsOnlyTests
         var broad = new[] { WellKnownSidType.WorldSid, WellKnownSidType.AuthenticatedUserSid, WellKnownSidType.BuiltinUsersSid, WellKnownSidType.AnonymousSid }
             .Select(t => new SecurityIdentifier(t, null)).ToList();
         Assert.DoesNotContain(rules, r => r.AccessControlType == AccessControlType.Allow && broad.Contains((SecurityIdentifier)r.IdentityReference));
+    }
+
+    [Fact]
+    public void The_shutdown_signal_reaches_the_users_own_application_stays_set_and_is_cleared_by_a_new_start()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var key = "test_" + Guid.NewGuid().ToString("N");               // never the names of a MailBridge that may really be running here
+        var control = SessionSignals.For(key);
+        Assert.False(control.UiRunning);
+        Assert.False(control.SignalUiShutdown());                       // nobody to tell
+
+        using (var signal = SessionSignals.CreateUiShutdownEvent(key)!)
+        {
+            Assert.True(control.UiRunning);
+            Assert.False(signal.WaitOne(0));
+            Assert.True(control.SignalUiShutdown());
+            Assert.True(signal.WaitOne(0));
+            Assert.True(signal.WaitOne(0));                             // manual reset: every later check by the gateway still sees it
+            using var restarted = SessionSignals.CreateUiShutdownEvent(key)!;
+            Assert.False(signal.WaitOne(0));                            // starting the application again is a new decision
+        }
+        Assert.False(control.UiRunning);                                // gone with the process that held it
+    }
+
+    [Fact]
+    public void Exportability_of_a_certificate_key_in_windows_key_storage_is_read_correctly()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        foreach (var (policy, expected) in new[] { (CngExportPolicies.None, false), (CngExportPolicies.AllowExport, true), (CngExportPolicies.AllowExport | CngExportPolicies.AllowPlaintextExport, true) })
+        {
+            var parameters = new CngKeyCreationParameters { ExportPolicy = policy, KeyUsage = CngKeyUsages.Signing };
+            parameters.Parameters.Add(new CngProperty("Length", BitConverter.GetBytes(2048), CngPropertyOptions.None));
+            var key = CngKey.Create(CngAlgorithm.Rsa, "MailBridge-test-" + Guid.NewGuid().ToString("N"), parameters);
+            try
+            {
+                using var rsa = new RSACng(key);
+                var request = new CertificateRequest("CN=MailBridge key test", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+                Assert.Equal(expected, MicrosoftIdentity.PrivateKeyExportable(certificate));
+                if (expected) Assert.Throws<AuthenticationRequiredException>(() => MicrosoftIdentity.RefuseExportableKey(MicrosoftIdentity.PrivateKeyExportable(certificate), "Finance", certificate.Thumbprint));
+            }
+            finally { key.Delete(); }
+        }
     }
 
     [Fact]

@@ -139,9 +139,17 @@ public static class PdfReportWriter
             [new("Role", 48), new("Name", 120), new("Type", 55), new("Address", 130), new("State", 62), new("Last success (UTC)", 80), new("Folders", 40, true), new("Items", 45, true)],
             m.Sources.Concat(m.Targets).Select(a => new PdfRow(
                 [a.Role, a.Name, a.Kind, a.Address, a.Enabled ? a.State : "disabled", a.LastSuccessUtc == null ? "never" : UtcShort(a.LastSuccessUtc.Value), Int(a.Folders), Int(a.Items)],
-                a.LastError == null ? null : "Last error: " + a.LastError)),
+                AccountNote(a))),
             emptyText: "No accounts are configured.");
         page.Paragraph("Source rows count the folders and items the source reports. Target rows count the destination folders MailBridge has indexed and the destination copies it tracks; unrelated mail is not counted.", 8, colour: PdfLayout.Muted);
+    }
+
+    private static string? AccountNote(AccountInfo a)
+    {
+        var parts = new List<string>();
+        if (a.LastError != null) parts.Add("Last error: " + a.LastError);
+        if (a.WriteTest != null) parts.Add("Write test: " + a.WriteTest);
+        return parts.Count == 0 ? null : string.Join(" | ", parts);
     }
 
     private static void Mappings(PdfLayout page, ReportModel m)

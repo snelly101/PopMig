@@ -1,4 +1,3 @@
-using System.Text.Json;
 using MailBridge.Auth;
 
 namespace MailBridge.Hosting;
@@ -10,7 +9,7 @@ public sealed class AppPaths
 
     /// <summary>Per-user state: database, protected secrets, token cache, logs, temporary spool.</summary>
     public string UserData { get; }
-    /// <summary>Machine-wide, non-secret: installation defaults and health snapshots for the RMM.</summary>
+    /// <summary>Machine-wide, non-secret: health snapshots for the RMM.</summary>
     public string MachineData { get; }
 
     public AppPaths(string? userData = null, string? machineData = null)
@@ -27,13 +26,21 @@ public sealed class AppPaths
     public string Logs => Path.Combine(UserData, "logs");
     public string Temp => Path.Combine(UserData, "spool");
     public string Reports => Path.Combine(UserData, "reports");
-    public string MachineConfig => Path.Combine(MachineData, "config.json");
     public string HealthDirectory => Path.Combine(MachineData, "Health");
 
-    public static string UserKey()
+    /// <summary>
+    /// The current Windows user as a file-name-safe key: <c>DOMAIN_user</c>, or just the user name when there is
+    /// no domain.
+    /// THE RULE (stated here and in deploy/Get-MailBridgeHealth.ps1, function ConvertTo-UserKey; keep the two
+    /// the same): the name is DOMAIN, '_' and the user name; then every UTF-16 character for which
+    /// System.Char.IsLetterOrDigit is false and which is not '_', '-' or '.' is replaced by '_'. Nothing is
+    /// removed, trimmed or case-folded.
+    /// </summary>
+    public static string UserKey() => UserKey(Environment.UserDomainName, Environment.UserName);
+
+    public static string UserKey(string? domain, string user)
     {
-        var domain = Environment.UserDomainName;
-        var name = string.IsNullOrEmpty(domain) ? Environment.UserName : domain + "_" + Environment.UserName;
+        var name = string.IsNullOrEmpty(domain) ? user : domain + "_" + user;
         return string.Concat(name.Select(c => char.IsLetterOrDigit(c) || c is '_' or '-' or '.' ? c : '_'));
     }
 
@@ -45,7 +52,10 @@ public sealed class AppPaths
     }
 }
 
-/// <summary>Installation-wide defaults written by the installer. Contains no secrets.</summary>
+/// <summary>
+/// Installation-wide defaults. They live in the registry only (HKLM, 64-bit view), which standard users can
+/// read and only administrators can write; the deployment script writes them. Contains no secrets.
+/// </summary>
 public sealed record MachineConfig
 {
     public string EntraClientId { get; init; } = "";
@@ -54,13 +64,9 @@ public sealed record MachineConfig
 
     public const string RegistryKey = @"SOFTWARE\SnelsonServer\MailBridge";
 
-    /// <summary>
-    /// Installation defaults: the registry values written by the deployment script (HKLM, 64-bit view) win;
-    /// a config.json in the machine data folder is the alternative for hand-built set-ups.
-    /// </summary>
     public static MachineConfig Load(AppPaths paths)
     {
-        var config = LoadFile(paths);
+        var config = new MachineConfig();
         if (!OperatingSystem.IsWindows()) return config;
         try
         {
@@ -72,17 +78,6 @@ public sealed record MachineConfig
         }
         catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
         return config;
-    }
-
-    private static MachineConfig LoadFile(AppPaths paths)
-    {
-        try
-        {
-            if (File.Exists(paths.MachineConfig))
-                return JsonSerializer.Deserialize<MachineConfig>(File.ReadAllText(paths.MachineConfig), new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? new();
-        }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
-        return new();
     }
 
     public EntraOptions ToEntra(string userOverrideClientId = "") =>

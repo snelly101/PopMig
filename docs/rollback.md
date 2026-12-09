@@ -25,10 +25,10 @@ How to stop MailBridge at each stage, what it has written, and how to undo it.
 | Pause one replication set | `MailBridge.exe --pause --set <id>` | Every queued operation of the set. | Other sets. | `--resume --set <id>` |
 | Disable a replication set | Application (agent API `sets.save` with `enabled` false) | Scanning and all operations of the set. Queue and ledger are kept. | Other sets. | Enable it again. |
 | Pause everything | `MailBridge.exe --pause` | All scans and all destination writes. A write already in flight finishes or is reconciled later. | The agent keeps running and reporting health (`paused`). | `--resume` |
-| Safety stop | Application (agent API `control.safetyStop`); no command-line switch | Moves and soft-deletes on the destination are deferred. | **Uploads continue, and so do read/flag updates where switched on.** Scanning continues. | Release it in the application. |
+| Safety stop | Application (agent API `control.safetyStop`); no command-line switch | **Every write to Microsoft 365**: uploads, folder creation, moves, read/flag updates and soft-deletes are held back and stay queued. | Source scanning and classification (sources are only ever read), verification reads, status and health. The engineer keeps seeing what would be done. | Release it in the application; held-back operations then continue. |
 | Reject an approval | Application (agent API `approvals.decide`), with a reason | The operations waiting on that approval are cancelled. | Everything else. | None needed; nothing was written. A later detection may propose again. |
 | Cancel queued operations | Application (agent API `queue.cancel`), with a reason | Operations that are planned, waiting to retry, blocked or failed. In-flight and uncertain writes cannot be cancelled; they are reconciled first. | – | A verification with "queue missing" plans cancelled uploads again. |
-| Stop the agent | `MailBridge.exe --shutdown`, or sign the user out | Everything. | Nothing. State is on disk. | Start MailBridge. Interrupted writes are inspected before anything is retried; a monitoring gap is recorded and every folder rescanned. |
+| Stop MailBridge | `MailBridge.exe --shutdown` as the user (stops the desktop application and the agent and keeps them stopped; exit code 0 once both have gone, 8 if one is still running after 30 seconds), **Exit** in the notification-area menu, or sign the user out | Everything. | Nothing. State is on disk. Ending only the agent in Task Manager is not a stop: the desktop application starts it again. | Start MailBridge. Interrupted writes are inspected before anything is retried; a monitoring gap is recorded and every folder rescanned. |
 | Remove a replication set | Application (agent API `sets.delete`) | Its mappings are deleted and its waiting operations cancelled. | Copies already in Microsoft 365 stay. | Not reversible as such: a new set re-inventories the source and, with the default duplicate policy, recognises existing destination messages by Message-ID instead of uploading them again. |
 
 Pause, resume, safety stop, approval decisions and cancellations are written to the audit trail
@@ -44,7 +44,7 @@ resume; nothing is inferred from the gap itself.
 | Installed, nothing configured | Untouched | Uninstall (section 6). |
 | Accounts and mappings saved, first inventory running | Untouched until uploads start. With history mode *New mail only* the existing mail is only recorded as a baseline. | Pause or remove the set. |
 | Backfill in progress | Copies of source mail appended into the mapped folders; folders created where `autoCreateFolders` is on. | Pause. Decide whether to keep or remove the copies (section 4). |
-| Monitoring (delta) | As above, plus copies moved between folders to follow source moves (policies *Mirror moves* and *Full mirror*), and read/flag state if switched on. | Pause or safety stop. Moves already made are not reversed automatically; move items back by hand if needed. |
+| Monitoring (delta) | As above, plus copies moved between folders to follow source moves (policies *Mirror moves* and *Full mirror*), and read/flag state if switched on. | Pause, or engage the safety stop to halt every write to Microsoft 365 while still watching the source. Moves already made are not reversed automatically; move items back by hand if needed. |
 | Bulk move or folder restructure awaiting approval | Not yet applied | Reject the approval. |
 | Soft-delete awaiting approval (Full Mirror) | Not yet applied | Reject the approval. |
 | Soft-delete approved and executed | Affected copies are in the mailbox's Deleted Items folder | Restore them (section 5). Switch `deletionHandling` off or change the policy to stop further proposals. |
@@ -104,7 +104,7 @@ MailBridge never empties that folder and never expunges.
 
 | Step | Detail |
 | --- | --- |
-| 1. Stop further deletions | Engage the safety stop, or reject pending soft-delete approvals, or switch `deletionHandling` off for the set. |
+| 1. Stop further deletions | Engage the safety stop (it halts every write to Microsoft 365, deletions included), or reject pending soft-delete approvals, or switch `deletionHandling` off for the set. |
 | 2. Find the items | In the mailbox's Deleted Items folder. The approval summary and the audit trail give the count and the time. |
 | 3. Restore | Move them back in Outlook or Outlook on the web. How long Exchange Online keeps items in Deleted Items, and recovery after that folder is emptied, are governed by the tenant's retention settings, not by MailBridge. |
 | 4. Expect a conflict | A restored item is no longer where MailBridge left it. MailBridge does not move it again. |
@@ -115,9 +115,10 @@ MailBridge does not offer an "undo soft-delete" action.
 
 | Action | Effect |
 | --- | --- |
-| `deploy\Uninstall-MailBridge.ps1` (or `msiexec /x`) | Removes the program files, the sign-in start entry and the machine registry key. **Per-user migration state is kept**: database, logs, encrypted secrets and token cache under each user's `%LocalAppData%\SnelsonServer\MailBridge`. Reinstalling continues the same job. |
-| `Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'` | Additionally deletes the per-user state, after a successful uninstall and only when no MailBridge process is running. The ledger of what was created in Microsoft 365 is lost with it. |
-| Either | Nothing in the source systems or in Microsoft 365 is removed or changed. |
+| `deploy\Uninstall-MailBridge.ps1` (or `msiexec /x`) | Removes the program files, the sign-in start entry and the registry values the installer wrote (a client ID recorded by the install script is expected to stay). **Per-user migration state is kept**: database, logs, encrypted secrets and token cache under each user's `%LocalAppData%\SnelsonServer\MailBridge`. Reinstalling continues the same job. |
+| `Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'` | Additionally deletes the per-user state of every local profile, after a successful uninstall and only when no MailBridge process is running. Links inside the state folders are never followed. The ledger of what was created in Microsoft 365 is lost with it. |
+| `MailBridge.exe --remove-local-state --confirm "DELETE MIGRATION STATE"`, run as one user while MailBridge is installed | Stops MailBridge for that user, signs the user out, and deletes that user's state database, stored source passwords, cached sign-ins, temporary files and logs. Exported reports are kept. The loss is the same: ownership of the copies and duplicate prevention. |
+| Any of these | Nothing in the source systems or in Microsoft 365 is removed or changed. |
 
 Details: [installation.md](installation.md#removing-mailbridge). Export the reports
 before deleting state; they are the lasting record of the migration

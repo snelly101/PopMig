@@ -17,8 +17,10 @@
   <!--
     UpgradeCode is fixed for the lifetime of the product. Never change it: major upgrades, the
     deployment kit (deploy\*.ps1) and RMM detection all depend on it.
-    The ProductCode is generated afresh for every build, so every new version is a major upgrade.
-    Windows Installer compares only the first three version fields (major.minor.build).
+    The ProductCode is generated afresh for every build, so every build is a major upgrade of whatever
+    is installed, including a rebuild at the same version (see MajorUpgrade below).
+    Windows Installer compares only the first three version fields (major.minor.build);
+    scripts\build.ps1 refuses any other form of version.
   -->
   <Package Name="SnelsonServer MailBridge"
            Manufacturer="SnelsonServer"
@@ -39,10 +41,19 @@
         so a failed upgrade rolls back to the previously installed version.
       * Per-user state lives in each user's LocalAppData, which this package never references, so it is
         preserved by construction.
+      * AllowSameVersionUpgrades="yes": a package built again at the SAME version (a new ProductCode with
+        an equal major.minor.build) replaces the installed one. With "no", Windows Installer would treat
+        the two as unrelated products and register both side by side (two entries in "Installed apps",
+        two sets of the same files). The price is one expected validation warning in every build,
+        ICE61 ("This product should remove only older versions of itself"); it is not an error and must
+        not be "fixed" by setting this back to "no". Because only three version fields are compared, a
+        fourth field could never distinguish two builds; the version is therefore always three fields.
+        Release every distributed build under a new version all the same: equal versions cannot tell an
+        engineer which build is installed.
     -->
     <MajorUpgrade Schedule="afterInstallInitialize"
                   AllowDowngrades="no"
-                  AllowSameVersionUpgrades="no"
+                  AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of [ProductName] is already installed. Downgrading is not supported because the local migration database may already have been upgraded. Setup will now exit." />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -208,10 +219,17 @@
         * launched by an RMM as SYSTEM in Session 0: reaches nobody (there is no agent in Session 0).
           The RMM must first run "MailBridge.exe" with the shutdown switch as the logged-on user
           (deploy\NinjaOne.md shows how).
-      Runs only when a version is already installed (upgrade, repair, uninstall). The result is ignored:
-      the CLI contract is exit code 0 when the processes exited or were not running, and the installer
-      must not fail merely because nothing was running. The CLI must bound its own waiting time, because
-      Windows Installer waits for this action to finish.
+      Runs only when a version is already installed (upgrade, repair, uninstall).
+      What the switch does: it stops the WHOLE application for that user. The desktop application is
+      told (through a per-user signal only that user can raise) to stop restarting the agent, to ask the
+      agent to finish its current item and stop, to remove its notification-area icon and to exit; the
+      CLI then waits for both processes to be gone. CLI contract: exit code 0 when neither is running any
+      more (or none was running), exit code 8 when one of them is still running after the time limit.
+      The CLI bounds its own waiting time (30 seconds unless its "timeout" switch says otherwise), which
+      matters because Windows Installer waits for this action to finish.
+      The result is ignored (Return="ignore"): the installer must not fail merely because nothing was
+      running, and a process that is still there is handled by step 2 and, failing that, by Windows
+      Installer replacing the files in use at the next restart (msiexec then returns 3010).
       Outlook is never signalled, closed or automated by this package.
     -->
     <CustomAction Id="RequestCleanShutdown"

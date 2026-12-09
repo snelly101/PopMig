@@ -65,7 +65,13 @@ error code (1603 is the generic failure; 1618 means another installation is runn
 | Detect | `.\deploy\Detect-MailBridge.ps1 [-MinimumVersion 0.2.0]` | – |
 | Health | `.\deploy\Get-MailBridgeHealth.ps1` | – |
 
-The ProductCode changes with every version. To find the installed one:
+To give every user of the computer the Entra application (client) ID at the same time, add
+`-EntraClientId <guid>` to the install command ([entra-setup.md](entra-setup.md) §3). It is written
+to `HKLM\SOFTWARE\SnelsonServer\MailBridge\EntraClientId`, also when the package turns out to be
+installed already, so the same command can be run again later just to set or change the ID. The
+MSI itself has no property for it.
+
+The ProductCode changes with every build. To find the installed one:
 
 ```powershell
 Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' |
@@ -76,9 +82,30 @@ Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall' |
 The UpgradeCode never changes: `{19773C68-79B3-4114-BB1C-D00F22EA6F50}`.
 
 Script exit codes: `0` success; `3010` success, restart required; `1` failure (see the log);
-`2` invalid arguments. `-Sha256` is mandatory for URL sources; a mismatch stops before msiexec
-runs. Script and msiexec logs are written to `C:\ProgramData\SnelsonServer\MailBridge\Logs`.
-RMM use is described in `deploy/NinjaOne.md`.
+`2` invalid arguments. Code 2 is returned for every mistake in the arguments (a missing or
+malformed value, a misspelt parameter name), before anything on the computer is looked at or
+changed. `-Sha256` is mandatory for URL sources; a mismatch stops before msiexec runs. Script and
+msiexec logs are written to `C:\ProgramData\SnelsonServer\MailBridge\Logs`. RMM use is described
+in `deploy/NinjaOne.md`. The scripts' own decisions are tested by
+`deploy\tests\Test-DeployLogic.ps1`, which installs nothing and can be run on any computer.
+
+**What the install and upgrade scripts do with what is already there**
+
+| Installed | `Install-MailBridge.ps1` | `Upgrade-MailBridge.ps1` |
+| --- | --- | --- |
+| Nothing | Installs | Fails (1) unless `-InstallIfMissing` |
+| An older version | Upgrades | Upgrades |
+| This very package (same ProductCode) | Nothing to do (0); still records `-EntraClientId` | Nothing to do (0) |
+| The same version from another build | Replaces it with this build | Replaces it with this build |
+| A newer version | Refuses (1) | Nothing to do (0) |
+
+A package built twice at the same version has two different ProductCodes. The MSI treats that as
+an upgrade too, so the second build **replaces** the first instead of being registered next to it;
+there is never more than one MailBridge in "Installed apps". Give every build you distribute a new
+version number all the same: with equal versions nobody can tell from the version which build is
+installed. If a computer does have two entries (from a build made before this rule), both scripts
+say so and stop; `Uninstall-MailBridge.ps1` removes every registered MailBridge and keeps the
+migration state, after which the install works normally.
 
 **Repair** puts back missing or damaged program files, the shortcut, the sign-in entry and the
 permissions of the Health folder. It asks a running MailBridge in the installing session to exit
@@ -92,6 +119,7 @@ first, and it never touches user data.
 | Start-menu shortcut (all users) | `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\SnelsonServer MailBridge.lnk` | setup | Yes |
 | Start at sign-in | `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`, value `SnelsonServer MailBridge` | setup | Yes |
 | Product registration for scripts | `HKLM\Software\SnelsonServer\MailBridge` (`InstallFolder`, `Version`, `HealthDirectory`) | setup | Yes |
+| Machine-wide settings: `EntraClientId`, and optionally `UseBroker`, `HealthSnapshots` | the same registry key | `Install-MailBridge.ps1 -EntraClientId`; an administrator | **No** (setup removes only the values it wrote; expected behaviour of Windows Installer, not yet verified on Windows) |
 | Health snapshots, one small JSON file per user, rewritten continuously | `C:\ProgramData\SnelsonServer\MailBridge\Health\<DOMAIN_user>.json` | folder: setup; files: each user's agent | Yes |
 | Deployment logs | `C:\ProgramData\SnelsonServer\MailBridge\Logs\` | deployment scripts | **No** |
 | **Per-user migration state**: `state.db` (what has been copied, ownership of target items, journal), logs, temporary files, sign-in token cache, settings | `C:\Users\<user>\AppData\Local\SnelsonServer\MailBridge\` | the application, on first use | **No – never** |
@@ -125,17 +153,25 @@ the old version is removed and the new one installed in a single transaction.
   starts, it applies any new schema migrations to that user's `state.db`. Migrations are
   forward-only and each runs in its own transaction.
 
-**Running instances.** Setup asks MailBridge in the installing session to exit cleanly
+**Running instances.** Setup asks MailBridge in the installing session to stop
 (`MailBridge.exe --shutdown`) before replacing files. An RMM installs as SYSTEM, which has no
 MailBridge of its own, so run this first **as the logged-on user**:
 
 ```powershell
-& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --shutdown     # exit code 0: exited, or was not running
+& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --shutdown
+# 0: the desktop application and the agent have both exited (or neither was running)
+# 8: one of them is still running after 30 seconds (add --timeout 120 to wait longer)
 ```
 
-If MailBridge is still running anywhere, nothing is terminated: the files in use are replaced at
-the next restart and the result is 3010. Outlook is never closed. After the upgrade MailBridge
-starts again at each user's next sign-in, or from the Start menu.
+`--shutdown` stops the whole application for that user, not just the background agent: the
+desktop application stops supervising the agent, the agent finishes the item in hand and exits,
+the notification-area icon disappears, and the command returns only when both processes have
+gone. Nothing restarts until the user signs in again or starts MailBridge from the Start menu.
+
+If MailBridge is still running anywhere (exit code 8, or another signed-in user), nothing is
+terminated: the files in use are replaced at the next restart and the result is 3010. Outlook is
+never closed. After the upgrade MailBridge starts again at each user's next sign-in, or from the
+Start menu.
 
 Recommended practice: back up `state.db` for important migrations before upgrading (copy the
 folder `C:\Users\<user>\AppData\Local\SnelsonServer\MailBridge\` while MailBridge is not running).
@@ -209,9 +245,33 @@ Deleting migration state is a separate, deliberate step and is never a side effe
 .\deploy\Uninstall-MailBridge.ps1 -RemoveUserData -ConfirmRemoveUserData 'DELETE MIGRATION STATE'
 ```
 
-Both parameters are required; the confirmation text must match exactly. It deletes
-`AppData\Local\SnelsonServer\MailBridge` for every user profile on the computer, only after a
-successful uninstall and only when no MailBridge process is running.
+Both parameters are required; the confirmation text must match exactly (anything else is exit
+code 2 and changes nothing). It deletes `AppData\Local\SnelsonServer\MailBridge` for every local
+user profile on the computer, only after a successful uninstall and only when no MailBridge
+process is running.
+
+Because the script runs with full privileges inside folders that belong to ordinary users, it
+deletes defensively: every folder and file is opened without following links, Windows is asked
+where the opened item really is, and it is deleted (through that same open handle) only if that
+is exactly the expected place inside the profile. A junction or symbolic link found inside the
+state folder is removed as a link; what it points to is never opened. A profile whose state
+folder is reached through a link (for example a redirected `AppData\Local`) is refused with an
+error and left alone. This needs a small compiled helper (`Add-Type`); where PowerShell may not
+compile code (an application control policy, constrained language mode) the script stops before
+uninstalling anything and changes nothing. A read-only file in the state folder is deleted on
+Windows 10 version 1809 and later; on older systems it is reported and left in place.
+
+To remove the state of **one user** while MailBridge stays installed, run as that user:
+
+```powershell
+& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --remove-local-state --confirm "DELETE MIGRATION STATE"
+```
+
+It stops MailBridge for that user, signs the user out of Microsoft 365 in MailBridge, and deletes
+the state database, the stored source passwords, the cached sign-ins, the temporary files and the
+logs. Exported reports are kept. Exit codes: 0 done; 2 wrong or missing confirmation text (nothing
+happened); 6 a running agent did not answer (nothing removed); 8 MailBridge did not stop in time;
+1 something could not be deleted (the output names it).
 
 > **Warning.** The migration state is MailBridge's record of which messages it has copied and
 > which items in the target mailbox it created and owns. Deleting it destroys that ownership and
@@ -233,6 +293,10 @@ To remove the remaining deployment logs by hand after uninstalling:
 | msiexec 1603 when installing an older version | Downgrade blocked. See "Rolling back". |
 | msiexec 1618 | Another installation is running; the scripts retry five times at one-minute intervals. |
 | Exit code 3010 | Files were in use (MailBridge still running for some user). Restart at a convenient time. |
+| Script exit 2 | A mistake in the arguments: the first line of output says which. Nothing was changed. |
+| "… MailBridge products are registered and there must be exactly one" | Two builds of the same version were installed side by side by an MSI built before same-version upgrades were allowed. Run `Uninstall-MailBridge.ps1` (state is kept), then install again. |
+| `MailBridge.exe --shutdown` returns 8 | The application or the agent was still running after the time limit; the message says which. Nothing was terminated. Wait longer with `--timeout`, or accept 3010 from the upgrade. |
+| "The safe deletion of user data cannot be prepared on this computer" | `-RemoveUserData` needs to compile a small helper and PowerShell would not (constrained language mode, application control). Nothing was changed. Run the uninstall without `-RemoveUserData`, and remove each user's state with `MailBridge.exe --remove-local-state` beforehand, or by hand afterwards. |
 | msiexec 1925 / "insufficient privileges" | Not elevated. |
 | MailBridge does not start at sign-in | The user has no configuration yet or disabled start at sign-in (expected), or the Run entry is missing (run a repair). |
 | "This build only understands up to schema version M" | An older version is running against a newer database. Install the newer version. |

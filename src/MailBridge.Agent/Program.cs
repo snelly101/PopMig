@@ -16,10 +16,19 @@ public static class Program
         if (OperatingSystem.IsWindows() && (!Environment.UserInteractive || Environment.UserName.Equals("SYSTEM", StringComparison.OrdinalIgnoreCase)))
             return 3;
 
-        using var single = new Mutex(true, "SnelsonServer.MailBridge.Agent." + AppPaths.UserKey(), out var first);
+        var paths = new AppPaths();
+        // One agent per Windows user and session. The same mutex tells "MailBridge.exe --shutdown" when the agent has gone.
+        Mutex single;
+        bool first;
+        try { single = SessionSignals.CreateAgentMutex(out first); }
+        catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or UnauthorizedAccessException or IOException)
+        {
+            try { new FileLog(paths.Logs).Write("error", $"Agent did not start: its single-instance name is held by another account ({ex.GetType().Name})."); } catch { /* nothing else can be done */ }
+            return 1;
+        }
+        using var held = single;
         if (!first) return 0;   // already running for this user
 
-        var paths = new AppPaths();
         try
         {
             await using var host = new AgentHost(paths, Composition.Register);

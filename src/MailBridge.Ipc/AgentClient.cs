@@ -10,6 +10,14 @@ namespace MailBridge.Ipc;
 /// <summary>Raised when no agent is running for the current user (nobody signed in to the desktop, or it was shut down).</summary>
 public sealed class AgentNotRunningException() : Exception("MailBridge is not running for this user.");
 
+/// <summary>Raised when the agent accepted the connection but did not answer a call within its time limit (hung, or stopped at a breakpoint).</summary>
+public sealed class AgentNotRespondingException(string method, TimeSpan limit)
+    : Exception($"MailBridge did not answer '{method}' within {(limit.TotalSeconds >= 1 ? $"{limit.TotalSeconds:0} second(s)" : $"{limit.TotalMilliseconds:0} ms")}.")
+{
+    public string Method { get; } = method;
+    public TimeSpan Limit { get; } = limit;
+}
+
 /// <summary>Client side of the control channel, used by the desktop application and the command line.</summary>
 public sealed class AgentClient : IAsyncDisposable
 {
@@ -19,19 +27,42 @@ public sealed class AgentClient : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private Task? _reader;
     private long _next;
+    private volatile bool _closed;
 
     private AgentClient(NamedPipeClientStream pipe) => _pipe = pipe;
 
-    public bool IsConnected => _pipe.IsConnected;
+    /// <summary>False as soon as the other end has gone, even where the operating system still reports the pipe as open.</summary>
+    public bool IsConnected => !_closed && _pipe.IsConnected;
 
     public static async Task<AgentClient> ConnectAsync(int timeoutMs = 2000, string? pipeName = null, CancellationToken ct = default)
     {
         var pipe = new NamedPipeClientStream(".", pipeName ?? IpcProtocol.PipeName(), PipeDirection.InOut, IpcProtocol.ClientOptions);
-        try { await pipe.ConnectAsync(timeoutMs, ct).ConfigureAwait(false); }
+        try
+        {
+            // The framework's ConnectAsync waits on a thread-pool thread for the whole timeout. Waiting for an agent
+            // that is not there (which is the normal case while it starts, or after it was stopped) must not take
+            // threads away from everything else, so the wait is done in short slices on a thread of its own.
+            await Task.Factory.StartNew(() =>
+            {
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var left = timeoutMs - (int)watch.ElapsedMilliseconds;
+                    try { pipe.Connect(Math.Clamp(left, 1, 100)); return; }
+                    catch (TimeoutException) when (left > 100) { }
+                }
+            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
+        }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
         {
             await pipe.DisposeAsync().ConfigureAwait(false);
             throw new AgentNotRunningException();
+        }
+        catch (OperationCanceledException)
+        {
+            await pipe.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
         // Nothing is sent until the other end is proven to be this user's own agent.
         if (!IpcProtocol.ServerIsTrusted(pipe))
@@ -58,18 +89,25 @@ public sealed class AgentClient : IAsyncDisposable
             }
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException or JsonException or InvalidDataException) { }
+        // Nothing will ever be read again: fail what is waiting, and whatever is asked from now on.
+        _closed = true;
         foreach (var p in _pending) if (_pending.TryRemove(p.Key, out var tcs)) tcs.TrySetException(new AgentNotRunningException());
     }
 
     public async Task<T> CallAsync<T>(string method, object? args = null, CancellationToken ct = default)
     {
+        if (_closed) throw new AgentNotRunningException();
         var id = Interlocked.Increment(ref _next);
         var tcs = new TaskCompletionSource<IpcResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = tcs;
+        // The reader may have finished between the check and the registration; a call must never wait for an answer nobody will read.
+        if (_closed && _pending.TryRemove(id, out _)) throw new AgentNotRunningException();
         var request = new IpcRequest(id, method, args == null ? null : JsonSerializer.SerializeToElement(args, args.GetType(), IpcProtocol.Json));
-        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        try { await _writeGate.WaitAsync(ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { _pending.TryRemove(id, out _); throw; }
         try { await IpcProtocol.WriteLineAsync(_pipe, request, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException) { _pending.TryRemove(id, out _); throw new AgentNotRunningException(); }
+        catch (OperationCanceledException) { _pending.TryRemove(id, out _); throw; }
         finally { _writeGate.Release(); }
         using var reg = ct.Register(() => { if (_pending.TryRemove(id, out var t)) t.TrySetCanceled(ct); });
         var response = await tcs.Task.ConfigureAwait(false);
@@ -79,6 +117,20 @@ public sealed class AgentClient : IAsyncDisposable
     }
 
     public Task CallAsync(string method, object? args = null, CancellationToken ct = default) => CallAsync<JsonElement?>(method, args, ct);
+
+    /// <summary>
+    /// A call with a time limit. When the agent does not answer in time <see cref="AgentNotRespondingException"/>
+    /// is thrown; the agent may still complete the request (a verification that was started keeps running).
+    /// </summary>
+    public async Task<T> CallAsync<T>(string method, object? args, TimeSpan timeout, CancellationToken ct = default)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(timeout);
+        try { return await CallAsync<T>(method, args, limit.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new AgentNotRespondingException(method, timeout); }
+    }
+
+    public Task CallAsync(string method, object? args, TimeSpan timeout, CancellationToken ct = default) => CallAsync<JsonElement?>(method, args, timeout, ct);
 
     // Typed conveniences for the calls used from more than one place.
     public Task<HelloResult> HelloAsync(CancellationToken ct = default) => CallAsync<HelloResult>(Api.Hello, null, ct);

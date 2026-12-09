@@ -18,7 +18,13 @@ scheduled task or from an elevated prompt.
 | `Upgrade-MailBridge.ps1` | **SYSTEM** (or administrator) | Silent upgrade; no-op when already current; never downgrades | as above |
 | `Uninstall-MailBridge.ps1` | **SYSTEM** (or administrator) | Silent uninstall; keeps per-user migration state unless deletion is explicitly confirmed | as above |
 | `Detect-MailBridge.ps1` | either | Prints the installed version; optional `-MinimumVersion` | 0 present (and new enough), 1 absent/outdated, 2 bad arguments |
-| `Get-MailBridgeHealth.ps1` | **SYSTEM** for monitoring; optionally the logged-on user | Reads health snapshots, prints JSON and a one-line summary | 0, 1, 3, 4, 5, 6, 7 (table below) |
+| `Get-MailBridgeHealth.ps1` | **SYSTEM** for monitoring; optionally the logged-on user | Reads health snapshots, prints JSON and a one-line summary | 0, 1, 2, 3, 4, 5, 6, 7 (table below) |
+
+Exit code **2 always means the arguments** (a missing or malformed value, a misspelt parameter
+name) and that nothing was looked at or changed; it never means something is wrong with the
+computer. `tests\Test-DeployLogic.ps1` checks the scripts' decisions without installing anything
+and can be run on a technician's own computer after any change to the kit:
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy\tests\Test-DeployLogic.ps1`.
 
 No script takes a password, token or key. Do not add any: there is nothing to authenticate. If
 your installer URL contains an access token in its query string, the scripts keep it out of the
@@ -54,7 +60,8 @@ to the user's stores or credentials and can hang on dialogs nobody can see. For 
 | --- | --- | --- |
 | Install / upgrade / uninstall / detect | SYSTEM | the scripts above |
 | Fleet health monitoring | SYSTEM | `Get-MailBridgeHealth.ps1` |
-| Clean shutdown before an upgrade | logged-on user | `& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --shutdown` |
+| Clean shutdown before an upgrade | logged-on user | `& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --shutdown` (0 = stopped, 8 = still running) |
+| Remove one user's migration state (rare, deliberate) | logged-on user | `MailBridge.exe --remove-local-state --confirm "DELETE MIGRATION STATE"` |
 | Restart MailBridge after an upgrade (optional) | logged-on user | `Start-Process "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.UI.exe" -ArgumentList '--startup'` |
 | Pause / resume / delta / verify / export report | logged-on user | `MailBridge.exe --pause`, `--resume`, `--delta`, `--verify`, `--export-report` (optionally `--set <id>` / `--mapping <id>`) |
 | Detailed status for one user | logged-on user | `MailBridge.exe --status --json` or `Get-MailBridgeHealth.ps1` |
@@ -94,6 +101,16 @@ Add `-RequireValidSignature` once you ship signed builds. Treat exit code 3010 a
 pending restart (in a NinjaOne policy, do not flag it as a failure; schedule the restart in your
 normal maintenance window). The script itself never restarts the computer.
 
+Add `-EntraClientId "<application (client) ID>"` to give every user of the computer the Entra app
+registration MailBridge signs in with (`docs/entra-setup.md`). The ID is not a secret. It is
+written to `HKLM\SOFTWARE\SnelsonServer\MailBridge\EntraClientId`, and it is written **also when
+the package is already installed**, so the same automation can be run again on the whole fleet
+just to set or change it. The MSI has no property for it.
+
+The script is safe to run repeatedly: when this very package is already installed it does nothing
+(exit 0). A package built again at the same version replaces the installed build rather than
+being registered next to it; a newer installed version is never downgraded (exit 1).
+
 After installation, MailBridge starts for each user at their next sign-in (a per-machine Run
 entry launches `MailBridge.UI.exe --startup`, which exits immediately for users with no
 configuration). To start it at once for the user who is signed in, run the "restart" command from
@@ -122,11 +139,22 @@ as a detection rule: exit 0 means compliant, exit 1 means install or upgrade is 
 Recommended sequence as one automation (or three steps of a scheduled task):
 
 1. *Current Logged on User*: `& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --shutdown`
-   (exit code 0 when the agent and UI exited or were not running). Skip when nobody is signed in.
+   Skip when nobody is signed in. The command stops the **whole** application for that user: the
+   desktop application stops restarting the agent and exits, the agent finishes the item in hand
+   and exits, and the command waits until both processes have gone. Exit codes:
+   * **0**: both have exited, or neither was running. Continue.
+   * **8**: one of them is still running after 30 seconds (the output says which). Nothing was
+     terminated. Either wait longer (`--shutdown --timeout 120`) or continue anyway and accept
+     3010 from step 2.
+   * **3** is not returned by `--shutdown`; "nothing running" is 0.
 2. *System*: `Upgrade-MailBridge.ps1 -InstallerPath ... -Sha256 ...`
-3. *Current Logged on User* (optional): start `MailBridge.UI.exe --startup` again.
+3. *Current Logged on User* (optional): start `MailBridge.UI.exe --startup` again. After a
+   deliberate shutdown MailBridge stays stopped until this step, the next sign-in, or the user
+   opening it from the Start menu.
 
-If step 1 is skipped, or other users are signed in on the same computer (fast user switching,
+In a NinjaOne automation, let step 1 succeed on exit codes 0 and 8 so that step 2 always runs.
+
+If step 1 is skipped or returned 8, or other users are signed in on the same computer (fast user switching,
 Remote Desktop Session Host), their running instances keep the old binaries loaded. Windows
 Installer then schedules the replacement for the next restart and the script returns **3010**.
 Nothing is terminated forcibly, Outlook is never closed, and the migration state is unaffected;
@@ -142,16 +170,27 @@ Condition* in a policy, or a scheduled automation).
 | Exit code | Meaning | Suggested handling |
 | --- | --- | --- |
 | 0 | Healthy | none |
-| 1 | General error: a snapshot is unreadable, or the script failed | alert (warning) |
-| 3 | Agent not running / no interactive session / no snapshots yet | informational: normal when nobody is signed in or the user has not set MailBridge up |
-| 4 | Attention needed: errors, conflicts or failed items | ticket for the migration technician |
+| 1 | General error: a snapshot is unreadable, or the script failed (the output then says at which line) | alert (warning) |
+| 2 | Invalid arguments to the script | fix the automation's parameters |
+| 3 | Agent not running: the agent was stopped cleanly, nobody is signed in, or there are no snapshots yet | informational: normal when nobody is signed in or the user has not set MailBridge up |
+| 4 | Attention needed: the agent's state is `attention` or `error`, or there are errors, conflicts or failed items | ticket for the migration technician |
 | 5 | Microsoft 365 sign-in required | ask the user to open MailBridge and sign in |
 | 6 | Stale heartbeat: the user is signed in but the agent has not reported for more than 10 minutes | alert: agent hung or crashed |
 | 7 | Not ready for cut-over (only with `-RequireCutoverReady`) | use as a gate before cut-over |
 
+One snapshot is judged in the same order as `MailBridge.exe --health-check` judges it, so the
+script and the command line never disagree about a user: a snapshot that says `stopped` is "not
+running" (3) however old it is; otherwise an old heartbeat is "stale" (6), or 3 when the script
+can see that the user is not signed in; otherwise sign-in required (5) outranks attention (4).
+
 When several users have snapshots on one computer, the worst state wins, in the order
 1, 6, 5, 4, 3, 7, 0. On shared computers add `-IgnoreSignedOutUsers` so that colleagues who are
 merely signed out (stale snapshot, no session: code 3) do not hide a healthy result.
+
+A user's snapshot file is named after the user: `DOMAIN_user.json`, where every character that is
+not a letter, a digit, `_`, `-` or `.` is replaced by `_` (`AzureAD\Jane Doe` becomes
+`AzureAD_Jane_Doe.json`). The agent and the script apply the same rule, which is what lets the
+script find a standard user's own snapshot without being able to list the folder.
 
 Condition setup: *Result code* "not equal to 0" for a general alert, or separate conditions per
 code if you want different severities (for example 6 and 1 critical, 4 and 5 warning, 3 ignored).
@@ -184,11 +223,22 @@ Run `Uninstall-MailBridge.ps1` as **System** with no parameters. Program files, 
 entry and the Health directory are removed; **every user's migration state is kept**.
 
 Deleting migration state is deliberately awkward. It needs both
-`-RemoveUserData` and `-ConfirmRemoveUserData "DELETE MIGRATION STATE"`. Do not build this into a
-routine policy. Deleting the state destroys MailBridge's record of what it has already copied and
-which target items it owns, so a later migration of the same mailbox cannot rely on it to prevent
-duplicates. It never deletes mailbox content (Outlook data, PST files, the source server and
-Microsoft 365 are untouched).
+`-RemoveUserData` and `-ConfirmRemoveUserData "DELETE MIGRATION STATE"`; anything else is exit
+code 2 and changes nothing. Do not build this into a routine policy. Deleting the state destroys
+MailBridge's record of what it has already copied and which target items it owns, so a later
+migration of the same mailbox cannot rely on it to prevent duplicates. It never deletes mailbox
+content (Outlook data, PST files, the source server and Microsoft 365 are untouched).
+
+Because this step deletes inside user profiles with SYSTEM's rights, it never follows a junction
+or symbolic link and deletes only what is really located in
+`<profile>\AppData\Local\SnelsonServer\MailBridge` (details in `docs/installation.md`). It needs
+a PowerShell that may compile code; under an application control policy or constrained language
+mode the script stops before uninstalling anything.
+
+To remove the state of one user only, without uninstalling, run as *Current Logged on User*:
+`MailBridge.exe --remove-local-state --confirm "DELETE MIGRATION STATE"`. That also signs the user
+out in MailBridge. Exit codes: 0 removed, 2 confirmation text missing or wrong, 6 the agent did
+not answer, 8 MailBridge did not stop in time, 1 something could not be deleted.
 
 ## Logs
 

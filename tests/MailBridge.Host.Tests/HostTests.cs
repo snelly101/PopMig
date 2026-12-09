@@ -9,74 +9,6 @@ using CliP = MailBridge.Cli.Program;
 
 namespace MailBridge.Host.Tests;
 
-/// <summary>The real agent host, control channel and command line, with synthetic mail accounts behind them.</summary>
-public sealed class HostFixture : IAsyncDisposable
-{
-    private sealed class Dest(HostFixture f) : IDestinationFactory
-    {
-        public IDestinationMailbox Create(TargetMailbox mailbox) => new SyntheticDestination(f.Mailbox);
-    }
-
-    public string Dir { get; } = Path.Combine(Path.GetTempPath(), "mailbridge-host", Guid.NewGuid().ToString("N"));
-    public string Pipe { get; } = "mailbridge-test-" + Guid.NewGuid().ToString("N");
-    public AppPaths Paths { get; }
-    public SyntheticStore Source { get; } = new();
-    public SyntheticMailbox Mailbox { get; } = new();
-    public MemorySecretStore Secrets { get; } = new();
-    public AgentHost Host { get; }
-
-    public HostFixture()
-    {
-        Paths = new AppPaths(Path.Combine(Dir, "user"), Path.Combine(Dir, "machine"));
-        Directory.CreateDirectory(Paths.HealthDirectory);
-        Host = new AgentHost(Paths, (s, _) => s.Register(SourceKind.Synthetic, _ => new SyntheticSource(Source)), Pipe, Secrets, new Dest(this));
-        Host.Start();
-    }
-
-    public async Task<(int Code, string Out, string Err)> CliAsync(params string[] args)
-    {
-        var o = new StringWriter();
-        var e = new StringWriter();
-        var code = await CliP.RunAsync(args, o, e, Paths, Pipe);
-        return (code, o.ToString(), e.ToString());
-    }
-
-    public Task<AgentClient> ClientAsync() => AgentClient.ConnectAsync(5000, Pipe);
-
-    public async Task ConfigureAsync(AgentClient client)
-    {
-        Source.Folder("Inbox"); Source.Folder("Filed");
-        await client.CallAsync<SourceAccount>(Api.SourcesSave, new SaveSourceArgs(new SourceAccount { Id = "src", Name = "Old mailbox", Kind = SourceKind.Synthetic, Address = "user@old.example" }, "s3cret-value"));
-        await client.CallAsync<TargetMailbox>(Api.MailboxesSave, new TargetMailbox { Id = "dst", Name = "New mailbox", MailboxAddress = "user@new.example", SignedInIdentity = "user@new.example", TenantId = "t" });
-        var folders = await client.CallAsync<List<FolderView>>(Api.SourcesFolders, new FoldersArgs("src", true));
-        var set = new ReplicationSet { Id = "main", Name = "Main" };
-        var mappings = folders.Where(f => f.Path is "Inbox" or "Filed").Select(f => new Mapping
-        {
-            Id = "m-" + f.Path, SetId = "main", SourceAccountId = "src", SourceFolderId = f.FolderId, SourcePath = f.Path, TargetMailboxId = "dst", TargetPath = f.Path == "Inbox" ? "INBOX" : "Filed",
-        }).ToList();
-        var check = await client.CallAsync<ValidateResult>(Api.SetsValidate, new ValidateArgs(set, mappings));
-        Assert.True(check.CanSave, string.Join("; ", check.Findings.Select(x => x.Message)));
-        Assert.Equal(2, check.Preview.Count);
-        await client.CallAsync<ReplicationSet>(Api.SetsSave, new SaveSetArgs(set, mappings, "initial set-up", true));
-    }
-
-    public async Task WaitAsync(Func<bool> condition, string what)
-    {
-        var until = DateTime.UtcNow.AddSeconds(60);
-        while (!condition())
-        {
-            if (DateTime.UtcNow > until) throw new TimeoutException("Timed out waiting for " + what);
-            await Task.Delay(100);
-        }
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        await Host.DisposeAsync();
-        try { Directory.Delete(Dir, true); } catch { /* best effort */ }
-    }
-}
-
 public class HostTests
 {
     [Fact]
@@ -189,7 +121,7 @@ public class HostTests
             Assert.Contains(CliP.HealthCheck(f.Paths, true, true, o, null, snap.Heartbeat.AddMinutes(1)), new[] { CliP.Ok, CliP.Attention });
             Assert.Equal(CliP.Stale, CliP.HealthCheck(f.Paths, true, false, new StringWriter(), null, snap.Heartbeat.AddMinutes(11)));
         }
-        finally { await f.Host.DisposeAsync(); }
+        finally { await f.StopHostAsync(); }
         var stopped = JsonSerializer.Deserialize<HealthSnapshot>(File.ReadAllText(f.Paths.HealthFile), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
         Assert.Equal("stopped", stopped.State);
         Assert.Equal(CliP.NotRunning, CliP.HealthCheck(f.Paths, true, false, new StringWriter(), null));

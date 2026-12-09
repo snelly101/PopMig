@@ -120,17 +120,39 @@ public sealed record AppServices(IAgentGateway Agent, IDialogService Dialogs, IF
 /// <summary>
 /// Real gateway: one pipe connection, re-established on demand. When nothing answers it asks the launcher to
 /// start the agent and retries with back-off. It never invents data: a call either returns what the agent
-/// said or throws.
+/// said or throws. An agent that stopped by itself (a crash) is started again; an agent that was stopped on
+/// purpose (Exit in this application, local state removal, or <c>MailBridge.exe --shutdown</c>) never is.
 /// </summary>
-public sealed class AgentGateway(Func<CancellationToken, Task<AgentClient>> connect, IAgentLauncher? launcher = null, int[]? backoffMs = null) : IAgentGateway, IAsyncDisposable
+/// <param name="shutdownSignalled">True once <c>MailBridge.exe --shutdown</c> has signalled this user's application; asked before every start of the agent.</param>
+public sealed class AgentGateway(Func<CancellationToken, Task<AgentClient>> connect, IAgentLauncher? launcher = null, int[]? backoffMs = null, Func<bool>? shutdownSignalled = null)
+    : IAgentGateway, IAsyncDisposable
 {
+    public const string StoppedOnPurpose = "MailBridge was stopped on purpose for this Windows user. The background agent is not started again until MailBridge is opened again.";
+
     private readonly int[] _backoff = backoffMs ?? [250, 500, 1000, 2000, 4000];
     private readonly SemaphoreSlim _gate = new(1, 1);
     private AgentClient? _client;
+    private volatile bool _stopRequested;
 
     public AgentConnection Connection { get; private set; } = AgentConnection.Connecting;
     public string? ConnectionError { get; private set; }
     public HelloResult? Hello { get; private set; }
+
+    /// <summary>True once the agent was stopped on purpose. From then on it is never relaunched by this gateway.</summary>
+    public bool StopRequested => _stopRequested || shutdownSignalled?.Invoke() == true;
+
+    /// <summary>
+    /// Deliberate stop of the whole application: no relaunch from now on, and the agent is asked to exit when it
+    /// can still be reached. Never throws; waits at most <paramref name="limit"/> for the agent's answer.
+    /// </summary>
+    public async Task StopAgentAsync(TimeSpan limit)
+    {
+        _stopRequested = true;
+        var client = _client;
+        if (client is not { IsConnected: true }) return;
+        try { await client.CallAsync(Api.Shutdown, null, limit).ConfigureAwait(false); }
+        catch (Exception ex) when (ex is AgentNotRunningException or AgentNotRespondingException or IpcException or ObjectDisposedException) { /* already gone, or the command line asked it too */ }
+    }
 
     public async Task<bool> EnsureConnectedAsync(CancellationToken ct = default)
     {
@@ -169,6 +191,8 @@ public sealed class AgentGateway(Func<CancellationToken, Task<AgentClient>> conn
                 }
                 catch (AgentNotRunningException)
                 {
+                    // Asked immediately before every start: a deliberate stop is never undone by a relaunch.
+                    if (StopRequested) return Fail(StoppedOnPurpose);
                     if (!launched && launcher != null) { launchError = launcher.TryStart(); launched = true; }
                     if (launcher == null || launchError != null || attempt >= _backoff.Length)
                         return Fail(launchError ?? (launcher == null
@@ -191,11 +215,20 @@ public sealed class AgentGateway(Func<CancellationToken, Task<AgentClient>> conn
     public async Task<T> CallAsync<T>(string method, object? args = null, CancellationToken ct = default)
     {
         if (!await EnsureConnectedAsync(ct).ConfigureAwait(false)) throw new AgentNotRunningException();
+        // Stopping the agent through this gateway is a deliberate stop. The mark is set before the request goes
+        // out, because the agent may be gone before its answer is read; a refused request takes it back.
+        var stops = method is Api.Shutdown or Api.LocalStateRemove;
+        if (stops) _stopRequested = true;
         try { return await _client!.CallAsync<T>(method, args, ct).ConfigureAwait(false); }
+        catch (IpcException) when (stops)
+        {
+            _stopRequested = false;
+            throw;
+        }
         catch (AgentNotRunningException)
         {
             Connection = AgentConnection.Unavailable;
-            ConnectionError = "The connection to the MailBridge background agent was lost.";
+            ConnectionError = stops ? StoppedOnPurpose : "The connection to the MailBridge background agent was lost.";
             throw;
         }
     }
