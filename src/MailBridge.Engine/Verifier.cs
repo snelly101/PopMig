@@ -31,11 +31,11 @@ public sealed record FolderVerification
     public int Missing { get; set; }
     public int Pending { get; set; }
     public int Failed { get; set; }
-    /// <summary>Intentionally not migrated (baseline, outside date range, after snapshot).</summary>
+    /// <summary>Intentionally not migrated (baseline, outside date range, after snapshot, declined by an engineer).</summary>
     public int Excluded { get; set; }
     /// <summary>Has a destination copy that could not be checked in this run.</summary>
     public int Unverified { get; set; }
-    /// <summary>Destination copy exists but in a different folder than the mapping now resolves to.</summary>
+    /// <summary>Destination copy exists but in a different folder than the mapping now resolves to. A discrepancy: the result is not clean while there is one.</summary>
     public int StaleLocation { get; set; }
     /// <summary>Destination copy was moved, removed or replaced by someone else.</summary>
     public int DestinationChanged { get; set; }
@@ -46,7 +46,7 @@ public sealed record FolderVerification
     public int DeepMismatch { get; set; }
     public long Bytes { get; set; }
     public List<string> Discrepancies { get; init; } = [];
-    public bool Clean => Missing == 0 && Pending == 0 && Failed == 0 && Unverified == 0 && DestinationChanged == 0 && AwaitingDecision == 0 && DeepMismatch == 0 && ScanCurrent;
+    public bool Clean => Missing == 0 && Pending == 0 && Failed == 0 && Unverified == 0 && StaleLocation == 0 && DestinationChanged == 0 && AwaitingDecision == 0 && DeepMismatch == 0 && ScanCurrent;
 }
 
 public sealed record VerificationReport(long RunId, VerifyLevel Level, DateTimeOffset Started, DateTimeOffset Finished, List<FolderVerification> Folders)
@@ -93,7 +93,7 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
                         SourceAccount = accounts.GetValueOrDefault(folder.AccountId)?.Name ?? folder.AccountId, SourcePath = folder.Path,
                         TargetMailbox = target == null ? "" : mailboxes.GetValueOrDefault(target.TargetMailboxId)?.MailboxAddress ?? target.TargetMailboxId,
                         TargetPath = target?.TargetPath ?? "(no longer mapped)", Policy = set.Policy.ToString(),
-                        Scope = target == null ? "" : MappingEngine.DescribeScope(target.Mapping),
+                        Scope = target == null ? "" : ctx.ScopeText(target.Mapping),
                         LastCompleteScan = folder.LastCompleteStarted,
                         ScanCurrent = target == null || (folder.LastCompleteStarted != null && (ctx.Now - folder.LastCompleteStarted.Value <= staleAfter || Snapshot(target.Mapping))),
                     };
@@ -102,6 +102,7 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
 
                     var items = Db.Query($"SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND folder_id=?", Store.MapItem, set.Id, folder.Id);
                     var deepLeft = deepSampleLimit;
+                    var staleOnTheirWay = 0;   // stale copies with a move already queued or running
                     foreach (var item in items)
                     {
                         var b = Store.BindingForItem(item.Id);
@@ -118,7 +119,8 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
                         {
                             var op = Db.QueryOne("SELECT state FROM operation WHERE tracked_item_id=? AND kind=? ORDER BY id DESC LIMIT 1", r => new[] { r.I(0) }, item.Id, OperationKind.Upload);
                             var state = op == null ? (OperationState?)null : (OperationState)op[0];
-                            if (state is OperationState.Planned or OperationState.InFlight or OperationState.Uncertain or OperationState.Retryable) v.Pending++;
+                            // Planned, or planned again and waiting for room in the queue: on its way, not missing.
+                            if (state is OperationState.Planned or OperationState.InFlight or OperationState.Uncertain or OperationState.Retryable || WantsUpload(item.Id)) v.Pending++;
                             else if (state == OperationState.Blocked) v.AwaitingDecision++;
                             else if (state == OperationState.Failed) v.Failed++;
                             else v.Missing++;
@@ -162,10 +164,24 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
                         if (!confirmed) { v.Unverified++; continue; }
                         if (b.Ownership == Ownership.Created) v.Migrated++; else v.MatchedExisting++;
                         v.Bytes += b.Size ?? item.Size;
-                        if (target != null && (b.MailboxId != target.TargetMailboxId || !PathUtil.Equal(b.Path, target.TargetPath))) v.StaleLocation++;
+                        if (target != null && (b.MailboxId != target.TargetMailboxId || !PathUtil.Equal(b.Path, target.TargetPath)))
+                        {
+                            v.StaleLocation++;
+                            if (Db.Scalar<long>("SELECT COUNT(*) FROM operation WHERE tracked_item_id=? AND kind=? AND state IN (0,1,2,4)", item.Id, OperationKind.Move) > 0) staleOnTheirWay++;
+                        }
                     }
                     if (v.Missing > 0) v.Discrepancies.Add($"{v.Missing} in-scope message(s) have no destination copy and nothing queued.");
-                    if (v.StaleLocation > 0) v.Discrepancies.Add($"{v.StaleLocation} destination copy/copies are in a folder other than the one currently mapped (mapping edited, or move pending/blocked).");
+                    var staleScope = $"{set.Id}:{folder.Id}";
+                    if (v.StaleLocation > 0)
+                        v.Discrepancies.Add($"{v.StaleLocation} destination copy/copies are in a folder other than the one currently mapped (mapping edited, or move pending/blocked).");
+                    // The notice is for copies that will stay where they are unless someone acts. Copies whose move
+                    // is queued or running are on their way: unclean at this moment, but nothing to acknowledge.
+                    var staleToStay = v.StaleLocation - staleOnTheirWay;
+                    if (staleToStay > 0)
+                        Store.RaiseIssue(IssueSeverity.Warning, "stale-location", staleScope,
+                            $"{staleToStay} migrated message(s) from '{v.SourcePath}' are in a destination folder other than '{v.TargetPath}', the folder now mapped, and no move is under way for them. The mapping was edited after they were copied, a move was blocked, cancelled or rejected, or the copy is one MailBridge may not move.",
+                            "MailBridge does not reorganise existing copies because a mapping changed. Release a blocked move with Retry once its cause is fixed, or move the messages yourself; acknowledge this notice if the copies are to stay where they are.");
+                    else Store.ResolveIssues("stale-location", staleScope);
                     if (v.DestinationChanged > 0) v.Discrepancies.Add($"{v.DestinationChanged} destination copy/copies were moved or removed in Microsoft 365 by someone else.");
                     results.Add(v);
                     Db.Exec("INSERT INTO verification_result(run_id,set_id,mapping_id,source_account,source_path,mailbox_id,target_path,json) VALUES(?,?,?,?,?,?,?,?)",
@@ -248,6 +264,8 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
         }
     }
 
+    private bool WantsUpload(long itemId) => Db.Scalar<long>("SELECT upload_wanted FROM tracked_item WHERE id=?", itemId) != 0;
+
     private void MarkDestinationChanged(ReplicationSet set, ItemRow item, BindingRow b)
     {
         Db.Tx(() =>
@@ -279,7 +297,7 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
                     if (!folders.TryGetValue(item.FolderId, out var f)) continue;
                     var target = ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(f));
                     if (target == null) continue;
-                    if (Store.Enqueue(OperationKind.Upload, item, target.TargetMailboxId, Lane.Verification, set.Revision, null, target.TargetPath, "queued from verification review") != null) n++;
+                    if (Store.Enqueue(OperationKind.Upload, item, target.TargetMailboxId, Lane.Verification, set.Revision, null, target.TargetPath, "queued from verification review", mappingPriority: target.Mapping.Priority) != null) n++;
                 }
             }
             Store.Audit(actor, "verify.queue-missing", $"operations={n}");

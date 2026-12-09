@@ -29,7 +29,10 @@ public class EdgeCaseTests
         Assert.Equal(["crosses mailboxes"], two.Subjects("Finance"));   // IMAP cannot move between mailboxes: a copy is made
         Assert.Equal(["crosses mailboxes"], one.Subjects("INBOX"));     // and nothing is deleted from the first mailbox
         Assert.Equal(0, one.MoveCalls + two.MoveCalls);
-        Assert.True(rig.Count("SELECT COUNT(*) FROM issue WHERE resolved=0") + rig.Count("SELECT COUNT(*) FROM conflict") > 0);   // reported, not silent
+        Assert.Equal(1, rig.OpenConflicts(ConflictKind.CrossMailboxMove));          // reported for review, not silent
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM binding WHERE state=? AND mailbox_id='one@new.example'", BindingState.Retained));
+        Assert.Equal(2, one.AppendCalls + two.AppendCalls);
+        Assert.NotEqual("Ready", rig.Engine.Status().CutoverReadiness);
     }
 
     [Theory]
@@ -104,7 +107,9 @@ public class EdgeCaseTests
         await rig.SyncAsync();
         Assert.Equal(0, dst.Total);
         Assert.Equal(0, rig.Ops(OperationKind.Upload, OperationState.Failed));
-        Assert.True(rig.Count("SELECT COUNT(*) FROM issue WHERE resolved=0") > 0);
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM issue WHERE resolved=0 AND code='disk' AND scope='local'"));
+        Assert.Equal(1, rig.Ops(OperationKind.Upload, OperationState.Retryable));
+        Assert.Equal(MailBridge.Engine.BreakerState.Closed, rig.Engine.Context.TargetBreaker("d@new.example").State);   // this computer's disk is not the mailbox's fault
         Assert.NotEqual("Ready", rig.Engine.Status().CutoverReadiness);
 
         rig.Store.Settings = rig.Store.Settings with { MinFreeDiskBytes = 1 };

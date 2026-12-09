@@ -59,6 +59,11 @@ public sealed record ChangeSwitches
     public bool FolderRenames { get; init; }
     public bool ReadState { get; init; }
     public bool Flags { get; init; }
+    /// <summary>
+    /// Kept so that saved configurations stay readable. The engine does not act on it: IMAP, the only
+    /// transport to Exchange Online that preserves original messages, has no representation for Outlook
+    /// categories, so they cannot be written. Validation says so when the switch is on.
+    /// </summary>
     public bool Categories { get; init; }
     public bool DeletionHandling { get; init; }
 }
@@ -78,8 +83,13 @@ public sealed record ReplicationSet
     /// <summary>Incremented on every mapping edit. Queued operations carry the revision they were planned under.</summary>
     public int Revision { get; init; } = 1;
     public int SettlementSeconds { get; init; } = 120;
-    /// <summary>More moves than this from one correlation pass require engineer approval.</summary>
+    /// <summary>More moves than this within <see cref="BulkChangeWindowSeconds"/> require engineer approval.</summary>
     public int BulkChangeThreshold { get; init; } = 500;
+    /// <summary>
+    /// Sliding window over which detected moves are added up for the bulk-change threshold. A rule or a mass
+    /// filing action is seen folder by folder, over several scans; the window makes those count as one change.
+    /// </summary>
+    public int BulkChangeWindowSeconds { get; init; } = 900;
     public int SoftDeleteGraceHours { get; init; } = 72;
 }
 
@@ -115,6 +125,10 @@ public sealed record Mapping
     /// <summary>Continue monitoring after the initial pass.</summary>
     public bool Monitor { get; init; } = true;
     public DuplicatePolicy Duplicates { get; init; } = DuplicatePolicy.SkipExisting;
+    /// <summary>
+    /// Higher values go first: within a work lane the operations of a higher-priority mapping are taken before
+    /// those of a lower one. Lower priorities still receive a share of the work, so they are never starved.
+    /// </summary>
     public int Priority { get; init; }
     public bool Paused { get; init; }
 }
@@ -139,8 +153,15 @@ public sealed record EngineSettings
     public int BackoffMaxSeconds { get; init; } = 1800;
     /// <summary>Parallel write connections per destination mailbox.</summary>
     public int PerMailboxConcurrency { get; init; } = 2;
-    /// <summary>Parallel fetches per source account.</summary>
+    /// <summary>Parallel message fetches per source account (1 to 8).</summary>
     public int PerSourceConcurrency { get; init; } = 2;
+    /// <summary>Parallel destination writes across all mailboxes of one Microsoft 365 tenant (1 to 16).</summary>
+    public int PerTenantConcurrency { get; init; } = 4;
+    /// <summary>
+    /// Upper bound on planned uploads waiting per replication set. When it is reached, historical items stay in
+    /// the inventory (nothing is dropped) and are planned as the queue drains. New mail is never held back by it.
+    /// </summary>
+    public int MaxQueuedUploadsPerSet { get; init; } = 20000;
     /// <summary>0 = unlimited.</summary>
     public long BandwidthBytesPerSecond { get; init; }
     /// <summary>After this many consecutive live/move operations one historical operation is taken, so backfill is never starved.</summary>

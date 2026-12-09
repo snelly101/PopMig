@@ -65,15 +65,62 @@ public sealed class Breaker
     public void Reset() => Success();
 }
 
+/// <summary>
+/// A limit on concurrent work whose size is read each time someone asks to enter, so a changed setting takes
+/// effect on running work: raising it lets waiting callers in, lowering it lets the excess drain.
+/// </summary>
+public sealed class ConcurrencyGate
+{
+    private readonly Lock _gate = new();
+    private TaskCompletionSource? _released;
+    private int _inUse;
+
+    public int InUse { get { lock (_gate) return _inUse; } }
+
+    public async Task<IDisposable> EnterAsync(Func<int> limit, CancellationToken ct)
+    {
+        while (true)
+        {
+            var max = Math.Max(1, limit());
+            Task released;
+            lock (_gate)
+            {
+                if (_inUse < max) { _inUse++; return new Lease(this); }
+                _released ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                released = _released.Task;
+            }
+            // Woken when someone leaves; the timeout lets a raised limit take effect even if nobody does.
+            await Task.WhenAny(released, Task.Delay(500, ct));
+            ct.ThrowIfCancellationRequested();
+        }
+    }
+
+    private void Leave()
+    {
+        TaskCompletionSource? waiting;
+        lock (_gate) { _inUse--; waiting = _released; _released = null; }
+        waiting?.TrySetResult();
+    }
+
+    private sealed class Lease(ConcurrencyGate owner) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose() { if (Interlocked.Exchange(ref _disposed, 1) == 0) owner.Leave(); }
+    }
+}
+
 /// <summary>Shared services and caches for the engine's components.</summary>
 public sealed class EngineContext : IAsyncDisposable
 {
     private readonly ConcurrentDictionary<string, ISourceConnector> _sources = new();
     private readonly ConcurrentDictionary<string, Breaker> _breakers = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new();
+    private readonly ConcurrentDictionary<string, ConcurrencyGate> _gates = new();
     private MappingEngine? _mapping;
+    private List<Core.Mapping>? _mappings;
     private List<FolderRow>? _folders;
     private readonly Lock _cacheGate = new();
+    private int _replanRequested = 1;
 
     public Store Store { get; }
     public ISourceConnectorFactory Sources { get; }
@@ -100,6 +147,32 @@ public sealed class EngineContext : IAsyncDisposable
     public Breaker TargetBreaker(string mailboxId) => Breaker("dst:" + mailboxId);
 
     public SemaphoreSlim LockFor(string key) => _locks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
+
+    public ConcurrencyGate Gate(string key) => _gates.GetOrAdd(key, _ => new ConcurrencyGate());
+
+    /// <summary>One of at most <see cref="EngineSettings.PerSourceConcurrency"/> (1 to 8) concurrent message fetches from a source account.</summary>
+    public Task<IDisposable> EnterSourceFetchAsync(string accountId, CancellationToken ct) =>
+        Gate("srcfetch:" + accountId).EnterAsync(() => Math.Clamp(Settings.PerSourceConcurrency, 1, 8), ct);
+
+    /// <summary>
+    /// One of at most <see cref="EngineSettings.PerTenantConcurrency"/> (1 to 16) concurrent destination writes
+    /// across every mailbox of the tenant. A mailbox without a tenant id is limited on its own.
+    /// </summary>
+    public Task<IDisposable> EnterTenantWriteAsync(TargetMailbox mailbox, CancellationToken ct) =>
+        Gate("tenant:" + TenantKey(mailbox)).EnterAsync(() => Math.Clamp(Settings.PerTenantConcurrency, 1, 16), ct);
+
+    public static string TenantKey(TargetMailbox mailbox) =>
+        string.IsNullOrWhiteSpace(mailbox.TenantId) ? "mailbox:" + mailbox.Id : mailbox.TenantId.Trim().ToLowerInvariant();
+
+    /// <summary>Folders whose listing is being fetched right now (folder row id to number of scans).</summary>
+    public ConcurrentDictionary<long, int> ScansInProgress { get; } = new();
+
+    /// <summary>
+    /// Ask for the next correlation pass to look through the whole inventory for in-scope items that have
+    /// neither a destination copy nor an operation. Raised by anything that can leave such an item behind.
+    /// </summary>
+    public void RequestReplan() => Interlocked.Exchange(ref _replanRequested, 1);
+    public bool TakeReplanRequest() => Interlocked.Exchange(ref _replanRequested, 0) == 1;
 
     public ISourceConnector Source(SourceAccount account) => _sources.GetOrAdd(account.Id, _ =>
     {
@@ -138,14 +211,25 @@ public sealed class EngineContext : IAsyncDisposable
             {
                 if (_mapping != null) return _mapping;
                 _folders = Store.Folders();
-                return _mapping = new MappingEngine(Store.Mappings(), _folders.Where(f => f.Present).Select(ToRef));
+                _mappings = Store.Mappings();
+                return _mapping = new MappingEngine(_mappings, _folders.Where(f => f.Present).Select(ToRef));
             }
         }
     }
 
-    public void InvalidateMapping() { lock (_cacheGate) { _mapping = null; _folders = null; } }
+    /// <summary>The mappings the cached <see cref="Mapping"/> engine was built from.</summary>
+    public IReadOnlyList<Core.Mapping> Mappings
+    {
+        get { lock (_cacheGate) { _ = Mapping; return _mappings!; } }
+    }
 
-    public static SourceFolderRef ToRef(FolderRow f) => new(f.AccountId, f.ProviderId, f.Path, f.Special);
+    public void InvalidateMapping()
+    {
+        lock (_cacheGate) { _mapping = null; _mappings = null; _folders = null; }
+        RequestReplan();
+    }
+
+    public static SourceFolderRef ToRef(FolderRow f) => new(f.AccountId, f.ProviderId, f.Path, f.Special, f.Selectable);
 
     /// <summary>Active (enabled, unpaused) sets with the target a folder resolves to in each.</summary>
     public List<(ReplicationSet Set, ResolvedTarget Target)> TargetsFor(FolderRow folder, bool includePaused = false)
@@ -162,6 +246,19 @@ public sealed class EngineContext : IAsyncDisposable
             result.Add((set, t));
         }
         return result;
+    }
+
+    /// <summary>
+    /// A mapping's history and monitoring coverage in words. For a mapping that does not monitor it says when its
+    /// snapshot was closed: mail that arrived in its folders after that moment is not migrated.
+    /// </summary>
+    public string ScopeText(Core.Mapping m)
+    {
+        var text = MappingEngine.DescribeScope(m);
+        if (m.History != HistoryMode.HistoricalOnly && m.Monitor) return text;
+        return Store.MappingSnapshot(m.Id) is { } taken
+            ? $"{text} (snapshot taken {taken.UtcDateTime:yyyy-MM-dd HH:mm} UTC; later arrivals are not migrated)"
+            : $"{text} (snapshot not complete yet)";
     }
 
     public FileStream CreateTempFile() => new(

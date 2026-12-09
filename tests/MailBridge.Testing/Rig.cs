@@ -17,6 +17,8 @@ public sealed class Rig : IAsyncDisposable
     public ManualTime Time { get; }
     public Dictionary<string, SyntheticStore> Sources { get; }
     public Dictionary<string, SyntheticMailbox> Mailboxes { get; }
+    /// <summary>One write meter per tenant, shared by that tenant's mailboxes.</summary>
+    public Dictionary<string, ConcurrencyMeter> TenantWrites { get; } = new();
     public Store Store { get; private set; }
     public MigrationEngine Engine { get; private set; }
 
@@ -58,7 +60,8 @@ public sealed class Rig : IAsyncDisposable
 
     public SyntheticMailbox AddMailbox(string id, string tenant = "tenant-a")
     {
-        var m = new SyntheticMailbox();
+        if (!TenantWrites.TryGetValue(tenant, out var meter)) meter = TenantWrites[tenant] = new ConcurrencyMeter();
+        var m = new SyntheticMailbox { TenantWrites = meter };
         Mailboxes[id] = m;
         Store.Save(new TargetMailbox { Id = id, Name = id, MailboxAddress = id, SignedInIdentity = id, TenantId = tenant });
         return m;
@@ -85,6 +88,22 @@ public sealed class Rig : IAsyncDisposable
         Store.SaveSetWithMappings(Store.Set(setId)!, all, "test", "test");
         Engine.ConfigurationChanged();
         return m;
+    }
+
+    /// <summary>One scheduler pass without execution: every account is scanned (all folders when <paramref name="force"/>), then correlated.</summary>
+    public async Task ScanAndCorrelateAsync(bool force = true)
+    {
+        foreach (var a in Store.SourceAccounts()) await Engine.AccountCycleAsync(a, force, CancellationToken.None);
+        await Engine.CorrelateAsync(CancellationToken.None);
+    }
+
+    /// <summary>Run up to <paramref name="max"/> ready operations for a mailbox; returns how many ran.</summary>
+    public async Task<int> ExecuteAsync(string mailboxId, int max = int.MaxValue)
+    {
+        var mailbox = Store.TargetMailbox(mailboxId)!;
+        var n = 0;
+        while (n < max && await Engine.Executor.ExecuteNextAsync(mailbox, CancellationToken.None)) n++;
+        return n;
     }
 
     /// <summary>Scan everything, correlate and execute until nothing more happens.</summary>

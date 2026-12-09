@@ -500,7 +500,9 @@ public class ReportModelTests(EngagementFixture fx)
         await rig.SyncAsync();
         var closed = ReportBuilder.Build(rig.Store, rig.Engine.Status(), await rig.Engine.VerifyAsync(VerifyLevel.Standard, CancellationToken.None), null);
         Assert.Equal(0, closed.Verification.FoldersNotRescannedSinceGap);
-        Assert.Contains(closed.Verification.Statements, s => s.Contains("picked up by those scans"));
+        // The engine removes the gap record once every monitored folder has been listed again (the activity log keeps it).
+        Assert.Null(closed.Verification.MonitoringGapFromUtc);
+        Assert.DoesNotContain(closed.Verification.Statements, s => s.Contains("Unresolved gap"));
     }
 
     [Fact]

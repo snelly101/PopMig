@@ -73,6 +73,21 @@ public enum Disposition
     AfterSnapshot = 3,
     /// <summary>Held for engineer review.</summary>
     Held = 4,
+    /// <summary>An engineer cancelled or dismissed the upload of this occurrence. It is left out on purpose and reported as an exception.</summary>
+    Declined = 5,
+}
+
+/// <summary>How MailBridge came to believe that a tracked occurrence is no longer at its location.</summary>
+public enum DepartureCause
+{
+    /// <summary>Not recorded (rows written before causes were tracked). Never sufficient for a deletion proposal.</summary>
+    Unknown = 0,
+    /// <summary>Absent from a complete listing of its folder, on a source where absence means something.</summary>
+    AbsentFromCompleteListing = 1,
+    /// <summary>No longer offered by a source whose listings say nothing about deletion (POP3).</summary>
+    NotOfferedBySource = 2,
+    /// <summary>The folder itself is no longer visible (deleted, hidden, permission lost). The item's fate is unknown.</summary>
+    FolderLost = 3,
 }
 
 public enum Ownership
