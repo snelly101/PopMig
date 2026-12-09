@@ -72,6 +72,40 @@ public class RenderTests(ITestOutputHelper output)
         }
     }
 
+    /// <summary>
+    /// Visible elements that extend beyond the window content area and are not inside something that scrolls
+    /// or clips (a scroll viewer hides what lies outside it on purpose). Hidden and collapsed parts are ignored.
+    /// </summary>
+    private static List<string> CutOffElements(FrameworkElement content)
+    {
+        var found = new List<string>();
+        var limit = new Rect(0, 0, content.ActualWidth, content.ActualHeight);
+        void Walk(DependencyObject node, Rect clip)
+        {
+            if (found.Count >= 5) return;
+            if (node is UIElement { Visibility: not Visibility.Visible }) return;
+            if (node is FrameworkElement fe && !ReferenceEquals(fe, content) && fe.ActualWidth > 0 && fe.ActualHeight > 0)
+            {
+                Rect rect;
+                try { rect = fe.TransformToAncestor(content).TransformBounds(new Rect(0, 0, fe.ActualWidth, fe.ActualHeight)); }
+                catch (InvalidOperationException) { return; }
+                var visible = Rect.Intersect(rect, clip);
+                if (!visible.IsEmpty && (visible.Right > limit.Right + 1.5 || visible.Bottom > limit.Bottom + 1.5 || visible.Left < -1.5 || visible.Top < -1.5))
+                {
+                    var label = fe.GetType().Name + (string.IsNullOrEmpty(fe.Name) ? "" : "#" + fe.Name);
+                    if (fe is TextBlock { Text.Length: > 0 } text) label += $" '{(text.Text.Length > 30 ? text.Text[..30] : text.Text)}'";
+                    found.Add($"{label} spans {rect.Left:F0},{rect.Top:F0} to {rect.Right:F0},{rect.Bottom:F0}");
+                    return;   // its children are cut off with it
+                }
+                if (fe is ScrollViewer or ScrollContentPresenter || fe.ClipToBounds) clip = Rect.Intersect(clip, rect);
+                if (clip.IsEmpty) return;
+            }
+            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++) Walk(VisualTreeHelper.GetChild(node, i), clip);
+        }
+        Walk(content, new Rect(-1e6, -1e6, 2e6, 2e6));
+        return found;
+    }
+
     private static async Task SettleAsync()
     {
         for (var i = 0; i < 3; i++)
@@ -128,10 +162,10 @@ public class RenderTests(ITestOutputHelper output)
                 bitmap.Render(background);
                 bitmap.Render(content);   // at its real size: anything drawn outside the window is cut off, as on screen
 
-                // Content laid out wider or taller than the window is clipped on screen: the engineer cannot reach it.
-                var bounds = VisualTreeHelper.GetDescendantBounds(content);
-                if (!bounds.IsEmpty && (bounds.Right > content.ActualWidth + 2 || bounds.Bottom > content.ActualHeight + 2 || bounds.Left < -2 || bounds.Top < -2))
-                    problems.Add($"{name}: content does not fit the window ({content.ActualWidth:F0}x{content.ActualHeight:F0}); it is laid out over {bounds.Left:F0},{bounds.Top:F0} to {bounds.Right:F0},{bounds.Bottom:F0}");
+                // Something visible that is laid out beyond the window edge is cut off on screen: the engineer cannot reach it.
+                var cutOff = CutOffElements(content);
+                if (cutOff.Count > 0)
+                    problems.Add($"{name}: content does not fit the window ({content.ActualWidth:F0}x{content.ActualHeight:F0}): {string.Join("; ", cutOff)}");
                 var encoder = new PngBitmapEncoder();
                 encoder.Frames.Add(BitmapFrame.Create(bitmap));
                 var file = Path.Combine(shots, $"{taken.Count + 1:00}-{name}.png");
