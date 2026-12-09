@@ -339,7 +339,9 @@ Outlook's cache whenever the old server is still reachable.
 * **One profile per session.** Outlook runs one MAPI profile at a time, and the helper sees only that profile's
   stores. Stores of another profile are unavailable until the user restarts Outlook with it. The connector
   records the profile and refuses to read when another profile is running (`profile-changed`), so that a store
-  with the same name in a different profile is never mistaken for the configured one.
+  with the same name in a different profile is never mistaken for the configured one. The account wizard names
+  the user's other profiles and says when the running profile is not the default one (§4.2); MailBridge never
+  switches profiles and never changes the default.
 * **Same user, same integrity level.** The helper must run as the user who runs Outlook and with the same
   elevation. If one of them runs "as administrator", the Running Object Table lookup fails and the helper
   reports that Outlook cannot be reached.

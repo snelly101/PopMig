@@ -69,7 +69,7 @@ No real PST was opened.
 | `XstFolder.GetMessages()` post-processes every row with `ProcessSignedOrEncrypted()`: it loads the attachment table of each message and, for S/MIME items, tries to decrypt with the current user's certificate store; an exception there escapes the iterator and **aborts the rest of the folder**. It also swallows table errors and returns an empty sequence. | The adapter enumerates the contents-table row index itself and opens each message by node id. The public path is only a fallback. The connector additionally compares the number of items read with `PR_CONTENT_COUNT` and reports a shortfall as an incomplete listing. |
 | `XstMessage.GetBody()` rewrites HTML (`cid:` references become `data:` URIs, characters are escaped) and returns RTF only when it can determine an encoding. | Bodies are read from the raw properties; HTML bytes are decoded with `PR_INTERNET_CPID`; compressed RTF is decompressed by MailBridge's own `CompressedRtf` ([MS-OXRTFCP]). |
 | `XstMessage.GetAttachments()` swallows every exception and returns nothing. | If `PR_MESSAGE_FLAGS` says the message has attachments but none are returned, the adapter adds a placeholder so that the migrated message carries a visible "attachment could not be read" marker and a fidelity note. |
-| **Named properties are not resolved.** The name-to-id map (`NID_NAME_TO_ID_MAP`) is never read; ids ≥ 0x8000 are exposed raw. | Outlook categories (`Keywords`) cannot be read: `IPstMessage.GetCategories()` returns null for this adapter and categories are **not migrated** from PST files. |
+| **Named properties are not resolved.** The name-to-id map (`NID_NAME_TO_ID_MAP`) is never read; ids ≥ 0x8000 are exposed raw. | Outlook categories (`Keywords`) cannot be read: `IPstMessage.GetCategories()` returns null for this adapter and categories are **not migrated** from PST files. The adapter declares this (`IPstReaderFactory.ReadsCategories = false`) and the connector turns it into a capability warning, because afterwards nobody can tell which messages had categories. |
 | `PT_STRING8` values are decoded as UTF-8 regardless of the file's code page. `PT_MV_STRING8` is unsupported. | Non-ASCII text in **ANSI PSTs** (subjects, names, plain bodies) may be garbled. Reported as a warning by `PstInspector` and `TestAsync`. |
 | Unreadable values come back as strings such as `"<Could not read string value>"` or `"Unsupported property type …"`. | The adapter maps them to "absent". |
 | The message store object is not exposed (`XstFile.Properties` is empty). | `PR_IPM_SUBTREE_ENTRYID`, the special-folder entry ids and `PR_PST_PASSWORD` are read by reflection (`LTP.ReadProperty` on node 0x21); if unavailable the connector falls back to folder names. |
@@ -123,7 +123,10 @@ passed to `PstSourceConnector` / `PstFactory`.
   `ProviderUnavailableException`; disk full ⇒ the original `IOException` (classified as `disk`).
 * **Concurrency.** One `SemaphoreSlim` serialises every operation; the synchronous reader work runs on the thread pool.
 * `ChangeHint` is never raised; `SubscribeAsync` does nothing. `Capabilities`: `StableFolderIds` = reader exposes node
-  ids, `PushHints = false`, `DisappearanceIsMeaningful = true`, warnings explaining the static snapshot.
+  ids, `PushHints = false`, `DisappearanceIsMeaningful = true`, warnings explaining the static snapshot and, when
+  the reader cannot read them, that **categories are not carried over** (`PstSourceConnector.CategoriesNotCarriedWarning`).
+  The warning is shown with the account before a migration starts; a reader that sets `ReadsCategories` and returns
+  categories has them written as a `Keywords` header and gets no warning.
 
 ## 4. Read-only guarantee
 
@@ -148,9 +151,20 @@ passed to `PstSourceConnector` / `PstFactory`.
   genuine RTF is reduced to plain text (fonts, colours, tables, embedded OLE images are lost). Both cases set
   `BodyDerivedFromRtf`, which produces a fidelity note. This is best-effort and has not been compared with Outlook's
   own conversion.
-* **S/MIME.** Signed/encrypted items (`IPM.Note.SMIME*`) are migrated as a message carrying the stored `smime.p7m`
-  payload as an attachment; the original `multipart/signed` / `application/pkcs7-mime` wrapper is not reproduced
-  (`MapiMimeBuilder` adds a note). Nothing is decrypted.
+* **S/MIME.** A PST stores a signed or encrypted message as one attachment that holds the protected content
+  ([MS-OXOSMIME] 2.1.3; quoted in [compatibility.md §7.7](compatibility.md#77-how-signed-and-encrypted-mail-is-stored-smime)).
+  When an `IPM.Note.SMIME*` item has exactly that shape, that content becomes the message body unchanged: the
+  stored `multipart/signed` entity with its signed part byte for byte, or the CMS object as a single
+  `application/pkcs7-mime` part. Nothing is decrypted or verified, and the top-level headers are still rebuilt
+  like those of every PST message. An S/MIME item of any other shape (several attachments, content that is not
+  such an entity) is rebuilt as ordinary mail and reported with a fidelity note. Whether Outlook then verifies
+  the signature of a migrated clear-signed message has **not** been validated with a real PST and a real
+  certificate (section 7).
+* **Attachments labelled with a structural media type.** A file attachment whose stored media type is
+  `multipart/*` or `message/*` is written as `application/octet-stream` with identical bytes and its file name,
+  and reported: labelling a file's bytes as a multipart or a message produces a broken container that mail
+  clients show as empty. (An attached *message*, `ATTACH_EMBEDDED_MSG`, is unaffected: it is rebuilt as
+  `message/rfc822`.)
 * **Password-protected PSTs.** The PST password is a CRC stored in the file, not encryption; the content is readable
   without it. `TestAsync` warns when one is set (requires the reflection path). Authorisation is the engineer's
   responsibility.
@@ -158,8 +172,9 @@ passed to `PstSourceConnector` / `PstFactory`.
   refused. PSTs inside BitLocker/EFS are a file-system matter.
 * **ANSI PSTs** are accepted with a warning: 8-bit strings are decoded as UTF-8 by XstReader, so non-ASCII text may
   be wrong. HTML bodies are unaffected when stored as binary with `PR_INTERNET_CPID`. Not validated live.
-* **Named properties** are not reachable with XstReader: categories are not migrated; other named properties are
-  ignored.
+* **Named properties** are not reachable with XstReader: categories are not migrated (announced as a capability
+  warning, see section 3); other named properties are ignored. If categories matter, attach the PST in Classic
+  Outlook and migrate it through the Outlook connector.
 * **Special folders** other than Sent/Deleted/Outbox/Drafts/Junk (identified from properties) rely on English names;
   a localised Inbox is listed as an ordinary folder and must be mapped by the engineer.
 * **Reply-To** recipients (`PR_REPLY_RECIPIENT_ENTRIES`) are not decoded; they survive only inside transport headers.
@@ -178,7 +193,9 @@ passed to `PstSourceConnector` / `PstFactory`.
 (missing, empty, bad magic, ANSI/Unicode/OST/unknown, truncated, locked via `FileShare.None`), working-copy mode,
 folder mapping, id/epoch stability, flags, incomplete listings, metadata and correlation keys, MIME reconstruction
 (HTML with code page + inline image + streamed 3 MiB attachment + attached message + BCC + Unicode subject),
-unreadable attachments, RTF handling, corrupt items, device errors, concurrency, disposal. Three tests touch the real
+unreadable attachments, clear-signed and opaque S/MIME items (the signed part compared byte for byte), S/MIME items
+of an unexpected shape, attachments labelled `multipart/*` or `message/*`, the categories warning, RTF handling,
+corrupt items, device errors, concurrency, disposal. Three tests touch the real
 XstReader assembly without a PST: the reflected members exist, a header-only file fails cleanly, and the file is
 opened read-only/shared.
 
@@ -201,7 +218,9 @@ opened read-only/shared.
    length and last-write time are unchanged. Folder tree, warnings, fidelity notes and failures are printed.
 3. Check by hand, against the same PST opened in Outlook: folder tree and special folders; item counts per folder;
    a sample of messages (subject, sender, recipients incl. BCC on sent items, dates, HTML rendering with inline
-   images, attachments open, attached messages open); an RTF-only message; an ANSI PST with non-ASCII subjects.
+   images, attachments open, attached messages open); an RTF-only message; an ANSI PST with non-ASCII subjects;
+   a clear-signed and an encrypted message (upload the result to a test mailbox and check in Outlook that the
+   signature verifies and the encrypted message opens with the right certificate – record the outcome either way).
 4. Attach the PST in Outlook, start Outlook, and confirm `PstInspector.Inspect` reports `Locked` and the connector
    refuses with the Outlook-connector message (the exact sharing mode Outlook uses is the point to confirm).
 5. Record the outcome in `docs/compatibility.md` (the XstReader.Api row is currently "NOT YET VALIDATED LIVE").

@@ -272,6 +272,40 @@ public class Pop3SourceTests(DovecotFixture dovecot)
     }
 
     [DovecotFact]
+    public async Task A_server_that_falls_silent_is_given_up_after_the_time_limit_instead_of_being_waited_for_for_ever()
+    {
+        Require();
+        // A server that completes TLS, greets, and then never answers a command.
+        using var certificate = System.Security.Cryptography.X509Certificates.X509Certificate2.CreateFromPemFile(Path.Combine(dovecot.Dir, "server.crt"), Path.Combine(dovecot.Dir, "server.key"));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using var stop = new CancellationTokenSource();
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync(stop.Token);
+            await using var tls = new System.Net.Security.SslStream(client.GetStream());
+            await tls.AuthenticateAsServerAsync(new System.Net.Security.SslServerAuthenticationOptions { ServerCertificate = certificate }, stop.Token);
+            await tls.WriteAsync("+OK ready, and then nothing\r\n"u8.ToArray(), stop.Token);
+            await tls.FlushAsync(stop.Token);
+            var sink = new byte[1024];
+            while (await tls.ReadAsync(sink, stop.Token) > 0) { /* hears the client, says nothing */ }
+        });
+
+        var endpoint = new MailEndpoint("localhost", port, TransportSecurity.Tls, TimeoutSeconds: 2) { CheckRevocation = false };
+        await using var source = new Pop3SourceConnector(endpoint, dovecot.Auth("x@test.example"), Temp);
+        var started = DateTime.UtcNow;
+
+        var ex = await Assert.ThrowsAsync<ProviderUnavailableException>(() => source.ListItemsAsync(Pop3SourceConnector.InboxId, default)).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.InRange((DateTime.UtcNow - started).TotalSeconds, 1.5, 45);
+        Assert.Equal(ErrorClass.Unavailable, ErrorClass.Classify(ex));
+        Assert.Equal(0, source.SessionsOpened);
+        stop.Cancel();
+        try { await server.WaitAsync(TimeSpan.FromSeconds(5)); } catch (Exception e) when (e is OperationCanceledException or IOException or TimeoutException) { /* the client hung up */ }
+    }
+
+    [DovecotFact]
     public async Task A_wrong_pop3_password_is_reported_as_authentication_required()
     {
         Require();

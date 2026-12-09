@@ -552,7 +552,15 @@ public sealed class ImapDestination(MailEndpoint endpoint, IMailAuthenticator au
             ? $"The test message could not be located after the last step; look for the subject '{ProbeSubject}' in '{path}' and '{movedPath}'. Nothing was deleted."
             : $"Left behind: one test message (subject '{ProbeSubject}'{(leftUid is { } u ? $", UID {u}" : "")}) in '{leftIn}'. Nothing was deleted or expunged; the folder and the message can be removed by hand.";
 
-        DestinationProbeResult Result() => new()
+        DestinationProbeResult Result()
+        {
+            // "Not tested" must never be left unexplained.
+            if (existed && !refused && state.FolderCreated == null && !notes.Exists(n => n.Contains("already existed")))
+                notes.Add($"'{path}' already existed, so creating a folder was not tested this time.");
+            return Build();
+        }
+
+        DestinationProbeResult Build() => new()
         {
             TestFolderPath = path,
             FolderCreated = state.FolderCreated,

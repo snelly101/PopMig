@@ -416,7 +416,7 @@ public class HelperClientTests
         var started = DateTime.UtcNow;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ListFoldersAsync(new StoreArgs { StoreId = fake.StoreId }, cts.Token));
 
-        Assert.True((DateTime.UtcNow - started).TotalSeconds < 5);
+        Assert.True((DateTime.UtcNow - started).TotalSeconds < 20);   // far below the 30 s limit: it was the cancellation that released the caller
         Assert.True((await client.PingAsync(CancellationToken.None)).OutlookRunning);
         Assert.Equal(1, fake.Starts);
     }

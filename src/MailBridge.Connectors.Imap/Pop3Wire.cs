@@ -18,7 +18,7 @@ internal sealed class Pop3RefusedException(string serverText) : IOException($"Th
 /// STLS. There is no third mode: if TLS cannot be established the connection is abandoned.
 ///
 /// Why MailBridge sets the connection up itself instead of letting the mail library do it: the library's POP3
-/// client can only return a retrieved message as an in-memory stream (see docs/compatibility.md §6). Owning the
+/// client can only return a retrieved message as an in-memory stream (see docs/compatibility.md §6.1). Owning the
 /// stream lets <see cref="RetrieveAsync"/> issue RETR itself and write the answer straight into a file, so a large
 /// message is never held in memory. Everything else (CAPA, authentication, STAT, UIDL, LIST, TOP, QUIT) is still
 /// done by the library over <see cref="ForClient"/>. The two never use the connection at the same time.
@@ -39,7 +39,10 @@ internal sealed class Pop3Wire : IAsyncDisposable
         ForClient = forClient;
     }
 
-    /// <summary>The stream handed to the mail library. It is encrypted by construction: there is no way to obtain one that is not.</summary>
+    /// <summary>
+    /// The stream handed to the mail library. It is encrypted by construction: there is no way to obtain one that
+    /// is not. Every asynchronous read and write on it has a time limit (see <see cref="ClientStream"/>).
+    /// </summary>
     public Stream ForClient { get; }
 
     public static async Task<Pop3Wire> ConnectAsync(MailEndpoint endpoint, CancellationToken ct)
@@ -79,7 +82,7 @@ internal sealed class Pop3Wire : IAsyncDisposable
             if (!tls.IsAuthenticated || !tls.IsEncrypted) throw new AuthenticationException("The connection is not encrypted.");
 
             // After STLS the server sends no second greeting, but the mail library expects to read one: give it the original.
-            return new Pop3Wire(tls, greeting == null ? tls : new ReplayStream(greeting, tls));
+            return new Pop3Wire(tls, new ClientStream(greeting, tls, endpoint.TimeoutSeconds * 1000));
         }
         catch (Exception ex)
         {
@@ -100,8 +103,9 @@ internal sealed class Pop3Wire : IAsyncDisposable
     /// <param name="silence">The longest the server may send nothing before the download is given up.</param>
     public async Task RetrieveAsync(int index, Stream destination, TimeSpan silence, CancellationToken ct)
     {
-        await _tls.WriteAsync(Encoding.ASCII.GetBytes($"RETR {index + 1}\r\n"), ct);
-        await _tls.FlushAsync(ct);
+        // Through the same guarded stream as the library's own commands, so that the write has a time limit too.
+        await ForClient.WriteAsync(Encoding.ASCII.GetBytes($"RETR {index + 1}\r\n"), ct);
+        await ForClient.FlushAsync(ct);
 
         var filled = 0;
         var consumed = 0;
@@ -198,39 +202,83 @@ internal sealed class Pop3Wire : IAsyncDisposable
 
     public ValueTask DisposeAsync() => _tls.DisposeAsync();
 
-    /// <summary>Hands out some saved bytes first, then behaves exactly like the stream underneath.</summary>
-    private sealed class ReplayStream(byte[] first, Stream inner) : Stream
+    /// <summary>
+    /// What the mail library talks over. It adds the two things the library would otherwise have done for a
+    /// connection it opened itself:
+    ///   * a time limit on every asynchronous read and write. The library applies its Timeout inside its own
+    ///     socket stream; on a stream it is handed, an asynchronous read would wait for a silent server for ever.
+    ///     The library sets ReadTimeout/WriteTimeout on this stream, and they are honoured here.
+    ///   * after STLS, the server's greeting: it is sent once, before TLS, but the library expects to read it.
+    /// A read that runs out of time leaves the TLS stream unusable; the session is then discarded by the caller.
+    /// </summary>
+    private sealed class ClientStream(byte[]? greeting, Stream inner, int timeoutMilliseconds) : Stream
     {
         private int _offset;
+        private int _readTimeout = timeoutMilliseconds;
+        private int _writeTimeout = timeoutMilliseconds;
+
+        private bool Replaying => greeting != null && _offset < greeting.Length;
 
         private int Replay(Span<byte> buffer)
         {
-            var n = Math.Min(buffer.Length, first.Length - _offset);
-            first.AsSpan(_offset, n).CopyTo(buffer);
+            var n = Math.Min(buffer.Length, greeting!.Length - _offset);
+            greeting.AsSpan(_offset, n).CopyTo(buffer);
             _offset += n;
             return n;
         }
 
-        public override int Read(byte[] buffer, int offset, int count) => _offset < first.Length ? Replay(buffer.AsSpan(offset, count)) : inner.Read(buffer, offset, count);
-        public override int Read(Span<byte> buffer) => _offset < first.Length ? Replay(buffer) : inner.Read(buffer);
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-            _offset < first.Length ? Task.FromResult(Replay(buffer.AsSpan(offset, count))) : inner.ReadAsync(buffer, offset, count, cancellationToken);
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-            _offset < first.Length ? ValueTask.FromResult(Replay(buffer.Span)) : inner.ReadAsync(buffer, cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count) => Replaying ? Replay(buffer.AsSpan(offset, count)) : inner.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => Replaying ? Replay(buffer) : inner.Read(buffer);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Replaying) return Replay(buffer.Span);
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (_readTimeout > 0) limit.CancelAfter(_readTimeout);
+            try { return await inner.ReadAsync(buffer, limit.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"The POP3 server did not answer within {_readTimeout / 1000.0:0.#} s.");
+            }
+        }
 
         public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
         public override void Write(ReadOnlySpan<byte> buffer) => inner.Write(buffer);
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => inner.WriteAsync(buffer, offset, count, cancellationToken);
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => inner.WriteAsync(buffer, cancellationToken);
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (_writeTimeout > 0) limit.CancelAfter(_writeTimeout);
+            try { await inner.WriteAsync(buffer, limit.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException($"The POP3 server did not accept data within {_writeTimeout / 1000.0:0.#} s.");
+            }
+        }
+
         public override void Flush() => inner.Flush();
         public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
 
         public override bool CanRead => true;
         public override bool CanWrite => true;
         public override bool CanSeek => false;
-        public override bool CanTimeout => inner.CanTimeout;
-        public override int ReadTimeout { get => inner.ReadTimeout; set => inner.ReadTimeout = value; }
-        public override int WriteTimeout { get => inner.WriteTimeout; set => inner.WriteTimeout = value; }
+        public override bool CanTimeout => true;
+
+        /// <summary>Milliseconds; <see cref="Timeout.Infinite"/> switches the limit off.</summary>
+        public override int ReadTimeout
+        {
+            get => _readTimeout;
+            set { _readTimeout = value; if (inner.CanTimeout) inner.ReadTimeout = value; }
+        }
+
+        public override int WriteTimeout
+        {
+            get => _writeTimeout;
+            set { _writeTimeout = value; if (inner.CanTimeout) inner.WriteTimeout = value; }
+        }
+
         public override long Length => throw new NotSupportedException();
         public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
