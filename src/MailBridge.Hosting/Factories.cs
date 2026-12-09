@@ -40,7 +40,11 @@ public static class MicrosoftMailHosts
 }
 
 /// <summary>Creates the real source connectors. Each kind is registered by the host; there are no stand-ins.</summary>
-public sealed class SourceFactory(ISecretStore secrets, string tempDir, SourceTokenProvider? tokens = null) : ISourceConnectorFactory
+/// <param name="fetchConnections">
+/// How many messages may be downloaded from one IMAP account at once (the engine's "connections per source account"
+/// setting). Read when a connector is created; the agent recreates IMAP connectors when the setting changes.
+/// </param>
+public sealed class SourceFactory(ISecretStore secrets, string tempDir, SourceTokenProvider? tokens = null, Func<int>? fetchConnections = null) : ISourceConnectorFactory
 {
     private readonly Dictionary<SourceKind, Func<SourceAccount, ISourceConnector>> _creators = new();
     private readonly Dictionary<SourceKind, ISourceDiscovery> _discovery = new();
@@ -49,7 +53,7 @@ public sealed class SourceFactory(ISecretStore secrets, string tempDir, SourceTo
 
     public SourceFactory WithNetworkConnectors()
     {
-        _creators[SourceKind.Imap] = a => new ImapSourceConnector(MailEndpoint.FromSettings(a, 993, 143), AuthenticatorFor(a), tempDir);
+        _creators[SourceKind.Imap] = a => new ImapSourceConnector(MailEndpoint.FromSettings(a, 993, 143), AuthenticatorFor(a), tempDir, fetchConnections?.Invoke() ?? 1);
         _creators[SourceKind.Pop3] = a => new Pop3SourceConnector(MailEndpoint.FromSettings(a, 995, 110), AuthenticatorFor(a), tempDir);
         return this;
     }
@@ -124,7 +128,8 @@ public interface IDestinationSettingsValidator
 /// local IMAP server and is deliberately not reachable from any setting, file or command line: the mailbox's own
 /// <c>host</c> setting is still checked against the allow-list.
 /// </param>
-public sealed class ExchangeOnlineFactory(MailboxTokenProvider tokens, MailEndpoint? endpoint = null) : IDestinationFactory, IDestinationSettingsValidator
+/// <param name="tempDir">Where messages read back for verification are spooled (delete-on-close files); the agent passes its own spool folder.</param>
+public sealed class ExchangeOnlineFactory(MailboxTokenProvider tokens, MailEndpoint? endpoint = null, string? tempDir = null) : IDestinationFactory, IDestinationSettingsValidator
 {
     public const string DefaultHost = MicrosoftMailHosts.Worldwide;
     public const int ImapPort = 993;
@@ -155,6 +160,6 @@ public sealed class ExchangeOnlineFactory(MailboxTokenProvider tokens, MailEndpo
         var target = endpoint ?? new MailEndpoint(HostOf(mailbox), ImapPort, TransportSecurity.Tls, 100);
         // The SASL user selects the mailbox (for a shared mailbox, its own address); the token belongs to the signed-in identity.
         var auth = new OAuthAuthenticator(mailbox.MailboxAddress, ct => tokens.AccessTokenAsync(mailbox, ct));
-        return new ImapDestination(target, auth, mailbox.MailboxAddress);
+        return new ImapDestination(target, auth, mailbox.MailboxAddress, tempDir);
     }
 }

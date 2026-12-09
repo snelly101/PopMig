@@ -88,9 +88,9 @@ public sealed class AgentHost : IAsyncDisposable
         _userClientId = UserClientId(Store.GetMeta(UserClientIdKey));
         // Read at every use: a client id changed in the settings (or installed afresh) applies without a restart.
         _identity = new MicrosoftIdentity(() => MachineConfig.Load(paths).ToEntra(_userClientId), paths.Identity);
-        Sources = new SourceFactory(_secrets, paths.Temp, new SourceTokenProvider(sourceTokens ?? _identity)).WithNetworkConnectors();
+        Sources = new SourceFactory(_secrets, paths.Temp, new SourceTokenProvider(sourceTokens ?? _identity), () => Store.Settings.PerSourceConcurrency).WithNetworkConnectors();
         registerConnectors?.Invoke(Sources, paths);
-        destinations ??= new ExchangeOnlineFactory(new MailboxTokenProvider(_identity));
+        destinations ??= new ExchangeOnlineFactory(new MailboxTokenProvider(_identity), null, paths.Temp);
         Engine = new MigrationEngine(Store, Sources, destinations, paths.Temp, null, _log);
         Service = new AgentService(Engine, _secrets, Sources, destinations, paths, _log)
         {

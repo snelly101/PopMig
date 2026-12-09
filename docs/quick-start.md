@@ -42,8 +42,9 @@ upgrade, rollback and removal: [installation.md](installation.md). RMM: [../depl
 & "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --status --json
 & "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --health-check     ; $LASTEXITCODE
 & "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --verify --level standard
-& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --export-report --kind verification --out C:\Temp\report.pdf
+& "$env:ProgramFiles\SnelsonServer\MailBridge\MailBridge.exe" --export-report pdf --kind verification --out C:\Temp\MailBridge-Reports
 ```
 
 Exit codes: 0 healthy, 1 error, 2 invalid arguments, 3 not running or no user session, 4 needs attention,
-5 sign-in required, 6 stale heartbeat, 7 verification discrepancies or not ready for cutover.
+5 sign-in required, 6 stale heartbeat or the agent is not answering, 7 verification discrepancies or not ready
+for cutover, 8 asked to stop but still running (`--shutdown`).

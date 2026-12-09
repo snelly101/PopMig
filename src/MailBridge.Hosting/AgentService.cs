@@ -139,10 +139,17 @@ public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, S
             // ---- settings ----
             case Api.SettingsGet: return Store.Settings;
             case Api.SettingsSet:
-                Store.Settings = Args<EngineSettings>(a);
-                Store.Audit(actor, "settings.change", null);
-                engine.ConfigurationChanged();
-                return null;
+                {
+                    var before = Store.Settings;
+                    Store.Settings = Args<EngineSettings>(a);
+                    Store.Audit(actor, "settings.change", null);
+                    engine.ConfigurationChanged();
+                    // An IMAP connector opens its download connections for the number it was created with: make new ones.
+                    if (before.PerSourceConcurrency != Store.Settings.PerSourceConcurrency)
+                        foreach (var account in Store.SourceAccounts().Where(s => s.Kind == SourceKind.Imap))
+                            await engine.Context.DropSourceAsync(account.Id);
+                    return null;
+                }
             case Api.JobGet: return Store.Job;
             case Api.JobSet: Store.Job = Args<JobDetails>(a); Store.Audit(actor, "job.change", null); return null;
             case Api.SignInGet: return SignIn();
@@ -732,9 +739,15 @@ public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, S
     {
         var n = 0;
         foreach (var id in ids)
-            n += Store.Db.Exec("UPDATE operation SET state=?, updated=?, reason='cancelled by the engineer' WHERE id=? AND state IN (0,4,5,6)", OperationState.Cancelled, Store.Now, id);
+            n += Store.Db.Exec("UPDATE operation SET state=?, updated=?, reason=? WHERE id=? AND state IN (0,4,5,6)", OperationState.Cancelled, Store.Now, Store.CancelledByEngineer, id);
         // In-flight and uncertain writes are never cancelled: their outcome must first be reconciled against the mailbox.
         Store.Audit(actor, "queue.cancel", $"requested={ids.Count} cancelled={n}");
+        if (n > 0)
+        {
+            // The engine records the engineer's decision (the item is declined, not re-planned) at its next pass: make that now.
+            engine.Context.RequestReplan();
+            engine.Wake();
+        }
         return n;
     }
 

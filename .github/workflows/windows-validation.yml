@@ -43,6 +43,12 @@ jobs:
         shell: powershell
         run: .\scripts\ci\Test-Scripts.ps1
 
+      - name: Deployment kit logic tests under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File deploy\tests\Test-DeployLogic.ps1
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Deploy logic::Test-DeployLogic.ps1 exited with $LASTEXITCODE"; exit 1 }
+
       - name: Build and publish (scripts\build.ps1)
         shell: powershell
         run: .\scripts\build.ps1 -SkipTests -SkipInstaller

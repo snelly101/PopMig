@@ -201,9 +201,12 @@ elseif ($snapshots.Count -eq 1) {
     try { $state = (Get-Content -LiteralPath $snapshots[0].FullName -Raw | ConvertFrom-Json).state; Write-Host "snapshot state after shutdown: $state"; if ($state -ne 'stopped') { Add-Problem "Health snapshot says '$state' after a clean shutdown, expected 'stopped'" } }
     catch { Add-Problem "Health snapshot unreadable after shutdown: $($_.Exception.Message)" }
 }
+# --shutdown stops the whole application for this user: the desktop application must have gone too, and stay gone.
 Start-Sleep -Seconds 4
-Save-Desktop 'after-agent-shutdown'
-if (-not $ui.HasExited) { $ui.Kill(); [void]$ui.WaitForExit(10000) }
+Save-Desktop 'after-shutdown'
+if (-not $ui.HasExited) { Add-Problem 'The desktop application was still running after --shutdown returned 0'; $ui.Kill(); [void]$ui.WaitForExit(10000) }
+Start-Sleep -Seconds 12
+if (@(Get-Process -Name 'MailBridge.Agent' -ErrorAction SilentlyContinue).Count -ne 0) { Add-Problem 'The agent was started again after a deliberate --shutdown'; Get-Process -Name 'MailBridge.Agent' -ErrorAction SilentlyContinue | Stop-Process -Force }
 
 # ---- nothing unexpected in the logs ----------------------------------------------------------
 $logs = Join-Path $env:MAILBRIDGE_DATA 'logs'
