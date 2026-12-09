@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Text.RegularExpressions;
 using MailBridge.Core;
 using MailKit;
 using MailKit.Net.Imap;
@@ -61,7 +62,7 @@ public sealed record MailEndpoint(string Host, int Port, TransportSecurity Secur
     }
 }
 
-public static class MailErrors
+public static partial class MailErrors
 {
     /// <summary>Translate MailKit/network failures into the engine's error classes. Never includes credentials.</summary>
     public static Exception Translate(Exception ex, string what)
@@ -78,7 +79,7 @@ public static class MailErrors
                 {
                     var text = cmd.ResponseText ?? cmd.Message;
                     if (Contains(text, "throttl") || Contains(text, "backoff") || Contains(text, "too many") || Contains(text, "rate limit"))
-                        return new ThrottledException($"{what}: {Trim(text)}");
+                        return new ThrottledException($"{what}: {Trim(text)}", SuggestedBackoff(text));
                     if (Contains(text, "quota") || Contains(text, "mailbox is full") || Contains(text, "over limit"))
                         return new QuotaExceededException($"{what}: {Trim(text)}");
                     if (Contains(text, "too large") || Contains(text, "exceeds") || Contains(text, "size limit") || Contains(text, "TOOBIG"))
@@ -95,6 +96,35 @@ public static class MailErrors
                 return ex;
         }
     }
+
+    /// <summary>
+    /// The wait a server asks for in its throttling text. Exchange Online answers a throttled IMAP command with
+    /// "Request is throttled. Suggested Backoff Time: 165839 milliseconds" (wording as reported by clients; see
+    /// docs/compatibility.md §2.3). Null when the text names no time. A unit other than milliseconds is honoured when
+    /// the server writes one; an absurd value is capped so a garbled answer cannot park an account for days.
+    /// </summary>
+    public static TimeSpan? SuggestedBackoff(string? responseText)
+    {
+        if (string.IsNullOrEmpty(responseText)) return null;
+        var match = BackoffPattern().Match(responseText);
+        if (!match.Success || !double.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture, out var value)) return null;
+        var unit = match.Groups[2].Value.ToLowerInvariant();
+        var wait = unit switch
+        {
+            "" or "ms" or "msec" or "msecs" or "millisecond" or "milliseconds" => TimeSpan.FromMilliseconds(value),
+            "s" or "sec" or "secs" or "second" or "seconds" => TimeSpan.FromSeconds(value),
+            "min" or "mins" or "minute" or "minutes" => TimeSpan.FromMinutes(value),
+            _ => (TimeSpan?)null,
+        };
+        if (wait == null || wait <= TimeSpan.Zero) return null;
+        return wait > MaxSuggestedBackoff ? MaxSuggestedBackoff : wait;
+    }
+
+    /// <summary>Longest wait accepted from a server's throttling text.</summary>
+    public static readonly TimeSpan MaxSuggestedBackoff = TimeSpan.FromHours(1);
+
+    [GeneratedRegex(@"Suggested\s+Back-?off\s+Time\s*:?\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex BackoffPattern();
 
     private static bool Contains(string s, string v) => s.Contains(v, StringComparison.OrdinalIgnoreCase);
     private static string Trim(string s) => s.Length > 300 ? s[..300] : s;
@@ -128,6 +158,37 @@ public static class ImapSessions
         try { if (client.IsConnected) await client.DisconnectAsync(true, new CancellationTokenSource(3000).Token); }
         catch { /* best effort */ }
         client.Dispose();
+    }
+
+    /// <summary>Largest piece of a message held in memory while it is downloaded.</summary>
+    public const int DownloadChunkBytes = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Downloads one message into a temporary file that removes itself when closed. The message is read in ranges
+    /// (BODY.PEEK[]&lt;offset.count&gt;), so it is never held in memory as a whole and nothing is marked as read.
+    /// Returns null when the UID is not (or no longer) in the folder. The folder must already be open.
+    /// </summary>
+    public static async Task<FileStream?> DownloadToTempFileAsync(IMailFolder folder, UniqueId uid, string tempDir, CancellationToken ct)
+    {
+        var file = TempFiles.Create(tempDir);
+        try
+        {
+            long offset = 0;
+            while (true)
+            {
+                using var chunk = await folder.GetStreamAsync(uid, offset, DownloadChunkBytes, ct);
+                var n = chunk.Length;
+                if (n == 0) break;
+                await chunk.CopyToAsync(file, ct);
+                offset += n;
+                if (n < DownloadChunkBytes) break;
+            }
+            if (file.Length == 0) { await file.DisposeAsync(); return null; }
+            file.Position = 0;
+            return file;
+        }
+        catch (MessageNotFoundException) { await file.DisposeAsync(); return null; }
+        catch { await file.DisposeAsync(); throw; }
     }
 
     public static Core.SpecialFolder Special(IMailFolder f, ImapClient client)
@@ -171,5 +232,52 @@ public static class ImapSessions
         if (f.HasFlag(MailFlags.Answered)) r |= MessageFlags.Answered;
         if (f.HasFlag(MailFlags.Draft)) r |= MessageFlags.Draft;
         return r;
+    }
+}
+
+/// <summary>Temporary spool files for message content: private to the user and removed when closed.</summary>
+public static class TempFiles
+{
+    public static FileStream Create(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        var options = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.ReadWrite,
+            Share = FileShare.None,
+            BufferSize = 81920,
+            Options = FileOptions.DeleteOnClose,
+        };
+        // Mail content: on Windows the directory's access control list applies; elsewhere keep the file to its owner.
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(Path.Combine(directory, Guid.NewGuid().ToString("N") + ".tmp"), options);
+    }
+
+    /// <summary>
+    /// Removes spool files ("*.tmp") in <paramref name="directory"/> that were last written longer ago than
+    /// <paramref name="olderThan"/>: what a process that was killed could not delete on close. Files in use are
+    /// skipped; nothing else is touched. Returns the number removed.
+    /// </summary>
+    public static int RemoveStale(string directory, TimeSpan olderThan)
+    {
+        var removed = 0;
+        try
+        {
+            if (!Directory.Exists(directory)) return 0;
+            var cutoff = DateTime.UtcNow - olderThan;
+            foreach (var file in Directory.EnumerateFiles(directory, "*.tmp"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) > cutoff) continue;
+                    File.Delete(file);
+                    removed++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* in use, or not ours to remove */ }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return removed;
     }
 }

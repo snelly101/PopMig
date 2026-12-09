@@ -101,6 +101,58 @@ public static class HelperLogic
         return warnings;
     }
 
+    /// <summary>What the object model says about one account: its type, address, the store it delivers into and that store's Inbox.</summary>
+    /// <param name="InboxFolderId">EntryID (hexadecimal) of the Inbox of the delivery store, or null when it could not be read.</param>
+    public sealed record AccountDelivery(int AccountType, string Address, string? InboxFolderId);
+
+    /// <summary>
+    /// The folders the POP3 accounts of one store deliver into, each with the addresses of the accounts that use it.
+    ///
+    /// Outlook's object model exposes the delivery STORE of an account (Account.DeliveryStore) but has no member for
+    /// the delivery FOLDER. A POP3 account delivers into the Inbox of its delivery store unless the user chose another
+    /// folder with "Change Folder" in the account settings, which the object model does not report. The Inbox is
+    /// therefore reported, and <see cref="DeliveryWarnings"/> says what that leaves open.
+    /// </summary>
+    public static List<DeliveryFolderDto> DeliveryFolders(IEnumerable<AccountDelivery> accountsOfStore)
+    {
+        var folders = new List<DeliveryFolderDto>();
+        foreach (var account in accountsOfStore)
+        {
+            if (account.AccountType != AccountPop3 || string.IsNullOrWhiteSpace(account.InboxFolderId)) continue;
+            var id = account.InboxFolderId.Trim().ToUpperInvariant();
+            var folder = folders.Find(f => f.FolderId == id);
+            if (folder == null) folders.Add(folder = new DeliveryFolderDto { FolderId = id });
+            if (account.Address.Length > 0 && !folder.Accounts.Contains(account.Address, StringComparer.OrdinalIgnoreCase)) folder.Accounts.Add(account.Address);
+        }
+        return folders;
+    }
+
+    /// <summary>What the delivery-folder information of a store leaves uncertain. Empty when there is nothing to say.</summary>
+    public static List<string> DeliveryWarnings(IReadOnlyCollection<AccountDelivery> accountsOfStore)
+    {
+        var warnings = new List<string>();
+        var pop3 = accountsOfStore.Where(a => a.AccountType == AccountPop3).ToList();
+        var unknown = pop3.Where(a => string.IsNullOrWhiteSpace(a.InboxFolderId)).Select(a => a.Address.Length > 0 ? a.Address : "an account without an address").ToList();
+        if (unknown.Count > 0)
+            warnings.Add($"The delivery folder of {string.Join(", ", unknown)} could not be determined; it is not marked in the folder list.");
+        if (pop3.Count > 1)
+            warnings.Add("The folder marked as delivery folder is the Inbox of the data file. Outlook does not report whether one of these accounts was set to deliver into a different folder (Account Settings, Change Folder); if so, that folder is not marked.");
+        return warnings;
+    }
+
+    /// <summary>
+    /// Whether a folder of an IMAP account's store exists only on this computer. Outlook gives the folders it
+    /// synchronises with an IMAP server the container class "IPF.Imap"; a folder of another class in the same store
+    /// (a local "Sent Items", Calendar, Contacts) is not on the server, so the direct IMAP connector cannot see it.
+    /// For every other kind of store the question does not arise and the answer is null, as it is when the class
+    /// could not be read. NEEDS LIVE VALIDATION: see docs/outlook-connector.md.
+    /// </summary>
+    public static bool? LocalOnly(string storeKind, string? containerClass)
+    {
+        if (storeKind != StoreKinds.Imap || string.IsNullOrWhiteSpace(containerClass)) return null;
+        return !containerClass.Trim().StartsWith("IPF.Imap", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Outlook stores categories as one string separated by the regional list separator.</summary>
     public static List<string> SplitCategories(string? categories) =>
         string.IsNullOrWhiteSpace(categories) ? [] : [.. categories.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase)];

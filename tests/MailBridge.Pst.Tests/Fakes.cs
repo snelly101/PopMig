@@ -52,6 +52,7 @@ public sealed class FakePstFactory : IPstReaderFactory
     public bool ExposesNodeIds { get; set; } = true;
     public bool RequiresWriteAccess { get; set; }
     public bool SupportsDirectOpen { get; set; } = true;
+    public bool ReadsCategories { get; set; } = true;
     public string Description => "fake reader";
 
     public FakeFolder Root { get; } = new(0x122, "Root");

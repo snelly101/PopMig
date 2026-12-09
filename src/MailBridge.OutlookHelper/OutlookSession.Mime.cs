@@ -199,6 +199,12 @@ internal sealed partial class OutlookSession
                     Program.Log($"Native MIME conversion switched off for this Outlook session: {ex.Message}");
                 }
             }
+            catch
+            {
+                // Outlook went away, was busy or the call was cancelled half-way: never leave a partial message behind.
+                TryDeleteFile(args.OutFile);
+                throw;
+            }
         }
         else whyNotNative = detail ?? "Outlook's converter is not available";
 
@@ -452,6 +458,16 @@ internal sealed partial class OutlookSession
     private static string? NullIfEmpty(string? s) => string.IsNullOrEmpty(s) ? null : s;
 
     // ---- temporary files ------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Removes the output of a conversion the agent has stopped waiting for. Only ever given the output path of a
+    /// fetchMime request, i.e. a file in MailBridge's own temporary directory; never a file of Outlook's.
+    /// </summary>
+    internal static void RemoveAbandonedOutput(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return;
+        TryDeleteFile(path);
+    }
 
     private static void TryDeleteFile(string path)
     {

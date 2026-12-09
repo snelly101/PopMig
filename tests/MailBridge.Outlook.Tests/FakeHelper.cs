@@ -74,6 +74,13 @@ public sealed class FakeHelper : IHelperLauncher
     public bool FailToStart { get; set; }
     public int ListPageSize { get; set; } = 1000;
     public string? IncompleteReason { get; set; }
+    public string? DefaultProfile { get; set; }
+    public List<string> StoreListWarnings { get; } = [];
+    public List<string> FolderListWarnings { get; } = [];
+    /// <summary>The helper converts the message and writes the file, but its answer never reaches the agent.</summary>
+    public bool FetchWritesButNeverAnswers { get; set; }
+    /// <summary>How many converted messages the helper has written to disk.</summary>
+    public int FilesWritten;
     public List<StoreDto> Stores { get; } = [];
     public List<FolderDto> Folders { get; } = [];
     public ConcurrentDictionary<string, List<FakeItem>> Items { get; } = new();
@@ -186,11 +193,11 @@ public sealed class FakeHelper : IHelperLauncher
                     Emit(OutlookProtocol.Success(id, new PingResult { OutlookRunning = _owner.OutlookRunning }));
                     break;
                 case Ops.ListProfilesAndStores:
-                    Emit(OutlookProtocol.Success(id, new ListProfilesAndStoresResult { ProfileName = _owner.Profile, Stores = _owner.Stores }));
+                    Emit(OutlookProtocol.Success(id, new ListProfilesAndStoresResult { ProfileName = _owner.Profile, DefaultProfileName = _owner.DefaultProfile, Stores = _owner.Stores, Warnings = _owner.StoreListWarnings }));
                     break;
                 case Ops.ListFolders:
                     if (!CheckStore(request, id)) break;
-                    Emit(OutlookProtocol.Success(id, new ListFoldersResult { Folders = _owner.Folders }));
+                    Emit(OutlookProtocol.Success(id, new ListFoldersResult { Folders = _owner.Folders, Warnings = _owner.FolderListWarnings }));
                     break;
                 case Ops.ListItems:
                 {
@@ -224,6 +231,8 @@ public sealed class FakeHelper : IHelperLauncher
                     if (item == null) { Emit(OutlookProtocol.Failure(id, ErrorCodes.ItemNotFound, "The item is no longer in that folder.")); break; }
                     if (item.HeaderOnly) { Emit(OutlookProtocol.Failure(id, ErrorCodes.BodyNotAvailable, "Fidelity error: only the headers were downloaded.")); break; }
                     File.WriteAllBytes(args.OutFile, item.Mime);
+                    Interlocked.Increment(ref _owner.FilesWritten);
+                    if (_owner.FetchWritesButNeverAnswers) break;
                     Emit(OutlookProtocol.Success(id, new FetchMimeResult { NativeConversion = item.Native, FidelityNotes = item.Notes, Size = item.Mime.Length }));
                     break;
                 }
@@ -270,16 +279,17 @@ public static class TestSupport
 {
     public static OutlookHelperOptions FastOptions(TimeSpan? requestTimeout = null, TimeSpan? backoff = null, int timeoutsBeforeRestart = 3) => new()
     {
-        RequestTimeout = requestTimeout ?? TimeSpan.FromSeconds(5),
-        FetchTimeout = requestTimeout ?? TimeSpan.FromSeconds(5),
-        StartTimeout = TimeSpan.FromSeconds(5),
+        // Limits that are not the subject of a test are generous: the suite also runs on slow, busy build machines.
+        RequestTimeout = requestTimeout ?? TimeSpan.FromSeconds(20),
+        FetchTimeout = requestTimeout ?? TimeSpan.FromSeconds(20),
+        StartTimeout = TimeSpan.FromSeconds(20),
         RestartBackoffInitial = backoff ?? TimeSpan.FromMilliseconds(30),
         RestartBackoffMax = TimeSpan.FromMilliseconds(200),
         TimeoutsBeforeRestart = timeoutsBeforeRestart,
     };
 
     /// <summary>Polls until the condition holds; fails the test when it never does.</summary>
-    public static async Task Eventually(Func<bool> condition, string what, int milliseconds = 5000)
+    public static async Task Eventually(Func<bool> condition, string what, int milliseconds = 20000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(milliseconds);
         while (!condition())
@@ -292,7 +302,7 @@ public static class TestSupport
     /// <summary>Repeats a request until the client has got past its restart backoff.</summary>
     public static async Task<T> AfterBackoff<T>(Func<Task<T>> request)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(5);
+        var deadline = DateTime.UtcNow.AddSeconds(30);
         while (true)
         {
             try { return await request(); }

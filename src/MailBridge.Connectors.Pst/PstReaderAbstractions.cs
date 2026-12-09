@@ -19,6 +19,13 @@ public interface IPstReaderFactory
     /// </summary>
     bool RequiresWriteAccess { get; }
 
+    /// <summary>
+    /// True when the reader can read Outlook categories. They are stored as a named property ("Keywords" in
+    /// PS_PUBLIC_STRINGS), which needs the file's name-to-id map; a reader without it returns null from
+    /// <see cref="IPstMessage.GetCategories"/> and the connector warns that categories are not carried over.
+    /// </summary>
+    bool ReadsCategories { get; }
+
     /// <summary>Human-readable name and version of the reader, for diagnostics.</summary>
     string Description { get; }
 

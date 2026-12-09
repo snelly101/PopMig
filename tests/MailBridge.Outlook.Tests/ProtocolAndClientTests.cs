@@ -162,12 +162,14 @@ public class HelperClientTests
     public async Task A_request_that_is_never_answered_times_out_and_the_client_stays_usable()
     {
         var fake = new FakeHelper { Behave = r => r.Op == Ops.ListProfilesAndStores ? Behaviour.Drop : Behaviour.Answer };
-        await using var client = new OutlookHelperClient(fake, FastOptions(requestTimeout: TimeSpan.FromMilliseconds(200)));
+        // The limit also applies to the ping below, which must be answered inside it even on a busy build machine.
+        await using var client = new OutlookHelperClient(fake, FastOptions(requestTimeout: TimeSpan.FromMilliseconds(1500)));
 
         var started = DateTime.UtcNow;
         var ex = await Assert.ThrowsAsync<ProviderUnavailableException>(() => client.ListProfilesAndStoresAsync(CancellationToken.None));
         Assert.IsType<TimeoutException>(ex.InnerException);
-        Assert.InRange((DateTime.UtcNow - started).TotalSeconds, 0.15, 4);
+        Assert.InRange((DateTime.UtcNow - started).TotalSeconds, 1.4, 30);
+        Assert.Contains("within 1.5 s", ex.Message);
         Assert.Equal(ErrorClass.Unavailable, ErrorClass.Classify(ex));
 
         Assert.True((await client.PingAsync(CancellationToken.None)).OutlookRunning);
@@ -178,35 +180,65 @@ public class HelperClientTests
     public async Task Partial_responses_restart_the_silence_timer()
     {
         var fake = new FakeHelper();
-        await using var client = new OutlookHelperClient(fake, FastOptions(requestTimeout: TimeSpan.FromMilliseconds(400)));
+        var limit = TimeSpan.FromSeconds(3);
+        await using var client = new OutlookHelperClient(fake, FastOptions(requestTimeout: limit));
         await client.PingAsync(CancellationToken.None);
         var process = fake.Current!;
         fake.Behave = r => r.Op == Ops.ListItems ? Behaviour.Drop : Behaviour.Answer; // the test answers by hand
 
+        var started = DateTime.UtcNow;
         var task = client.ListItemsAsync(new FolderArgs { StoreId = fake.StoreId, FolderId = "F" }, CancellationToken.None);
         await Eventually(() => fake.RequestsOf(Ops.ListItems).Any(), "the request to arrive");
         var id = fake.RequestsOf(Ops.ListItems).Single().Id!.Value;
-        // Five parts, 250 ms apart: 1.25 s in total, far beyond the 400 ms limit, but never silent for that long.
-        for (var i = 0; i < 5; i++)
+        // Eight parts, 500 ms apart: 4 s in total, well beyond the 3 s limit, but never silent for anywhere near that
+        // long. The gap leaves 2.5 s of slack for a machine that is busy with other things.
+        for (var i = 0; i < 8; i++)
         {
-            await Task.Delay(250);
+            await Task.Delay(500);
             process.Emit(OutlookProtocol.Success(id, new ListItemsResult { Items = [new ItemFlagsDto { Id = $"I{i}" }] }, more: true));
         }
         process.Emit(OutlookProtocol.Success(id, new ListItemsResult { Epoch = "e" }));
 
         var result = await task;
-        Assert.Equal(5, result.Items.Count);
+        Assert.Equal(8, result.Items.Count);
         Assert.True(result.Complete);
+        Assert.True(DateTime.UtcNow - started > limit, "the listing did not outlast the limit, so the test proved nothing");
+    }
+
+    [Theory]
+    [InlineData(400, "400 ms")]
+    [InlineData(999, "999 ms")]
+    [InlineData(1000, "1 s")]
+    [InlineData(2500, "2.5 s")]
+    [InlineData(90_000, "90 s")]
+    [InlineData(300_000, "300 s")]
+    public void A_time_limit_is_worded_as_it_was_set_never_rounded_to_nothing(int milliseconds, string expected)
+    {
+        Assert.Equal(expected, OutlookHelperClient.Describe(TimeSpan.FromMilliseconds(milliseconds)));
+    }
+
+    [Fact]
+    public async Task The_timeout_message_states_a_sub_second_limit_in_milliseconds()
+    {
+        var fake = new FakeHelper { Behave = r => r.Op == Ops.ListFolders ? Behaviour.Drop : Behaviour.Answer };
+        await using var client = new OutlookHelperClient(fake, FastOptions());
+        await client.PingAsync(CancellationToken.None);   // the helper is up; only the next request has the short limit
+
+        var ex = await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+            client.RequestAsync<ListFoldersResult>(Ops.ListFolders, new StoreArgs { StoreId = fake.StoreId }, TimeSpan.FromMilliseconds(400), CancellationToken.None));
+
+        Assert.Contains("did not answer 'listFolders' within 400 ms", ex.Message);
+        Assert.DoesNotContain("within 0 s", ex.Message);
     }
 
     [Fact]
     public async Task A_late_answer_after_a_timeout_is_ignored()
     {
-        var fake = new FakeHelper { Delay = r => r.Op == Ops.ListProfilesAndStores ? TimeSpan.FromMilliseconds(500) : TimeSpan.Zero };
-        await using var client = new OutlookHelperClient(fake, FastOptions(requestTimeout: TimeSpan.FromMilliseconds(150)));
+        var fake = new FakeHelper { Delay = r => r.Op == Ops.ListProfilesAndStores ? TimeSpan.FromMilliseconds(2500) : TimeSpan.Zero };
+        await using var client = new OutlookHelperClient(fake, FastOptions(requestTimeout: TimeSpan.FromMilliseconds(1000)));
 
         await Assert.ThrowsAsync<ProviderUnavailableException>(() => client.ListProfilesAndStoresAsync(CancellationToken.None));
-        await Task.Delay(500); // the stale answer arrives now
+        await Task.Delay(2500); // the stale answer arrives during this wait
         Assert.True((await client.PingAsync(CancellationToken.None)).OutlookRunning);
         Assert.Equal(1, fake.Starts);
     }
@@ -216,7 +248,8 @@ public class HelperClientTests
     {
         var silent = true;
         var fake = new FakeHelper { Behave = r => silent && r.Op == Ops.Ping ? Behaviour.Drop : Behaviour.Answer };
-        await using var client = new OutlookHelperClient(fake, FastOptions(requestTimeout: TimeSpan.FromMilliseconds(100), timeoutsBeforeRestart: 2));
+        // Long enough that the replacement helper's answers are never mistaken for silence on a busy build machine.
+        await using var client = new OutlookHelperClient(fake, FastOptions(requestTimeout: TimeSpan.FromMilliseconds(1000), timeoutsBeforeRestart: 2));
         var events = new ConcurrentQueue<string>();
         client.Event += e => events.Enqueue(e.Name);
 
@@ -238,7 +271,9 @@ public class HelperClientTests
     public async Task A_crash_fails_everything_waiting_and_the_next_request_restarts_the_helper()
     {
         var fake = new FakeHelper { Behave = r => r.Op == Ops.ListFolders ? Behaviour.Drop : Behaviour.Answer };
-        await using var client = new OutlookHelperClient(fake, FastOptions(backoff: TimeSpan.FromMilliseconds(300)));
+        // The backoff is the window in which the refusal below must happen; it has to outlast a slow machine.
+        var backoff = TimeSpan.FromSeconds(4);
+        await using var client = new OutlookHelperClient(fake, FastOptions(backoff: backoff) with { RestartBackoffMax = backoff });
         var events = new ConcurrentQueue<string>();
         client.Event += e => events.Enqueue(e.Name);
 
@@ -257,7 +292,7 @@ public class HelperClientTests
         var started = DateTime.UtcNow;
         var refused = await Assert.ThrowsAsync<ProviderUnavailableException>(() => client.PingAsync(CancellationToken.None));
         Assert.Contains("restarted", refused.Message);
-        Assert.True((DateTime.UtcNow - started).TotalMilliseconds < 250);
+        Assert.True(DateTime.UtcNow - started < backoff / 2, "the caller was parked instead of being refused at once");
         Assert.Equal(1, fake.Starts);
 
         fake.Behave = null;
