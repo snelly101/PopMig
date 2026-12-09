@@ -248,6 +248,19 @@ public sealed class EngineContext : IAsyncDisposable
         return result;
     }
 
+    /// <summary>
+    /// A mapping's history and monitoring coverage in words. For a mapping that does not monitor it says when its
+    /// snapshot was closed: mail that arrived in its folders after that moment is not migrated.
+    /// </summary>
+    public string ScopeText(Core.Mapping m)
+    {
+        var text = MappingEngine.DescribeScope(m);
+        if (m.History != HistoryMode.HistoricalOnly && m.Monitor) return text;
+        return Store.MappingSnapshot(m.Id) is { } taken
+            ? $"{text} (snapshot taken {taken.UtcDateTime:yyyy-MM-dd HH:mm} UTC; later arrivals are not migrated)"
+            : $"{text} (snapshot not complete yet)";
+    }
+
     public FileStream CreateTempFile() => new(
         System.IO.Path.Combine(TempDir, Guid.NewGuid().ToString("N") + ".tmp"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920,
         FileOptions.DeleteOnClose | FileOptions.SequentialScan);

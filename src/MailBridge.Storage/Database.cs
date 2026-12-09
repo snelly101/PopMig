@@ -16,7 +16,7 @@ public sealed class Database : IDisposable
     private SqliteTransaction? _tx;
     private int _txDepth;
 
-    private const int StatementCacheSize = 256;
+    private const int StatementCacheSize = 512;
     private sealed record Statement(string Sql, SqliteCommand Command, int Placeholders) { public bool Busy; }
     private readonly Dictionary<string, LinkedListNode<Statement>> _statements = new();
     private readonly LinkedList<Statement> _recent = new();

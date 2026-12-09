@@ -293,7 +293,8 @@ public sealed class Store : IDisposable
     public int ReleaseFixableBlocks(string? setId = null, IReadOnlyCollection<long>? operationIds = null, string reason = "released to check whether the cause has been fixed")
     {
         var classes = string.Join(",", ErrorClass.Fixable.Select(c => "'" + c + "'"));
-        var sql = $"UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason=? WHERE state=5 AND approval_id IS NULL AND error_class IN ({classes})";
+        // An operation of an approved batch can be blocked by a fixable cause too; one whose batch is still pending never is released here.
+        var sql = $"UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason=? WHERE state=5 AND error_class IN ({classes}) AND (approval_id IS NULL OR approval_id NOT IN (SELECT id FROM approval WHERE status='pending'))";
         if (operationIds == null)
             return setId == null ? Db.Exec(sql, OperationState.Planned, Now, reason) : Db.Exec(sql + " AND set_id=?", OperationState.Planned, Now, reason, setId);
         var n = 0;

@@ -368,6 +368,8 @@ public sealed class SyntheticMailbox
     public ConcurrencyMeter TenantWrites { get; set; } = new();
     /// <summary>Makes every write take this long, so concurrent writes overlap observably.</summary>
     public TimeSpan WriteDelay { get; set; }
+    /// <summary>The recoverable Deleted Items folder as the server identifies it; null models a server that does not say which folder it is.</summary>
+    public string? DeletedItemsPath { get; set; } = "Deleted Items";
     public TaskCompletionSource Hang { get; private set; } = new();
     public TaskCompletionSource HangReached { get; private set; } = new();
 
@@ -607,6 +609,6 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
         return Task.CompletedTask;
     }
 
-    public Task<string?> GetDeletedItemsPathAsync(CancellationToken ct) => Task.FromResult<string?>("Deleted Items");
+    public Task<string?> GetDeletedItemsPathAsync(CancellationToken ct) => Task.FromResult(box.DeletedItemsPath);
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

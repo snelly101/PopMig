@@ -72,6 +72,30 @@ public class ScanAndScheduleTests
         Assert.Equal(0, rig.Engine.Status().PendingRescans);
     }
 
+    [Fact]
+    public async Task Scan_stopped_part_way_keeps_its_request_so_the_folder_is_listed_again()
+    {
+        var (rig, src, dst) = Rigs.Single();
+        await using var _ = rig;
+        src.Deliver("Inbox", Mime.Build("one"));
+        await rig.SyncAsync();
+        src.Deliver("Inbox", Mime.Build("arrived before the stop"), notify: true);
+        Assert.Equal(1, rig.Engine.Status().PendingRescans);
+
+        src.HoldNextListing();                                   // the listing is in progress when the agent is stopped
+        using var cts = new CancellationTokenSource();
+        var cycle = rig.Engine.AccountCycleAsync(rig.Store.SourceAccounts().Single(), false, cts.Token);
+        await src.ListingHeld.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cycle);
+
+        Assert.Equal(1, rig.Engine.Status().PendingRescans);     // the request was not lost with the interrupted scan
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM scan WHERE error='interrupted'"));
+        await rig.RestartAsync();
+        await rig.Engine.RunUntilIdleAsync(forceScan: false, default);
+        Assert.Equal(["arrived before the stop", "one"], dst.Subjects("INBOX"));
+    }
+
     // ---- what disappearance may and may not mean ----------------------------------------------------------------
 
     [Fact]
@@ -376,6 +400,7 @@ public class ScanAndScheduleTests
         await rig.SyncAsync();
         Assert.Equal(rig.Time.GetUtcNow(), rig.Store.MappingSnapshot(mapping.Id));    // the snapshot was closed when the folder had been inventoried
         Assert.Equal(rig.Time.GetUtcNow(), rig.Store.MappingCompleted(mapping.Id));   // and completed when everything in it had a copy
+        Assert.Equal("Full history (snapshot taken 2026-03-02 09:00 UTC; later arrivals are not migrated)", rig.Engine.Status().Mappings.Single().Scope);
         Assert.Equal("Ready", (await rig.Engine.CutoverCheckAsync(VerifyLevel.Standard, default)).Readiness);
 
         rig.Time.Advance(TimeSpan.FromHours(1));

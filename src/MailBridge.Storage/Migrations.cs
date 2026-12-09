@@ -253,6 +253,9 @@ public static class Migrations
         ALTER TABLE operation ADD COLUMN mapping_priority INTEGER NOT NULL DEFAULT 0;
         UPDATE operation SET account_id = (
             SELECT f.account_id FROM tracked_item i JOIN source_folder f ON f.id = i.folder_id WHERE i.id = operation.tracked_item_id);
+        -- Uploads a person cancelled or dismissed (the reasons are Store.CancelledByEngineer and Store.KeptByEngineer):
+        -- the few rows the engine looks at on every pass to record their source occurrences as declined.
+        CREATE INDEX ix_operation_declined ON operation(set_id) WHERE kind = 0 AND state = 7 AND reason IN ('cancelled by the engineer', 'engineer decision: destination left as it is');
         CREATE INDEX ix_operation_item ON operation(tracked_item_id, kind, id);
         CREATE INDEX ix_operation_set ON operation(set_id, kind, state);
         -- The order in which ready work is taken, per mailbox, lane and source account: highest mapping priority,

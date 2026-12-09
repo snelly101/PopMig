@@ -93,7 +93,7 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
                         SourceAccount = accounts.GetValueOrDefault(folder.AccountId)?.Name ?? folder.AccountId, SourcePath = folder.Path,
                         TargetMailbox = target == null ? "" : mailboxes.GetValueOrDefault(target.TargetMailboxId)?.MailboxAddress ?? target.TargetMailboxId,
                         TargetPath = target?.TargetPath ?? "(no longer mapped)", Policy = set.Policy.ToString(),
-                        Scope = target == null ? "" : MappingEngine.DescribeScope(target.Mapping),
+                        Scope = target == null ? "" : ctx.ScopeText(target.Mapping),
                         LastCompleteScan = folder.LastCompleteStarted,
                         ScanCurrent = target == null || (folder.LastCompleteStarted != null && (ctx.Now - folder.LastCompleteStarted.Value <= staleAfter || Snapshot(target.Mapping))),
                     };
@@ -102,6 +102,7 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
 
                     var items = Db.Query($"SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND folder_id=?", Store.MapItem, set.Id, folder.Id);
                     var deepLeft = deepSampleLimit;
+                    var staleOnTheirWay = 0;   // stale copies with a move already queued or running
                     foreach (var item in items)
                     {
                         var b = Store.BindingForItem(item.Id);
@@ -163,17 +164,23 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
                         if (!confirmed) { v.Unverified++; continue; }
                         if (b.Ownership == Ownership.Created) v.Migrated++; else v.MatchedExisting++;
                         v.Bytes += b.Size ?? item.Size;
-                        if (target != null && (b.MailboxId != target.TargetMailboxId || !PathUtil.Equal(b.Path, target.TargetPath))) v.StaleLocation++;
+                        if (target != null && (b.MailboxId != target.TargetMailboxId || !PathUtil.Equal(b.Path, target.TargetPath)))
+                        {
+                            v.StaleLocation++;
+                            if (Db.Scalar<long>("SELECT COUNT(*) FROM operation WHERE tracked_item_id=? AND kind=? AND state IN (0,1,2,4)", item.Id, OperationKind.Move) > 0) staleOnTheirWay++;
+                        }
                     }
                     if (v.Missing > 0) v.Discrepancies.Add($"{v.Missing} in-scope message(s) have no destination copy and nothing queued.");
                     var staleScope = $"{set.Id}:{folder.Id}";
                     if (v.StaleLocation > 0)
-                    {
                         v.Discrepancies.Add($"{v.StaleLocation} destination copy/copies are in a folder other than the one currently mapped (mapping edited, or move pending/blocked).");
+                    // The notice is for copies that will stay where they are unless someone acts. Copies whose move
+                    // is queued or running are on their way: unclean at this moment, but nothing to acknowledge.
+                    var staleToStay = v.StaleLocation - staleOnTheirWay;
+                    if (staleToStay > 0)
                         Store.RaiseIssue(IssueSeverity.Warning, "stale-location", staleScope,
-                            $"{v.StaleLocation} migrated message(s) from '{v.SourcePath}' are in a destination folder other than '{v.TargetPath}', the folder now mapped. The mapping was edited after they were copied, a move is still waiting, or the copy is one MailBridge may not move.",
-                            "MailBridge does not reorganise existing copies because a mapping changed. Let waiting moves complete, or move the messages yourself; acknowledge this notice if the copies are to stay where they are.");
-                    }
+                            $"{staleToStay} migrated message(s) from '{v.SourcePath}' are in a destination folder other than '{v.TargetPath}', the folder now mapped, and no move is under way for them. The mapping was edited after they were copied, a move was blocked, cancelled or rejected, or the copy is one MailBridge may not move.",
+                            "MailBridge does not reorganise existing copies because a mapping changed. Release a blocked move with Retry once its cause is fixed, or move the messages yourself; acknowledge this notice if the copies are to stay where they are.");
                     else Store.ResolveIssues("stale-location", staleScope);
                     if (v.DestinationChanged > 0) v.Discrepancies.Add($"{v.DestinationChanged} destination copy/copies were moved or removed in Microsoft 365 by someone else.");
                     results.Add(v);

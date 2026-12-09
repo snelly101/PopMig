@@ -300,6 +300,40 @@ public class PlanningAndQueueTests
     }
 
     [Fact]
+    public async Task Approved_soft_deletion_blocked_for_want_of_a_deleted_items_folder_is_released_by_retry_while_a_pending_batch_is_not()
+    {
+        var (rig, src, dst) = Rigs.Abc(ReplicationPolicy.FullMirror, s => s with { Switches = s.Switches with { DeletionHandling = true }, SoftDeleteGraceHours = 24, BulkChangeThreshold = 2 });
+        await using var _ = rig;
+        var gone = src.Deliver("Inbox", Mime.Build("deleted at the source"));
+        var filed = Enumerable.Range(0, 3).Select(i => src.Deliver("Inbox", Mime.Build($"filed {i}"))).ToList();
+        await rig.SyncAsync();
+        src.Delete("Inbox", gone);
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        rig.Time.Advance(TimeSpan.FromHours(25));
+        await rig.SyncAsync();
+        var softDelete = rig.Count("SELECT id FROM approval WHERE kind='soft-delete' AND status='pending'");
+
+        dst.DeletedItemsPath = null;                             // the server does not say which folder is Deleted Items
+        rig.Engine.Correlation.DecideApproval(softDelete, true, "engineer", "customer confirmed");
+        await rig.SyncAsync();
+        Assert.Equal(1, rig.Ops(OperationKind.SoftDelete, OperationState.Blocked));
+        Assert.Equal(0, dst.Count("Deleted Items"));
+
+        foreach (var i in filed) src.Move("Inbox", i, "A");      // meanwhile a bulk move waits for its own approval
+        await rig.SyncAsync();
+        Assert.Equal(3, rig.Ops(OperationKind.Move, OperationState.Blocked));
+
+        dst.DeletedItemsPath = "Deleted Items";
+        Assert.Equal(1, rig.Engine.Retry("engineer"));           // the approved deletion only; the pending batch stays the engineer's call
+        await rig.SyncAsync();
+        Assert.Equal(["deleted at the source"], dst.Subjects("Deleted Items"));
+        Assert.Equal(3, rig.Ops(OperationKind.Move, OperationState.Blocked));
+        Assert.Equal(3, dst.Count("INBOX"));
+        Assert.Equal(1, dst.MoveCalls);
+    }
+
+    [Fact]
     public async Task Retry_does_not_release_operations_that_wait_for_a_decision()
     {
         var (rig, src, dst) = Rigs.Single(map: m => m with { Duplicates = DuplicatePolicy.ReviewUncertain });

@@ -228,9 +228,9 @@ Enforced by unique indexes, so they hold even after a crash or a programming err
 
 Indexes that exist for speed, not for rules: `ix_operation_turn (mailbox_id, state, lane, account_id,
 mapping_priority DESC, priority)` lets the next operation be read in the order it is wanted without
-sorting the queue; `ix_operation_item`, `ix_operation_set`; `ix_item_move_pending` and
-`ix_item_upload_wanted` (partial) make the per-pass derivation of pending work proportional to the work
-that is pending.
+sorting the queue; `ix_operation_item`, `ix_operation_set`; `ix_item_move_pending`,
+`ix_item_upload_wanted` and `ix_operation_declined` (partial) make the per-pass derivation of pending
+work proportional to the work that is pending.
 
 Rules kept by the code rather than the schema:
 

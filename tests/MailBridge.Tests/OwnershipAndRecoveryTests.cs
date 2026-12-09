@@ -280,6 +280,27 @@ public class OwnershipAndRecoveryTests
         Assert.Equal("ReadyWithAcknowledgedExceptions", (await rig.Engine.CutoverCheckAsync(VerifyLevel.Standard, default)).Readiness);
     }
 
+    [Fact]
+    public async Task Copy_whose_move_is_queued_is_unclean_for_the_moment_but_raises_no_notice_to_acknowledge()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("on its way"));
+        await rig.SyncAsync();
+        src.Move("Inbox", m, "A");
+        await rig.ScanAndCorrelateAsync();                       // the move is recognised and queued, not yet carried out
+        Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Planned));
+
+        var during = await rig.Engine.VerifyAsync(VerifyLevel.Standard, default);
+        Assert.Equal(1, during.Folders.Sum(f => f.StaleLocation));
+        Assert.False(during.Clean);                              // the copy is not where the source is yet
+        Assert.Equal(0, rig.OpenIssues("stale-location"));       // but it is on its way: nothing for a person to decide
+
+        await rig.SyncAsync();
+        Assert.Equal(["on its way"], dst.Subjects("A"));
+        Assert.True((await rig.Engine.VerifyAsync(VerifyLevel.Standard, default)).Clean);
+    }
+
     [Theory]
     [InlineData(Fault.HangAfter)]    // the server moved it; the answer never arrived
     [InlineData(Fault.HangBefore)]   // journalled, but the command was never sent

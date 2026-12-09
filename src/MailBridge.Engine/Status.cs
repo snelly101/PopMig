@@ -128,7 +128,7 @@ public sealed class StatusBuilder(EngineContext ctx)
             }
             pending = Math.Max(0, inScope - done - failed);
             mappings.Add(new MappingProgress(m.Id, set.Id, set.Name, accName.GetValueOrDefault(m.SourceAccountId, m.SourceAccountId), ctx.Mapping.RootPath(m),
-                mbName.GetValueOrDefault(m.TargetMailboxId, m.TargetMailboxId), m.TargetPath, Core.Mappings.MappingEngine.DescribeScope(m), set.Policy.ToString(),
+                mbName.GetValueOrDefault(m.TargetMailboxId, m.TargetMailboxId), m.TargetPath, ctx.ScopeText(m), set.Policy.ToString(),
                 m.Paused || set.Paused, inScope, done, pending, failed, excluded, bytes));
         }
 

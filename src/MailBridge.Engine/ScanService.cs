@@ -265,7 +265,14 @@ public sealed class ScanService(EngineContext ctx)
                 }
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
+        {
+            // Stopped part-way (shutdown): the request for this scan stands. Pages already committed are kept.
+            db.Exec("UPDATE scan SET finished=?, error='interrupted' WHERE id=?", ctx.Now, gen);
+            db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folder.Id);
+            throw;
+        }
+        catch (Exception ex)
         {
             db.Exec("UPDATE scan SET finished=?, error=? WHERE id=?", ctx.Now, Describe(ex), gen);
             db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folder.Id);

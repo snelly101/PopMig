@@ -363,7 +363,7 @@ public sealed class CorrelationService(EngineContext ctx)
         {
             approval = Db.Scalar<long?>("SELECT MAX(id) FROM approval WHERE kind='bulk-move' AND set_id=? AND status='pending'", set.Id)
                 ?? Db.Insert("INSERT INTO approval(kind,set_id,created,summary,items) VALUES('bulk-move',?,?,'',0)", set.Id, Store.Now);
-            Db.Exec("UPDATE operation SET state=?, approval_id=?, updated=?, reason='bulk move awaiting approval' WHERE set_id=? AND kind=? AND approval_id IS NULL AND state IN (0,4) AND created>=?",
+            Db.Exec("UPDATE operation SET state=?, approval_id=?, updated=?, reason='bulk move awaiting approval', error_class=NULL, error=NULL WHERE set_id=? AND kind=? AND approval_id IS NULL AND state IN (0,4) AND created>=?",
                 OperationState.Blocked, approval, Store.Now, set.Id, OperationKind.Move, windowStart);
         }
         var queued = 0;
@@ -419,12 +419,15 @@ public sealed class CorrelationService(EngineContext ctx)
     /// </summary>
     private void DeclineCancelledUploads(ReplicationSet set)
     {
-        var cancelled = Db.Query("""
-            SELECT o.tracked_item_id, o.reason FROM operation o JOIN tracked_item i ON i.id=o.tracked_item_id AND i.state=0 AND i.disposition=0
-            WHERE o.set_id=? AND o.kind=0 AND o.state=7 AND o.reason IN (?,?)
+        // The reasons are written into the statement, as they are in the index made for exactly these rows: the
+        // look costs as much as there are uploads cancelled by a person, not as much as there are operations.
+        var cancelled = Db.Query($"""
+            SELECT o.tracked_item_id, o.reason FROM operation o INDEXED BY ix_operation_declined
+            JOIN tracked_item i ON i.id=o.tracked_item_id AND i.state=0 AND i.disposition=0
+            WHERE o.set_id=? AND o.kind=0 AND o.state=7 AND o.reason IN ('{Store.CancelledByEngineer}', '{Store.KeptByEngineer}')
               AND NOT EXISTS (SELECT 1 FROM operation n WHERE n.tracked_item_id=o.tracked_item_id AND n.kind=0 AND n.id>o.id)
               AND NOT EXISTS (SELECT 1 FROM binding b WHERE b.tracked_item_id=o.tracked_item_id)
-            """, r => (ItemId: r.L(0), Reason: r.S(1)), set.Id, Store.CancelledByEngineer, Store.KeptByEngineer);
+            """, r => (ItemId: r.L(0), Reason: r.S(1)), set.Id);
         foreach (var c in cancelled) Decline(c.ItemId, c.Reason);
     }
 

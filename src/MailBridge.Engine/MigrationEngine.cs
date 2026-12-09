@@ -173,12 +173,14 @@ public sealed class MigrationEngine : IAsyncDisposable
             // Before every turn the notifications are looked at again, so one that arrives while another folder is
             // being read is served next instead of after the whole inventory. Between two ordinary turns at most one
             // folder that already had its turn is read again, so notifications cannot starve the remaining folders.
-            var waiting = Store.Folders(account.Id).Where(f => f.Present && f.Selectable)
+            var waiting = Store.Folders(account.Id).Where(f => f.Present && f.Selectable && Context.TargetsFor(f).Count > 0)
                 .OrderByDescending(f => f.Hint).ThenBy(f => f.LastScanStarted ?? DateTimeOffset.MinValue).Select(f => f.Id).ToList();
+            var inScope = waiting.ToHashSet();               // folders no mapping covers are of no interest, notified or not
             var served = new HashSet<long>();
             var nothingDue = new Dictionary<long, bool>();   // looked at in this cycle and found to have nothing due; the value says whether it was notified then
             var extraTurn = false;
-            List<long> Notified() => Store.Db.Query("SELECT id FROM source_folder WHERE account_id=? AND hint=1 AND present=1 AND selectable=1 ORDER BY IFNULL(last_scan_started,0), id", r => r.L(0), account.Id);
+            List<long> Notified() => Store.Db.Query("SELECT id FROM source_folder WHERE account_id=? AND hint=1 AND present=1 AND selectable=1 ORDER BY IFNULL(last_scan_started,0), id", r => r.L(0), account.Id)
+                .Where(inScope.Contains).ToList();
             bool Settled(long id) => nothingDue.TryGetValue(id, out var wasNotified) && wasNotified;
 
             while (true)
