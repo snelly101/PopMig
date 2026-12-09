@@ -296,6 +296,40 @@ public class PreflightTests
     }
 
     [Fact]
+    public async Task A_reader_that_cannot_read_categories_is_announced_as_a_capability_warning()
+    {
+        using var sb = new PstSandbox();
+        var f = SampleStore.Build();
+        var categorised = SampleStore.SentMessage(0x200044).With(PstTag.Body, "x");
+        categorised.Categories = ["Kunden", "Wichtig"];
+        f.Folder(SampleStore.Sent).Add(categorised);
+
+        // A reader that resolves the named property: categories travel as the Keywords header, nothing to warn about.
+        await using (var able = Connector(sb, f))
+        {
+            Assert.DoesNotContain(able.Capabilities.Warnings, w => w.Contains("categories", StringComparison.OrdinalIgnoreCase));
+            using var fetched = await able.FetchMimeAsync("8082", "200044", default);
+            Assert.Equal("Kunden, Wichtig", MimeKit.MimeMessage.Load(fetched!.Mime).Headers["Keywords"]);
+        }
+
+        // A reader that cannot (the shipped XstReader adapter): the engineer is told before the migration starts,
+        // because afterwards nobody can tell which messages had categories.
+        f.ReadsCategories = false;
+        categorised.Categories = null;
+        await using (var unable = Connector(sb, f))
+        {
+            Assert.Contains(PstSourceConnector.CategoriesNotCarriedWarning, unable.Capabilities.Warnings);
+            Assert.Contains("categories are not carried over", PstSourceConnector.CategoriesNotCarriedWarning);
+            using var fetched = await unable.FetchMimeAsync("8082", "200044", default);
+            Assert.False(MimeKit.MimeMessage.Load(fetched!.Mime).Headers.Contains("Keywords"));
+        }
+
+        Assert.False(new XstReaderFactory().ReadsCategories);
+        await using var shipped = new PstSourceConnector(sb.PstPath, sb.TempDir);
+        Assert.Contains(PstSourceConnector.CategoriesNotCarriedWarning, shipped.Capabilities.Warnings);
+    }
+
+    [Fact]
     public async Task Capabilities_describe_a_static_snapshot_and_hints_are_never_raised()
     {
         using var sb = new PstSandbox();

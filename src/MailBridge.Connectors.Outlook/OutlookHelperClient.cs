@@ -186,10 +186,22 @@ public sealed class OutlookHelperClient : IAsyncDisposable
         return merged;
     }
 
-    /// <summary>Returns null when the item is no longer at that location.</summary>
+    /// <summary>
+    /// Returns null when the item is no longer at that location. If the caller stops waiting (time limit or
+    /// cancellation) the helper may still finish the conversion and write <see cref="FetchMimeArgs.OutFile"/>
+    /// afterwards; that file is then removed as soon as the helper answers, or when the helper is stopped.
+    /// </summary>
     public async Task<FetchMimeResult?> FetchMimeAsync(FetchMimeArgs args, CancellationToken ct)
     {
-        try { return await RequestAsync<FetchMimeResult>(Ops.FetchMime, args, _options.FetchTimeout, ct).ConfigureAwait(false); }
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ct.ThrowIfCancellationRequested();
+            var connection = await EnsureConnectionAsync(ct).ConfigureAwait(false);
+            var outFile = args.OutFile;
+            var parts = await SendAsync(connection, Ops.FetchMime, args, _options.FetchTimeout, ct, () => OutlookTempFiles.DeleteSoon(outFile)).ConfigureAwait(false);
+            return OutlookProtocol.FromElement<FetchMimeResult>(parts.Count > 0 ? parts[^1] : null) ?? new FetchMimeResult();
+        }
         catch (OutlookHelperException ex) when (ex.Code == ErrorCodes.ItemNotFound) { return null; }
     }
 
@@ -302,6 +314,9 @@ public sealed class OutlookHelperClient : IAsyncDisposable
                 pending.Completion.TrySetException(new ProviderUnavailableException($"The Outlook helper stopped ({reason}) before answering '{pending.Op}'."));
         try { connection.Process.Kill(); } catch { /* by contract Kill does not throw; be defensive */ }
         try { connection.Process.Dispose(); } catch { }
+        // Whatever the helper was still producing for requests nobody waits for any more is rubbish now.
+        foreach (var id in connection.Abandoned.Keys.ToArray())
+            if (connection.Abandoned.TryRemove(id, out var cleanUp)) RunCleanUp(cleanUp);
         Interlocked.CompareExchange(ref _connection, null, connection);
         if (notify && !_disposed)
         {
@@ -359,29 +374,54 @@ public sealed class OutlookHelperClient : IAsyncDisposable
             if (connection.Pending.TryGetValue(id, out var open)) open.AddPart(line.Result);
             return;
         }
-        if (!connection.Pending.TryRemove(id, out var pending)) return; // answered after its timeout or cancellation: discard
+        if (!connection.Pending.TryRemove(id, out var pending))
+        {
+            // Answered after its time limit or cancellation: nobody is waiting. Discard the answer, and remove
+            // anything the request left on disk in the meantime.
+            if (connection.Abandoned.TryRemove(id, out var cleanUp)) RunCleanUp(cleanUp);
+            return;
+        }
         if (line.Ok == true) pending.Complete(line.Result);
         else pending.Completion.TrySetException(MapError(line.Error?.Code ?? ErrorCodes.Internal, line.Error?.Message ?? "The Outlook helper reported an error without details."));
     }
 
-    private async Task<IReadOnlyList<JsonElement?>> SendAsync(Connection connection, string op, object? args, TimeSpan timeout, CancellationToken ct)
+    /// <param name="whenAbandoned">
+    /// Run once if the caller stops waiting for this request (time limit or cancellation) and the helper answers it
+    /// later after all, or is stopped: the place to remove what the request may have left on disk.
+    /// </param>
+    private async Task<IReadOnlyList<JsonElement?>> SendAsync(Connection connection, string op, object? args, TimeSpan timeout, CancellationToken ct, Action? whenAbandoned = null)
     {
         var id = Interlocked.Increment(ref _nextId);
         var pending = new Pending(op);
         connection.Pending[id] = pending;
 
+        // Stops waiting for the answer. The clean-up is registered before the request is given up, so an answer that
+        // arrives at this very moment finds either the waiting request or the clean-up, never neither.
+        bool Abandon(out Pending? abandoned)
+        {
+            if (whenAbandoned != null) connection.Abandoned[id] = whenAbandoned;
+            if (connection.Pending.TryRemove(id, out abandoned))
+            {
+                // The helper may have died in between and will never answer: its clean-up has to run now.
+                if (connection.Dead && connection.Abandoned.TryRemove(id, out var orphan)) RunCleanUp(orphan);
+                return true;
+            }
+            connection.Abandoned.TryRemove(id, out _); // it was answered (or failed) in the ordinary way after all
+            return false;
+        }
+
         void OnTimeout(object? _)
         {
-            if (!connection.Pending.TryRemove(id, out var p)) return;
-            p.Completion.TrySetException(new ProviderUnavailableException(
-                $"The Outlook helper did not answer '{op}' within {timeout.TotalSeconds:F0} s. Outlook may be busy or showing a dialogue.", new TimeoutException()));
+            if (!Abandon(out var p)) return;
+            p!.Completion.TrySetException(new ProviderUnavailableException(
+                $"The Outlook helper did not answer '{op}' within {Describe(timeout)}. Outlook may be busy or showing a dialogue.", new TimeoutException()));
             if (Interlocked.Increment(ref _consecutiveTimeouts) >= _options.TimeoutsBeforeRestart)
                 Retire(connection, "it stopped answering and was replaced", countAsCrash: true, notify: true);
         }
 
         using var timer = _options.Time.CreateTimer(OnTimeout, null, timeout, Timeout.InfiniteTimeSpan);
         pending.Touch = () => { try { timer.Change(timeout, Timeout.InfiniteTimeSpan); } catch (ObjectDisposedException) { } };
-        using var registration = ct.Register(() => { if (connection.Pending.TryRemove(id, out var p)) p.Completion.TrySetCanceled(ct); });
+        using var registration = ct.Register(() => { if (Abandon(out var p)) p!.Completion.TrySetCanceled(ct); });
 
         // Registered before the liveness check, so a helper that dies at any point from here on fails this request.
         if (connection.Dead)
@@ -415,6 +455,20 @@ public sealed class OutlookHelperClient : IAsyncDisposable
         }
 
         return await pending.Completion.Task.ConfigureAwait(false);
+    }
+
+    /// <summary>A time limit in words a person can check against the settings: "400 ms", "2.5 s", "90 s".</summary>
+    public static string Describe(TimeSpan limit)
+    {
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        if (limit < TimeSpan.FromSeconds(1)) return string.Create(culture, $"{Math.Max(0, limit.TotalMilliseconds):0} ms");
+        return string.Create(culture, $"{limit.TotalSeconds:0.#} s");
+    }
+
+    private void RunCleanUp(Action cleanUp)
+    {
+        try { cleanUp(); }
+        catch (Exception ex) { _options.Log?.Invoke($"Removing the output of an abandoned request failed: {ex.GetType().Name}."); }
     }
 
     private static async Task WriteAsync(Stream stream, byte[] bytes)
@@ -485,6 +539,8 @@ public sealed class OutlookHelperClient : IAsyncDisposable
         public IHelperProcess Process { get; } = process;
         public DateTimeOffset Started { get; } = started;
         public ConcurrentDictionary<long, Pending> Pending { get; } = new();
+        /// <summary>Requests the caller gave up on, with what must be tidied if the helper still answers them.</summary>
+        public ConcurrentDictionary<long, Action> Abandoned { get; } = new();
         public SemaphoreSlim WriteLock { get; } = new(1, 1);
         public Task? Reader { get; set; }
         public bool Dead => Volatile.Read(ref _dead) != 0;

@@ -59,6 +59,21 @@ public sealed record OutlookInstallation
 }
 
 /// <summary>
+/// The MAPI profiles that exist for the current Windows user, as far as the registry shows them. Outlook itself
+/// only ever reports the profile it is running with, so this is the one way to tell the engineer that others exist.
+/// </summary>
+public sealed record OutlookProfileList
+{
+    public IReadOnlyList<string> Names { get; init; } = [];
+    /// <summary>The profile the registry marks as default, when it marks one.</summary>
+    public string? DefaultProfile { get; init; }
+    /// <summary>The key the names were read from, for the diagnostics page.</summary>
+    public string? Source { get; init; }
+    /// <summary>Why <see cref="Names"/> is empty, when it is.</summary>
+    public string? Problem { get; init; }
+}
+
+/// <summary>
 /// Detection of the Outlook installation. All probes are read-only. Nothing here starts Outlook.
 ///
 /// Registry values read (ALL NEED LIVE VALIDATION on real Outlook x86 and x64 installations, MSI and Click-to-Run;
@@ -86,6 +101,55 @@ public static class OutlookEnvironment
 
     /// <summary>Detects the installation on this computer. On anything but Windows the answer is "nothing installed".</summary>
     public static OutlookInstallation Detect() => OperatingSystem.IsWindows() ? Detect(new WindowsProbe()) : new OutlookInstallation();
+
+    private const string LegacyProfilesKey = @"Software\Microsoft\Windows NT\CurrentVersion\Windows Messaging Subsystem\Profiles";
+    private static readonly string[] ProfileOfficeVersions = ["16.0", "15.0"];
+
+    /// <summary>The Outlook profiles of the current user. On anything but Windows there are none.</summary>
+    public static OutlookProfileList ListProfiles() =>
+        OperatingSystem.IsWindows() ? ListProfiles(new WindowsProbe()) : new OutlookProfileList { Problem = "this is not a Windows computer" };
+
+    /// <summary>
+    /// Reads the profile names from the registry; nothing is written and nothing is opened in Outlook. Keys read
+    /// (NEED LIVE VALIDATION on Outlook x86 and x64, Click-to-Run and MSI; see docs/compatibility.md §7.5):
+    ///   HKCU\Software\Microsoft\Office\{16.0,15.0}\Outlook\Profiles            one subkey per profile (Outlook 2013 and later)
+    ///   HKCU\Software\Microsoft\Office\{16.0,15.0}\Outlook      DefaultProfile     name of the default profile
+    ///   HKCU\Software\Microsoft\Windows NT\CurrentVersion\Windows Messaging Subsystem\Profiles   the same, Outlook 2010 and earlier
+    /// The first location that holds any profile is used. HKCU\Software is not redirected between the 32-bit and the
+    /// 64-bit registry view, so one read serves both Outlook bitnesses. If nothing can be read the result is empty
+    /// with a reason, and the caller shows the running profile only.
+    /// </summary>
+    public static OutlookProfileList ListProfiles(IOutlookProbe probe)
+    {
+        try
+        {
+            foreach (var version in ProfileOfficeVersions)
+            {
+                var outlook = $@"Software\Microsoft\Office\{version}\Outlook";
+                var names = probe.RegistrySubKeys(ProbeHive.CurrentUser, false, outlook + @"\Profiles");
+                if (names.Count == 0) continue;
+                return new OutlookProfileList
+                {
+                    Names = [.. names.Where(n => !string.IsNullOrWhiteSpace(n)).OrderBy(n => n, StringComparer.OrdinalIgnoreCase)],
+                    DefaultProfile = Unquote(probe.RegistryValue(ProbeHive.CurrentUser, false, outlook, "DefaultProfile")),
+                    Source = @"HKCU\" + outlook + @"\Profiles",
+                };
+            }
+            var legacy = probe.RegistrySubKeys(ProbeHive.CurrentUser, false, LegacyProfilesKey);
+            if (legacy.Count > 0)
+                return new OutlookProfileList
+                {
+                    Names = [.. legacy.Where(n => !string.IsNullOrWhiteSpace(n)).OrderBy(n => n, StringComparer.OrdinalIgnoreCase)],
+                    DefaultProfile = Unquote(probe.RegistryValue(ProbeHive.CurrentUser, false, LegacyProfilesKey, "DefaultProfile")),
+                    Source = @"HKCU\" + LegacyProfilesKey,
+                };
+            return new OutlookProfileList { Problem = "no Outlook profile was found in the registry of this user" };
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException or InvalidOperationException)
+        {
+            return new OutlookProfileList { Problem = $"the registry could not be read: {ex.Message}" };
+        }
+    }
 
     public static OutlookInstallation Detect(IOutlookProbe probe)
     {

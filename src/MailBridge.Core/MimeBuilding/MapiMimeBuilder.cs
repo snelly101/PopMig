@@ -71,9 +71,26 @@ public static class MapiMimeBuilder
 
     public static MimeMessage Build(MapiMessageData data, List<string> notes) => Build(data, notes, 0);
 
+    /// <summary>A built message that also closes the source streams its content is read from, when it is disposed.</summary>
+    private sealed class BuiltMessage : MimeMessage
+    {
+        private readonly List<Stream> _sources = [];
+
+        public void Own(Stream source) => _sources.Add(source);
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (!disposing) return;
+            foreach (var source in _sources)
+                try { source.Dispose(); } catch (IOException) { /* a temporary file that is already gone */ }
+            _sources.Clear();
+        }
+    }
+
     private static MimeMessage Build(MapiMessageData data, List<string> notes, int depth)
     {
-        var message = new MimeMessage();
+        var message = new BuiltMessage();
         message.Headers.Clear();
         var usedTransportHeaders = false;
 
@@ -119,14 +136,105 @@ public static class MapiMimeBuilder
         if (data.Categories.Count > 0 && !message.Headers.Contains("Keywords"))
             message.Headers.Add("Keywords", string.Join(", ", data.Categories));
 
-        if (data.BodyDerivedFromRtf) notes.Add("The body existed only as Outlook rich text (RTF) and was converted; formatting may differ.");
-        if (!data.MessageClass.StartsWith("IPM.Note", StringComparison.OrdinalIgnoreCase))
+        var isMail = data.MessageClass.StartsWith("IPM.Note", StringComparison.OrdinalIgnoreCase);
+        if (!isMail)
             notes.Add($"Item class '{data.MessageClass}' is not an ordinary e-mail; it was migrated as a message and item-specific fields may be lost.");
-        else if (data.MessageClass.Contains("SMIME", StringComparison.OrdinalIgnoreCase))
-            notes.Add("Signed or encrypted (S/MIME) message rebuilt from properties: the original signature/encryption wrapper could not be preserved byte-for-byte.");
 
-        message.Body = BuildBody(data, notes, depth);
+        // A signed or encrypted message is stored as one attachment that holds the protected content exactly as it
+        // travelled. When the item has that shape, the attachment IS the body: it is passed on untouched.
+        MimeEntity? protectedBody = null;
+        if (isMail && data.MessageClass.Contains("SMIME", StringComparison.OrdinalIgnoreCase))
+        {
+            protectedBody = SmimeBody(data, message);
+            if (protectedBody == null)
+                notes.Add("Signed or encrypted (S/MIME) message rebuilt from properties: the original signature/encryption wrapper could not be preserved byte-for-byte.");
+        }
+        if (protectedBody == null && data.BodyDerivedFromRtf)
+            notes.Add("The body existed only as Outlook rich text (RTF) and was converted; formatting may differ.");
+
+        message.Body = protectedBody ?? BuildBody(data, notes, depth);
         return message;
+    }
+
+    /// <summary>
+    /// The body of an S/MIME item, taken from its single attachment ([MS-OXOSMIME] 2.1.3):
+    ///   * clear-signed: the attachment is labelled multipart/signed and holds the whole multipart/signed entity,
+    ///     Content-Type header included. It is parsed only to find its parts; every byte is written out as stored.
+    ///   * opaque-signed or encrypted: the attachment is labelled application/pkcs7-mime (or x-pkcs7-mime, or
+    ///     application/octet-stream with a .p7m name) and holds the CMS object. It becomes the one and only body part.
+    /// Nothing is decrypted or verified. Returns null when the item does not have that shape; it is then rebuilt like
+    /// ordinary mail and reported.
+    /// </summary>
+    private static MimeEntity? SmimeBody(MapiMessageData data, BuiltMessage owner)
+    {
+        if (data.Attachments is not [{ Open: not null, EmbeddedMessage: null, Unreadable: null } only]) return null;
+        if (!ContentType.TryParse(only.MimeType ?? "", out var declared)) return null;
+        var name = string.IsNullOrWhiteSpace(only.FileName) ? "smime.p7m" : only.FileName;
+        var clearSigned = declared.IsMimeType("multipart", "signed");
+        var opaque = declared.IsMimeType("application", "pkcs7-mime") || declared.IsMimeType("application", "x-pkcs7-mime")
+                     || (declared.IsMimeType("application", "octet-stream") && name.EndsWith(".p7m", StringComparison.OrdinalIgnoreCase));
+        if (!clearSigned && !opaque) return null;
+
+        // The stream may only be opened once. Whatever happens below, the same stream is what any later use gets.
+        var stream = only.Open!();
+        only.Open = () => stream;
+        if (!stream.CanSeek) return null;
+
+        if (clearSigned)
+        {
+            MimeEntity? entity = null;
+            try
+            {
+                // Content stays in the source stream, so a signed message with large attachments is not held in memory.
+                entity = MimeEntity.Load(stream, MimeContentStorage.Source);
+                if (entity is Multipart { Count: >= 2 } && entity.ContentType.IsMimeType("multipart", "signed"))
+                {
+                    owner.Own(stream);
+                    return entity;
+                }
+            }
+            catch (FormatException) { /* not a MIME entity after all */ }
+            entity?.Dispose();
+            stream.Position = 0;
+            return null;
+        }
+
+        var type = new ContentType(declared.MediaType, declared.MediaSubtype);
+        foreach (var parameter in declared.Parameters) type.Parameters.Add(parameter.Name, parameter.Value);
+        // The parameter is optional (RFC 8551 §3.2). It is only added for a ".p7m" object, where the two values below
+        // are the only ones the content type can mean; a certificate-only ".p7c" is SignedData as well and is left alone.
+        if (!type.IsMimeType("application", "octet-stream") && !type.Parameters.Contains("smime-type")
+            && name.EndsWith(".p7m", StringComparison.OrdinalIgnoreCase) && CmsKind(stream) is { } kind)
+            type.Parameters.Add("smime-type", kind);
+        return new MimePart(type)
+        {
+            Content = new MimeContent(stream),
+            ContentTransferEncoding = ContentEncoding.Base64,
+            ContentDisposition = new ContentDisposition(ContentDisposition.Attachment) { FileName = name },
+            FileName = name,
+        };
+    }
+
+    /// <summary>
+    /// The smime-type of a CMS object (RFC 8551 §3.2.2), read from the object identifier at the start of its
+    /// ContentInfo (RFC 5652): id-signedData 1.2.840.113549.1.7.2 or id-envelopedData 1.2.840.113549.1.7.3.
+    /// Null for anything else; the parameter is optional and is never guessed.
+    /// </summary>
+    private static string? CmsKind(Stream stream)
+    {
+        Span<byte> head = stackalloc byte[24];
+        var n = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
+        stream.Position = 0;
+        ReadOnlySpan<byte> pkcs7 = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07];
+        var at = head[..n].IndexOf(pkcs7);
+        // The identifier follows the outer SEQUENCE header directly (two to six bytes, depending on the length form).
+        if (at is < 2 or > 6 || at + pkcs7.Length >= n || head[0] != 0x30) return null;
+        return head[at + pkcs7.Length] switch
+        {
+            0x02 => "signed-data",
+            0x03 => "enveloped-data",
+            _ => null,
+        };
     }
 
     private static MimeEntity BuildBody(MapiMessageData data, List<string> notes, int depth)
@@ -183,6 +291,14 @@ public static class MapiMimeBuilder
 
         var type = ContentType.TryParse(a.MimeType ?? "", out var parsed) ? parsed : new ContentType("application", "octet-stream");
         if (a.MimeType == null && MimeTypes.GetMimeType(name) is { } guessed && ContentType.TryParse(guessed, out var g)) type = g;
+        if (type.IsMimeType("multipart", "*") || type.IsMimeType("message", "*"))
+        {
+            // multipart/* and message/* describe structure, not a file: a part of such a type must contain MIME parts
+            // or a message and may not be base64-encoded. Labelling a file's bytes that way yields a message that mail
+            // clients read as an empty or broken container. The bytes are kept exactly; only the label changes.
+            notes.Add($"Attachment '{name}' is a file labelled '{type.MimeType}', a type only a structured part of a message can have; it was migrated unchanged as an ordinary file (application/octet-stream).");
+            type = new ContentType("application", "octet-stream");
+        }
         var part = new MimePart(type)
         {
             Content = new MimeContent(a.Open()),
@@ -196,7 +312,7 @@ public static class MapiMimeBuilder
 
     private static MailboxAddress ToMailbox(MapiAddress a, List<string> notes)
     {
-        if (a.IsSmtp) return new MailboxAddress(a.Name ?? "", a.Address);
+        if (a.IsSmtp) return new MailboxAddress(a.Name ?? "", a.Address!);
         // An Exchange legacy DN or empty address cannot be expressed as SMTP. Keep the display name; never invent an address.
         var note = $"Address of '{a.Name ?? a.Address}' is not an Internet address and was kept as a display name only.";
         if (!notes.Contains(note)) notes.Add(note);

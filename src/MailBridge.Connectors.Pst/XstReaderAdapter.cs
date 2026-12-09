@@ -14,6 +14,8 @@ public sealed class XstReaderFactory : IPstReaderFactory
 {
     public bool ExposesNodeIds => XstInternals.NodeIdsAvailable;
     public bool RequiresWriteAccess => false;
+    /// <summary>XstReader.Api never reads the name-to-id map, so named properties such as categories are out of reach.</summary>
+    public bool ReadsCategories => false;
     public string Description => $"XstReader.Api {typeof(XstFile).Assembly.GetName().Version?.ToString(3)}" + (XstInternals.DirectAccessAvailable ? "" : " (public API only)");
     public IPstReader Open(string path) => new XstPstReader(path);
 }

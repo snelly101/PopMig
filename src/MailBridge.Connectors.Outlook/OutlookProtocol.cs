@@ -185,8 +185,13 @@ public sealed class HelloResult
 
 public sealed class ListProfilesAndStoresResult
 {
+    /// <summary>The profile of the running Outlook session. Its stores are the only ones that can be listed.</summary>
     public string ProfileName { get; set; } = "";
+    /// <summary>Outlook's default profile (Application.DefaultProfileName). Null when Outlook did not report one.</summary>
+    public string? DefaultProfileName { get; set; }
     public List<StoreDto> Stores { get; set; } = [];
+    /// <summary>What could not be read while accounts and stores were listed. The list then holds what could be.</summary>
+    public List<string> Warnings { get; set; } = [];
 }
 
 public sealed class StoreDto
@@ -201,7 +206,20 @@ public sealed class StoreDto
     public List<string> DeliveryAccounts { get; set; } = [];
     /// <summary>Several accounts deliver into this one store: per-account ownership of its mail cannot be separated.</summary>
     public bool SharedByMultipleAccounts { get; set; }
+    /// <summary>
+    /// The folders POP3 accounts of this store deliver new mail into, each with the accounts that use it. Empty when
+    /// the store has no POP3 account or the folders could not be determined (then a warning says so).
+    /// </summary>
+    public List<DeliveryFolderDto> DeliveryFolders { get; set; } = [];
     public List<string> Warnings { get; set; } = [];
+}
+
+public sealed class DeliveryFolderDto
+{
+    /// <summary>MAPI EntryID of the folder, hexadecimal, as in <see cref="FolderDto.FolderId"/>.</summary>
+    public string FolderId { get; set; } = "";
+    /// <summary>SMTP addresses of the accounts that deliver into the folder.</summary>
+    public List<string> Accounts { get; set; } = [];
 }
 
 // ---- store-scoped requests -----------------------------------------------------------------------
@@ -218,6 +236,8 @@ public class StoreArgs
 public sealed class ListFoldersResult
 {
     public List<FolderDto> Folders { get; set; } = [];
+    /// <summary>Optional facts about the folders that could not be established (the tree itself is always complete).</summary>
+    public List<string> Warnings { get; set; } = [];
 }
 
 public sealed class FolderDto
@@ -234,6 +254,12 @@ public sealed class FolderDto
     public bool MailFolder { get; set; } = true;
     public long? ItemCount { get; set; }
     public string? Note { get; set; }
+    /// <summary>
+    /// True when the folder of an IMAP account exists only in Outlook's data file and not on the mail server
+    /// ("This computer only"); false when it is synchronised with the server. Null when not applicable (the
+    /// whole store is local, or is an Exchange mailbox) or when it could not be determined.
+    /// </summary>
+    public bool? LocalOnly { get; set; }
 }
 
 public class FolderArgs : StoreArgs

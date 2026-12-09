@@ -135,7 +135,16 @@ internal static class Program
                 case Ops.FetchMime:
                 {
                     var args = Args<FetchMimeArgs>(request);
-                    Write(OutlookProtocol.Success(id, await _sta.InvokeAsync(() => _session.FetchMime(args), FetchLimit).ConfigureAwait(false)));
+                    FetchMimeResult converted;
+                    try { converted = await _sta.InvokeAsync(() => _session.FetchMime(args), FetchLimit).ConfigureAwait(false); }
+                    catch (HelperException ex) when (ex.Code == ErrorCodes.OutlookBusy)
+                    {
+                        // The agent is told "busy" and will not come back for this file. A conversion that is still
+                        // running on the Outlook thread may yet write it: remove it as soon as that thread is free again.
+                        _sta.Post(() => OutlookSession.RemoveAbandonedOutput(args.OutFile));
+                        throw;
+                    }
+                    Write(OutlookProtocol.Success(id, converted));
                     break;
                 }
 

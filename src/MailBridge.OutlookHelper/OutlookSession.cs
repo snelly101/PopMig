@@ -53,6 +53,8 @@ internal sealed partial class OutlookSession(HintQueue hints, Action<ProtocolLin
     private const string PR_CONTENT_UNREAD = PropTag + "36030003";
     private const string PR_LOCAL_COMMIT_TIME_MAX = PropTag + "670A0040";
     private const string PR_DELETED_COUNT_TOTAL = PropTag + "670B0003";
+    private const string PR_CONTAINER_CLASS = PropTag + "3613001F";
+    private const int OlFolderInbox = 6; // OlDefaultFolders.olFolderInbox
 
     private static readonly Guid DiidItemsEvents = new("00063077-0000-0000-C000-000000000046");
     private static readonly Guid DiidFoldersEvents = new("00063076-0000-0000-C000-000000000046");
@@ -277,31 +279,78 @@ internal sealed partial class OutlookSession(HintQueue hints, Action<ProtocolLin
 
     // ---- stores ---------------------------------------------------------------------------------------
 
+    /// <summary>One account of the profile and the store it delivers into.</summary>
+    private sealed record AccountInfo(string StoreId, HelperLogic.AccountDelivery Delivery);
+
+    /// <summary>
+    /// Reads Namespace.Accounts: type, address and delivery store of every account and, for POP3 accounts, the
+    /// Inbox of that store (the object model has no member for an account's delivery folder; see HelperLogic).
+    /// Read-only. A failure that concerns one account, or the list as a whole, becomes a warning and the caller
+    /// carries on with what could be read; only "Outlook has gone / is busy / refused access" ends the request.
+    /// </summary>
+    private static List<AccountInfo> ReadAccounts(object session, List<string> warnings, bool withDeliveryFolder)
+    {
+        // The parameter is typed object on purpose: a call that passes a dynamic argument is bound at run time and
+        // returns dynamic, and LINQ cannot be used on that.
+        dynamic ns = session;
+        var list = new List<AccountInfo>();
+        using var scope = new ComScope();
+        dynamic accounts;
+        int count;
+        try
+        {
+            accounts = scope.Add((object)ns.Accounts)!;
+            count = (int)accounts.Count;
+        }
+        catch (Exception ex) when (Benign(ex))
+        {
+            Program.Log($"The account list could not be read: 0x{ex.HResult:X8}");
+            warnings.Add($"Outlook's list of accounts could not be read (0x{ex.HResult:X8}). Data files are shown without their accounts and delivery folders are not marked.");
+            return list;
+        }
+        for (var i = 1; i <= count; i++)
+        {
+            using var inner = new ComScope();
+            var address = "";
+            try
+            {
+                dynamic account = inner.Add((object)accounts.Item(i))!;
+                var type = (int)account.AccountType;
+                address = Try(() => (string?)account.SmtpAddress) ?? "";
+                dynamic? store = inner.Add((object?)account.DeliveryStore);
+                if (store == null) continue;
+                var storeId = (string)store.StoreID;
+                string? inbox = null;
+                if (withDeliveryFolder && type == HelperLogic.AccountPop3)
+                {
+                    dynamic? folder = inner.Add(Try(() => (object?)store.GetDefaultFolder(OlFolderInbox)));
+                    if (folder != null) inbox = HelperLogic.ToHex(Try(() => (object?)folder.EntryID));
+                }
+                list.Add(new AccountInfo(storeId, new HelperLogic.AccountDelivery(type, address, inbox)));
+            }
+            catch (Exception ex) when (Benign(ex))
+            {
+                Program.Log($"Account {i} could not be read: 0x{ex.HResult:X8}");
+                warnings.Add($"Account {i}{(address.Length > 0 ? $" ({address})" : "")} could not be read completely (0x{ex.HResult:X8}); its data file is shown without it.");
+            }
+        }
+        return list;
+    }
+
     public ListProfilesAndStoresResult ListStores()
     {
         Ensure();
         dynamic ns = _ns!;
         using var scope = new ComScope();
-        var result = new ListProfilesAndStoresResult { ProfileName = Try(() => (string?)ns.CurrentProfileName) ?? "" };
-
-        // Which accounts deliver into which store.
-        var delivering = new List<(string StoreId, int Type, string Address)>();
-        dynamic accounts = scope.Add((object)ns.Accounts)!;
-        var accountCount = (int)accounts.Count;
-        for (var i = 1; i <= accountCount; i++)
+        var result = new ListProfilesAndStoresResult
         {
-            using var inner = new ComScope();
-            try
-            {
-                dynamic account = inner.Add((object)accounts.Item(i))!;
-                var type = (int)account.AccountType;
-                var address = Try(() => (string?)account.SmtpAddress) ?? "";
-                dynamic? store = inner.Add((object?)account.DeliveryStore);
-                if (store == null) continue;
-                delivering.Add(((string)store.StoreID, type, address));
-            }
-            catch (Exception ex) when (Benign(ex)) { Program.Log($"Account {i} could not be read: 0x{ex.HResult:X8}"); }
-        }
+            ProfileName = Try(() => (string?)ns.CurrentProfileName) ?? "",
+            // Read-only property of the Application object; an empty string means "no default profile".
+            DefaultProfileName = Try(() => (string?)((dynamic)_app!).DefaultProfileName) is { Length: > 0 } name ? name : null,
+        };
+
+        // Which accounts deliver into which store, and where.
+        List<AccountInfo> delivering = ReadAccounts(_ns!, result.Warnings, withDeliveryFolder: true);
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         dynamic stores = scope.Add((object)ns.Stores)!;
@@ -317,9 +366,11 @@ internal sealed partial class OutlookSession(HintQueue hints, Action<ProtocolLin
                 if (!seen.Add(storeId)) continue; // one entry per store, however many accounts share it
                 var filePath = Try(() => (string?)store.FilePath);
                 var exchangeType = Try(() => (int?)store.ExchangeStoreType);
-                var mine = delivering.Where(d => SameEntry(ns, d.StoreId, storeId)).ToList();
+                var mine = delivering.Where(d => SameEntry(ns, d.StoreId, storeId)).Select(d => d.Delivery).ToList();
                 var addresses = mine.Select(d => d.Address).Where(a => a.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                var kind = HelperLogic.ClassifyStore(filePath, exchangeType, mine.Select(d => d.Type).ToList());
+                var kind = HelperLogic.ClassifyStore(filePath, exchangeType, mine.Select(d => d.AccountType).ToList());
+                var warnings = HelperLogic.StoreWarnings(kind, addresses);
+                warnings.AddRange(HelperLogic.DeliveryWarnings(mine));
                 result.Stores.Add(new StoreDto
                 {
                     StoreId = storeId,
@@ -328,12 +379,34 @@ internal sealed partial class OutlookSession(HintQueue hints, Action<ProtocolLin
                     Kind = kind,
                     DeliveryAccounts = addresses,
                     SharedByMultipleAccounts = mine.Count > 1,
-                    Warnings = HelperLogic.StoreWarnings(kind, addresses),
+                    DeliveryFolders = HelperLogic.DeliveryFolders(mine),
+                    Warnings = warnings,
                 });
             }
-            catch (Exception ex) when (Benign(ex)) { Program.Log($"Store {i} could not be read: 0x{ex.HResult:X8}"); }
+            catch (Exception ex) when (Benign(ex))
+            {
+                Program.Log($"Store {i} could not be read: 0x{ex.HResult:X8}");
+                result.Warnings.Add($"One data file of the profile could not be read (0x{ex.HResult:X8}) and is not listed.");
+            }
         }
         return result;
+    }
+
+    /// <summary>
+    /// The kind of one store (see StoreKinds), or null when it cannot be established because the accounts could
+    /// not be read. Used to decide whether "exists only on this computer" is a question worth asking of its folders.
+    /// </summary>
+    private static string? KindOf(object session, object storeObject, string storeId)
+    {
+        dynamic ns = session;
+        dynamic store = storeObject;
+        var problems = new List<string>();
+        List<AccountInfo> accounts = ReadAccounts(session, problems, withDeliveryFolder: false);
+        if (problems.Count > 0) return null;
+        List<int> types = accounts.Where(a => SameEntry(ns, a.StoreId, storeId)).Select(a => a.Delivery.AccountType).ToList();
+        var filePath = Try(() => (string?)store.FilePath);
+        var exchangeType = Try(() => (int?)store.ExchangeStoreType);
+        return HelperLogic.ClassifyStore(filePath, exchangeType, types);
     }
 
     private static bool SameEntry(dynamic ns, string a, string b)
@@ -424,17 +497,32 @@ internal sealed partial class OutlookSession(HintQueue hints, Action<ProtocolLin
         }
 
         var result = new ListFoldersResult();
-        dynamic root = scope.Add((object)store.GetRootFolder())!;
-        try { Walk(root, null, 0, result.Folders, defaults); }
+
+        // In the store of an IMAP account some folders exist only on this computer. Whether that question arises
+        // depends on the kind of store; if the kind cannot be established the folders are listed without the mark.
+        string? kind = null;
+        try { kind = KindOf(_ns!, (object)store, (string)store.StoreID); }
+        catch (Exception ex) when (Benign(ex)) { Program.Log($"The kind of the store could not be established: 0x{ex.HResult:X8}"); }
+        if (kind == null)
+            result.Warnings.Add("Outlook's accounts could not be read, so folders that exist only on this computer (and not on an IMAP server) are not marked.");
+        var localOnlyKind = kind == StoreKinds.Imap ? kind : null;
+        var undetermined = new Counter();
+
+        object root = scope.Add((object)store.GetRootFolder())!;
+        try { Walk(root, null, 0, result.Folders, defaults, localOnlyKind, undetermined); }
         catch (Exception ex) when (Benign(ex))
         {
             // A partial tree would look like deleted folders to the engine. Report failure instead.
             throw new HelperException(ErrorCodes.StoreUnavailable, $"The folder list of the store could not be read completely (0x{ex.HResult:X8}).");
         }
+        if (undetermined.Value > 0)
+            result.Warnings.Add($"For {undetermined.Value} mail folder(s) it could not be determined whether they exist only on this computer; they are not marked.");
         return result;
     }
 
-    private static void Walk(object parent, string? parentId, int depth, List<FolderDto> list, Dictionary<string, string> defaults)
+    /// <param name="localOnlyKind">The store kind when "exists only on this computer" is to be determined for each folder; otherwise null.</param>
+    /// <param name="undetermined">Counts mail folders for which that could not be determined.</param>
+    private static void Walk(object parent, string? parentId, int depth, List<FolderDto> list, Dictionary<string, string> defaults, string? localOnlyKind, Counter undetermined)
     {
         if (depth > 48) throw new HelperException(ErrorCodes.Internal, "The folder tree is nested implausibly deep.");
         using var scope = new ComScope();
@@ -460,6 +548,21 @@ internal sealed partial class OutlookSession(HintQueue hints, Action<ProtocolLin
                 catch (Exception ex) when (Benign(ex)) { }
                 finally { Native.Release(items); }
 
+                bool? localOnly = null;
+                if (localOnlyKind != null)
+                {
+                    // PR_CONTAINER_CLASS is read, never written. A folder without the property stays "not determined".
+                    object? accessor = null;
+                    try
+                    {
+                        accessor = c.PropertyAccessor;
+                        if (accessor != null) localOnly = HelperLogic.LocalOnly(localOnlyKind, ((dynamic)accessor).GetProperty(PR_CONTAINER_CLASS) as string);
+                    }
+                    catch (Exception ex) when (Benign(ex)) { }
+                    finally { Native.Release(accessor); }
+                    if (localOnly == null && itemType == 0) undetermined.Value++;
+                }
+
                 list.Add(new FolderDto
                 {
                     FolderId = id,
@@ -468,8 +571,9 @@ internal sealed partial class OutlookSession(HintQueue hints, Action<ProtocolLin
                     DefaultFolder = defaults.TryGetValue(id, out var special) ? special : DefaultFolders.None,
                     MailFolder = itemType == 0, // olMailItem
                     ItemCount = itemCount,
+                    LocalOnly = localOnly,
                 });
-                Walk(child!, id, depth + 1, list, defaults);
+                Walk(child!, id, depth + 1, list, defaults, localOnlyKind, undetermined);
             }
             finally { Native.Release(child); }
         }

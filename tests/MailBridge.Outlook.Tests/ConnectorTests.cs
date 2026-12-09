@@ -292,17 +292,155 @@ public sealed class ConnectorTests : IDisposable
     }
 
     [Fact]
-    public async Task A_fetch_that_times_out_removes_whatever_the_helper_left_behind()
+    public async Task A_conversion_that_finishes_after_the_time_limit_does_not_leave_its_message_behind()
     {
         _fake.Items["IN"] = [new FakeItem { Id = "AA" }];
-        _fake.Delay = r => r.Op == Ops.FetchMime ? TimeSpan.FromMilliseconds(400) : TimeSpan.Zero;
-        var (connector, _) = Create(options: FastOptions(requestTimeout: TimeSpan.FromMilliseconds(100)));
+        _fake.Delay = r => r.Op == Ops.FetchMime ? TimeSpan.FromMilliseconds(1500) : TimeSpan.Zero;
+        var (connector, client) = Create(options: FastOptions() with { FetchTimeout = TimeSpan.FromMilliseconds(300) });
+
+        var ex = await Assert.ThrowsAsync<ProviderUnavailableException>(() => connector.FetchMimeAsync("IN", "AA", CancellationToken.None));
+        Assert.Contains("within 300 ms", ex.Message);
+
+        // The helper finishes late and writes the file after all. Nobody will ever read it: it is removed as soon
+        // as the late answer arrives, without waiting for the next start-up.
+        await Eventually(() => Volatile.Read(ref _fake.FilesWritten) == 1, "the helper to finish the abandoned conversion");
+        await Eventually(() => Directory.GetFiles(_temp).Length == 0, "the abandoned message to be removed");
+        Assert.True((await client.PingAsync(CancellationToken.None)).OutlookRunning);
+        Assert.Equal(1, _fake.Starts);   // the helper was not replaced for it
+    }
+
+    [Fact]
+    public async Task A_cancelled_fetch_does_not_leave_the_message_the_helper_finishes_later()
+    {
+        _fake.Items["IN"] = [new FakeItem { Id = "AA" }];
+        _fake.Delay = r => r.Op == Ops.FetchMime ? TimeSpan.FromMilliseconds(1500) : TimeSpan.Zero;
+        var (connector, _) = Create();
+        using var cts = new CancellationTokenSource();
+
+        var fetch = connector.FetchMimeAsync("IN", "AA", cts.Token);
+        await Eventually(() => _fake.RequestsOf(Ops.FetchMime).Any(), "the request to reach the helper");
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fetch);
+
+        await Eventually(() => Volatile.Read(ref _fake.FilesWritten) == 1, "the helper to finish the cancelled conversion");
+        await Eventually(() => Directory.GetFiles(_temp).Length == 0, "the cancelled message to be removed");
+    }
+
+    [Fact]
+    public async Task Output_of_a_helper_that_stopped_answering_is_removed_when_the_helper_is_replaced()
+    {
+        _fake.Items["IN"] = [new FakeItem { Id = "AA" }, new FakeItem { Id = "BB" }];
+        _fake.FetchWritesButNeverAnswers = true;
+        var (connector, client) = Create(options: FastOptions(timeoutsBeforeRestart: 2) with { FetchTimeout = TimeSpan.FromMilliseconds(400) });
 
         await Assert.ThrowsAsync<ProviderUnavailableException>(() => connector.FetchMimeAsync("IN", "AA", CancellationToken.None));
-        await Task.Delay(600); // the helper finishes late and writes the file after all
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => connector.FetchMimeAsync("IN", "BB", CancellationToken.None));
 
-        OutlookSourceConnector.SweepTempDirectory(_temp, TimeSpan.Zero);
-        Assert.Empty(Directory.GetFiles(_temp));
+        // Two unanswered requests: the helper is presumed hung and is stopped. What it wrote goes with it.
+        await Eventually(() => _fake.Current!.Killed, "the silent helper to be stopped");
+        Assert.Equal(2, Volatile.Read(ref _fake.FilesWritten));
+        await Eventually(() => Directory.GetFiles(_temp).Length == 0, "the orphaned messages to be removed");
+
+        _fake.FetchWritesButNeverAnswers = false;
+        using var fetched = await AfterBackoff(() => connector.FetchMimeAsync("IN", "AA", CancellationToken.None));
+        Assert.NotNull(fetched);
+        Assert.Equal(2, client.StartCount);
+    }
+
+    [Fact]
+    public void Starting_up_removes_converted_messages_and_work_directories_an_earlier_run_left_behind()
+    {
+        Directory.CreateDirectory(_temp);
+        var staleMessage = Path.Combine(_temp, $"mb-{Guid.NewGuid():N}.eml");
+        var staleWork = Path.Combine(_temp, "mbh-" + Guid.NewGuid().ToString("N"));
+        var engineSpool = Path.Combine(_temp, Guid.NewGuid().ToString("N") + ".tmp");      // the engine's own spool file
+        var unrelated = Path.Combine(_temp, "notes.eml");                                     // not one of ours by name
+        var unrelatedDirectory = Path.Combine(_temp, "reports");
+        File.WriteAllText(staleMessage, "Subject: left by a crash\r\n\r\nbody");
+        Directory.CreateDirectory(staleWork);
+        File.WriteAllBytes(Path.Combine(staleWork, "attachment-1.bin"), [1, 2, 3]);
+        File.WriteAllText(engineSpool, "x");
+        File.WriteAllText(unrelated, "x");
+        Directory.CreateDirectory(unrelatedDirectory);
+
+        // An age limit is honoured: nothing here is an hour old.
+        Assert.Equal(0, OutlookSourceConnector.SweepTempDirectory(_temp, TimeSpan.FromHours(1)));
+        Assert.True(File.Exists(staleMessage));
+
+        // The agent creates the factory once, when it starts. That is the moment everything of ours is stale.
+        var factory = new OutlookSourceConnectorFactory(Path.Combine(_temp, "x64", OutlookEnvironment.HelperFileName), _temp, FastOptions());
+
+        Assert.Equal(2, factory.LeftoversRemoved);
+        Assert.False(File.Exists(staleMessage));
+        Assert.False(Directory.Exists(staleWork));
+        Assert.True(File.Exists(engineSpool));
+        Assert.True(File.Exists(unrelated));
+        Assert.True(Directory.Exists(unrelatedDirectory));
+        Assert.Equal(0, OutlookSourceConnector.SweepTempDirectory(Path.Combine(_temp, "does-not-exist"), TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task Delivery_folders_name_every_account_that_delivers_into_them()
+    {
+        SeedFolders();
+        // As discovery writes them: two accounts share the Inbox, a third folder id is known without its accounts.
+        var (connector, _) = Create(Account(s =>
+        {
+            s["deliveryFolderIds"] = "IN;X1";
+            s["deliveryFolderAccounts"] = "in=sales@old.example,info@old.example";
+        }));
+
+        var folders = (await connector.ListFoldersAsync(CancellationToken.None)).ToDictionary(f => f.FolderId);
+
+        Assert.Equal("POP3 delivery folder for sales@old.example, info@old.example (their mail arrives together and cannot be told apart)", folders["IN"].Note);
+        Assert.Equal("POP3 delivery folder for sales@old.example", folders["X1"].Note);   // falls back to the account's own address
+        Assert.Null(folders["SENT"].Note);
+    }
+
+    [Fact]
+    public async Task A_connection_test_shows_the_helpers_warnings_and_refreshes_the_delivery_folders()
+    {
+        SeedFolders();
+        _fake.Stores[0].DeliveryAccounts = ["sales@old.example", "info@old.example"];
+        _fake.Stores[0].SharedByMultipleAccounts = true;
+        _fake.Stores[0].DeliveryFolders = [new DeliveryFolderDto { FolderId = "IN", Accounts = ["sales@old.example", "info@old.example"] }];
+        _fake.Stores[0].Warnings = ["The folder marked as delivery folder is the Inbox of the data file."];
+        _fake.StoreListWarnings.Add("Account 3 could not be read completely (0x80040154); its data file is shown without it.");
+        _fake.FolderListWarnings.Add("For 2 mail folder(s) it could not be determined whether they exist only on this computer; they are not marked.");
+        var (connector, _) = Create();   // configured before delivery folders were recorded
+
+        Assert.Null((await connector.ListFoldersAsync(CancellationToken.None)).Single(f => f.FolderId == "IN").Note);
+        var result = await connector.TestAsync(CancellationToken.None);
+
+        Assert.True(result.Ok, result.Message);
+        Assert.Contains(result.Warnings, w => w.Contains("Inbox of the data file"));
+        Assert.Contains(result.Warnings, w => w.Contains("Account 3 could not be read"));
+        Assert.Contains(result.Warnings, w => w.Contains("could not be determined whether they exist only on this computer"));
+        Assert.Equal(result.Warnings, connector.Capabilities.Warnings);
+        var inbox = (await connector.ListFoldersAsync(CancellationToken.None)).Single(f => f.FolderId == "IN");
+        Assert.Contains("POP3 delivery folder for sales@old.example, info@old.example", inbox.Note);
+    }
+
+    [Fact]
+    public async Task Folders_of_an_imap_account_that_exist_only_on_this_computer_are_marked()
+    {
+        _fake.Folders.AddRange(
+        [
+            new FolderDto { FolderId = "IN", Name = "Inbox", DefaultFolder = DefaultFolders.Inbox, LocalOnly = false },
+            new FolderDto { FolderId = "SENT", Name = "Sent Items", DefaultFolder = DefaultFolders.Sent, LocalOnly = true },
+            new FolderDto { FolderId = "CAL", Name = "Calendar", MailFolder = false, LocalOnly = true },
+            new FolderDto { FolderId = "ARCH", Name = "Archive" },   // not determined: no claim either way
+        ]);
+        var (connector, _) = Create();
+
+        var folders = (await connector.ListFoldersAsync(CancellationToken.None)).ToDictionary(f => f.FolderId);
+
+        Assert.Null(folders["IN"].Note);
+        Assert.Equal(OutlookSourceConnector.LocalOnlyNote, folders["SENT"].Note);
+        Assert.True(folders["SENT"].Selectable);
+        Assert.Contains("Only on this computer", folders["CAL"].Note);
+        Assert.Contains("Not a mail folder", folders["CAL"].Note);
+        Assert.Null(folders["ARCH"].Note);
     }
 
     [Fact]

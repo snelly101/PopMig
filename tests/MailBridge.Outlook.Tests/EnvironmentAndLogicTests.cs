@@ -133,6 +133,70 @@ public class EnvironmentTests
         if (!OperatingSystem.IsWindows()) Assert.False(OutlookEnvironment.Detect().ClassicInstalled); // guarded: no registry access off Windows
     }
 
+    private const string Office16 = @"Software\Microsoft\Office\16.0\Outlook";
+    private const string Office15 = @"Software\Microsoft\Office\15.0\Outlook";
+    private const string LegacyProfiles = @"Software\Microsoft\Windows NT\CurrentVersion\Windows Messaging Subsystem\Profiles";
+
+    [Fact]
+    public void Profiles_are_listed_from_the_current_users_registry_without_touching_outlook()
+    {
+        var probe = new FakeProbe();
+        probe.SubKeys[$@"{ProbeHive.CurrentUser}|False|{Office16}\Profiles"] = ["Outlook", "archive 2019", "Böhm & Söhne"];
+        probe.Set(ProbeHive.CurrentUser, false, Office16, "DefaultProfile", "Outlook");
+        // Left over from an older Office: ignored once the newer key holds profiles.
+        probe.SubKeys[$@"{ProbeHive.CurrentUser}|False|{Office15}\Profiles"] = ["Old 2013 profile"];
+
+        var profiles = OutlookEnvironment.ListProfiles(probe);
+
+        Assert.Equal(["archive 2019", "Böhm & Söhne", "Outlook"], profiles.Names);
+        Assert.Equal("Outlook", profiles.DefaultProfile);
+        Assert.Equal(@"HKCU\Software\Microsoft\Office\16.0\Outlook\Profiles", profiles.Source);
+        Assert.Null(profiles.Problem);
+    }
+
+    [Fact]
+    public void Profiles_fall_back_to_older_office_versions_and_then_to_the_messaging_subsystem()
+    {
+        var office2013 = new FakeProbe();
+        office2013.SubKeys[$@"{ProbeHive.CurrentUser}|False|{Office15}\Profiles"] = ["Work"];
+        var a = OutlookEnvironment.ListProfiles(office2013);
+        Assert.Equal(["Work"], a.Names);
+        Assert.Null(a.DefaultProfile);                                  // none marked: not invented
+        Assert.Contains(@"Office\15.0", a.Source);
+
+        var office2010 = new FakeProbe();
+        office2010.SubKeys[$"{ProbeHive.CurrentUser}|False|{LegacyProfiles}"] = ["Outlook", "Second"];
+        office2010.Set(ProbeHive.CurrentUser, false, LegacyProfiles, "DefaultProfile", "Second");
+        var b = OutlookEnvironment.ListProfiles(office2010);
+        Assert.Equal(["Outlook", "Second"], b.Names);
+        Assert.Equal("Second", b.DefaultProfile);
+        Assert.Contains("Windows Messaging Subsystem", b.Source);
+    }
+
+    [Fact]
+    public void A_profile_list_that_cannot_be_read_is_empty_with_a_reason_never_an_error()
+    {
+        var nothing = OutlookEnvironment.ListProfiles(new FakeProbe());
+        Assert.Empty(nothing.Names);
+        Assert.Contains("no Outlook profile was found", nothing.Problem);
+
+        var denied = OutlookEnvironment.ListProfiles(new ThrowingProbe());
+        Assert.Empty(denied.Names);
+        Assert.Contains("could not be read", denied.Problem);
+
+        if (!OperatingSystem.IsWindows()) Assert.Empty(OutlookEnvironment.ListProfiles().Names);   // guarded: no registry access off Windows
+    }
+
+    private sealed class ThrowingProbe : IOutlookProbe
+    {
+        public string? RegistryValue(ProbeHive hive, bool view32, string key, string? valueName) => throw new UnauthorizedAccessException("Requested registry access is not allowed.");
+        public IReadOnlyList<string> RegistrySubKeys(ProbeHive hive, bool view32, string key) => throw new UnauthorizedAccessException("Requested registry access is not allowed.");
+        public bool FileExists(string path) => false;
+        public Stream? OpenRead(string path) => null;
+        public string? LocalAppData => null;
+        public bool Is64BitOperatingSystem => true;
+    }
+
     [Fact]
     public void The_helper_matching_outlooks_bitness_is_chosen()
     {
@@ -238,6 +302,58 @@ public class HelperLogicTests
     }
 
     [Fact]
+    public void Delivery_folders_are_the_inboxes_of_the_pop3_accounts_grouped_with_their_accounts()
+    {
+        HelperLogic.AccountDelivery[] accounts =
+        [
+            new(HelperLogic.AccountPop3, "sales@old.example", "00aa"),
+            new(HelperLogic.AccountPop3, "info@old.example", " 00AA "),     // the same folder, however it is spelled
+            new(HelperLogic.AccountPop3, "SALES@old.example", "00AA"),      // listed twice by Outlook: named once
+            new(HelperLogic.AccountPop3, "", "00AA"),                        // an account without an address adds nothing to name
+            new(HelperLogic.AccountImap, "imap@old.example", "00BB"),        // only POP3 accounts have a delivery folder to mark
+        ];
+
+        var folders = HelperLogic.DeliveryFolders(accounts);
+
+        var only = Assert.Single(folders);
+        Assert.Equal("00AA", only.FolderId);
+        Assert.Equal(["sales@old.example", "info@old.example"], only.Accounts);
+        Assert.Empty(HelperLogic.DeliveryFolders([]));
+    }
+
+    [Fact]
+    public void What_the_delivery_folders_leave_open_is_said()
+    {
+        // One POP3 account, Inbox known: nothing to warn about.
+        Assert.Empty(HelperLogic.DeliveryWarnings([new(HelperLogic.AccountPop3, "sales@old.example", "00AA")]));
+
+        // Two accounts in one file: the marked folder is the file's Inbox, and Outlook does not report a different choice.
+        var shared = HelperLogic.DeliveryWarnings([new(HelperLogic.AccountPop3, "sales@old.example", "00AA"), new(HelperLogic.AccountPop3, "info@old.example", "00AA")]);
+        Assert.Contains(shared, w => w.Contains("Inbox of the data file") && w.Contains("Change Folder") && w.Contains("not marked"));
+
+        // An account whose Inbox could not be read: said, and not marked.
+        var unknown = HelperLogic.DeliveryWarnings([new(HelperLogic.AccountPop3, "sales@old.example", null)]);
+        Assert.Contains(unknown, w => w.Contains("sales@old.example") && w.Contains("could not be determined"));
+        Assert.Empty(HelperLogic.DeliveryFolders([new(HelperLogic.AccountPop3, "sales@old.example", null)]));
+    }
+
+    [Theory]
+    [InlineData(StoreKinds.Imap, "IPF.Imap", false)]
+    [InlineData(StoreKinds.Imap, "ipf.imap", false)]
+    [InlineData(StoreKinds.Imap, "IPF.Note", true)]
+    [InlineData(StoreKinds.Imap, "IPF.Appointment", true)]
+    [InlineData(StoreKinds.Imap, null, null)]                    // class unreadable: no claim
+    [InlineData(StoreKinds.Imap, "  ", null)]
+    [InlineData(StoreKinds.Pop3DeliveryPst, "IPF.Note", null)]   // the whole file is local: the question does not arise
+    [InlineData(StoreKinds.ArchivePst, "IPF.Note", null)]
+    [InlineData(StoreKinds.ExchangeOst, "IPF.Note", null)]
+    [InlineData(StoreKinds.Other, "IPF.Imap", null)]
+    public void Only_a_folder_of_an_imap_store_can_be_local_only_and_only_when_its_class_is_known(string kind, string? containerClass, bool? expected)
+    {
+        Assert.Equal(expected, HelperLogic.LocalOnly(kind, containerClass));
+    }
+
+    [Fact]
     public void Identifiers_dates_and_small_values_are_normalised()
     {
         Assert.Equal("0A1BFF", HelperLogic.ToHex(new byte[] { 0x0A, 0x1B, 0xFF }));
@@ -271,5 +387,148 @@ public class HelperLogicTests
         Assert.NotEqual(token, HelperLogic.ChangeToken(10, 2, When.AddTicks(1), 5));
         Assert.NotEqual(token, HelperLogic.ChangeToken(10, 2, When, 6));
         Assert.Equal(token, HelperLogic.ChangeToken(10, 2, When, 5));
+    }
+}
+
+/// <summary>What the account wizard is told about the stores of the running profile and about the other profiles.</summary>
+public class DiscoveryTests
+{
+    private static ListProfilesAndStoresResult Listing() => new()
+    {
+        ProfileName = "Outlook",
+        DefaultProfileName = "Outlook",
+        Stores =
+        [
+            new StoreDto
+            {
+                StoreId = "STORE-1", DisplayName = "Old mail", FilePath = @"C:\Mail\old.pst", Kind = StoreKinds.Pop3DeliveryPst,
+                DeliveryAccounts = ["sales@old.example", "info@old.example"], SharedByMultipleAccounts = true,
+                DeliveryFolders = [new DeliveryFolderDto { FolderId = "00AA", Accounts = ["sales@old.example", "info@old.example"] }],
+                Warnings = ["2 accounts (sales@old.example, info@old.example) deliver into this one data file."],
+            },
+            new StoreDto { StoreId = "STORE-2", DisplayName = "Archive", FilePath = @"D:\Archive.pst", Kind = StoreKinds.ArchivePst },
+        ],
+    };
+
+    private static readonly OutlookProfileList OneProfile = new() { Names = ["Outlook"], DefaultProfile = "Outlook", Source = "test" };
+
+    [Fact]
+    public void Each_store_carries_the_settings_that_find_it_again_and_its_delivery_folders()
+    {
+        var found = OutlookDiscovery.Describe(Listing(), OneProfile);
+
+        Assert.Equal(2, found.Count);
+        var shared = found[0];
+        Assert.Equal(("Old mail", "sales@old.example"), (shared.Name, shared.Address));
+        Assert.Equal("STORE-1", shared.Settings["storeId"]);
+        Assert.Equal("Outlook", shared.Settings["profile"]);
+        Assert.Equal(@"C:\Mail\old.pst", shared.Settings["storeFile"]);
+        Assert.Equal("00AA", shared.Settings["deliveryFolderIds"]);
+        Assert.Equal("00AA=sales@old.example,info@old.example", shared.Settings["deliveryFolderAccounts"]);
+        Assert.Contains("pop3-delivery-pst", shared.Detail);
+        Assert.Contains("delivers sales@old.example, info@old.example", shared.Detail);
+        Assert.Contains("profile 'Outlook'", shared.Detail);
+        Assert.Contains(shared.Warnings, w => w.Contains("cannot be told apart by account"));
+        Assert.Contains(shared.Warnings, w => w.StartsWith("2 accounts"));
+
+        var archive = found[1];
+        Assert.Equal("", archive.Address);
+        Assert.False(archive.Settings.ContainsKey("deliveryFolderIds"));
+        Assert.Empty(archive.Warnings);                                    // one profile, default is running: nothing to say
+
+        // What discovery saves is exactly what the connector reads back.
+        var parsed = OutlookDiscovery.ParseDeliveryFolders(shared.Settings["deliveryFolderIds"], shared.Settings["deliveryFolderAccounts"]);
+        Assert.Equal(["sales@old.example", "info@old.example"], parsed["00aa"]);
+    }
+
+    [Fact]
+    public void Other_profiles_are_named_because_their_stores_cannot_be_listed()
+    {
+        var profiles = new OutlookProfileList { Names = ["Archive 2019", "Outlook", "Shared desk"], DefaultProfile = "Outlook" };
+
+        var found = OutlookDiscovery.Describe(Listing(), profiles);
+
+        Assert.All(found, store => Assert.Contains(store.Warnings, w =>
+            w.Contains("2 other Outlook profile(s)") && w.Contains("'Archive 2019'") && w.Contains("'Shared desk'") && w.Contains("one profile at a time") && w.Contains("search again")));
+        Assert.DoesNotContain(found[1].Warnings, w => w.Contains("default profile"));
+    }
+
+    [Fact]
+    public void A_running_profile_that_is_not_the_default_is_pointed_out_and_never_changed()
+    {
+        var listing = Listing();
+        listing.ProfileName = "Archive 2019";
+        listing.DefaultProfileName = "Outlook";      // as Outlook itself reports it
+
+        var warnings = OutlookDiscovery.ProfileWarnings(listing.ProfileName, listing.DefaultProfileName, new OutlookProfileList { Names = ["Archive 2019", "Outlook"] });
+
+        Assert.Contains(warnings, w => w.Contains("running with profile 'Archive 2019'") && w.Contains("default profile is 'Outlook'") && w.Contains("never changes the default profile"));
+
+        // When Outlook reports no default, the registry's is used; when neither does, nothing is claimed.
+        Assert.Contains(OutlookDiscovery.ProfileWarnings("Archive 2019", null, new OutlookProfileList { Names = ["Archive 2019", "Outlook"], DefaultProfile = "Outlook" }), w => w.Contains("default profile is 'Outlook'"));
+        Assert.DoesNotContain(OutlookDiscovery.ProfileWarnings("Archive 2019", "", new OutlookProfileList { Names = ["Archive 2019", "Outlook"] }), w => w.Contains("default profile"));
+    }
+
+    [Fact]
+    public void A_profile_list_that_could_not_be_read_degrades_to_the_running_profile_with_a_visible_warning()
+    {
+        var listing = Listing();
+        listing.Warnings.Add("Outlook's list of accounts could not be read (0x80004005).");
+
+        var found = OutlookDiscovery.Describe(listing, new OutlookProfileList { Problem = "the registry could not be read: access denied" });
+
+        Assert.Equal(2, found.Count);                                      // the stores are still offered, as before
+        Assert.All(found, store =>
+        {
+            Assert.Contains(store.Warnings, w => w.Contains("list of Outlook profiles on this computer could not be read") && w.Contains("access denied") && w.Contains("'Outlook'"));
+            Assert.Contains(store.Warnings, w => w.Contains("list of accounts could not be read"));
+        });
+    }
+
+    [Fact]
+    public void Delivery_folder_settings_are_read_leniently()
+    {
+        Assert.Empty(OutlookDiscovery.ParseDeliveryFolders(null, null));
+        Assert.Empty(OutlookDiscovery.ParseDeliveryFolders("", " "));
+
+        var legacy = OutlookDiscovery.ParseDeliveryFolders("AA; bb,CC", null);          // ids only, as older configurations have them
+        Assert.Equal(3, legacy.Count);
+        Assert.Empty(legacy["BB"]);
+
+        var mixed = OutlookDiscovery.ParseDeliveryFolders("AA", "aa = a@x , b@x ; =orphan@x ; CC=c@x ; junk");
+        Assert.Equal(["a@x", "b@x"], mixed["AA"]);
+        Assert.Equal(["c@x"], mixed["cc"]);
+        Assert.Equal(2, mixed.Count);
+
+        var fromDto = OutlookDiscovery.DeliveryFolderMap([new DeliveryFolderDto { FolderId = "AA", Accounts = ["a@x", "odd;=,name@x"] }, new DeliveryFolderDto { FolderId = "" }]);
+        Assert.Equal(["a@x", "oddname@x"], fromDto["aa"]);
+        Assert.Single(fromDto);
+    }
+
+    [Fact]
+    public void The_new_protocol_fields_travel_and_unknown_values_are_left_out()
+    {
+        var folders = new ListFoldersResult
+        {
+            Folders = [new FolderDto { FolderId = "AA", Name = "Sent Items", LocalOnly = true }, new FolderDto { FolderId = "BB", Name = "Inbox" }],
+            Warnings = ["not determined"],
+        };
+        var text = OutlookProtocol.Serialise(OutlookProtocol.Success(1, folders));
+        Assert.Contains("\"localOnly\":true", text);
+        Assert.Equal(1, text.Split("localOnly").Length - 1);                // "not known" is absent, not false
+        var back = OutlookProtocol.FromElement<ListFoldersResult>(OutlookProtocol.TryParse(text)!.Result)!;
+        Assert.True(back.Folders[0].LocalOnly);
+        Assert.Null(back.Folders[1].LocalOnly);
+        Assert.Equal(["not determined"], back.Warnings);
+
+        var stores = OutlookProtocol.FromElement<ListProfilesAndStoresResult>(OutlookProtocol.TryParse(OutlookProtocol.Serialise(OutlookProtocol.Success(2, Listing())))!.Result)!;
+        Assert.Equal("Outlook", stores.DefaultProfileName);
+        Assert.Equal(["sales@old.example", "info@old.example"], stores.Stores[0].DeliveryFolders.Single().Accounts);
+
+        // An answer from a helper that knows none of this still parses: everything new has a harmless default.
+        var old = OutlookProtocol.FromElement<ListProfilesAndStoresResult>(OutlookProtocol.TryParse("{\"v\":1,\"id\":3,\"ok\":true,\"result\":{\"profileName\":\"Outlook\",\"stores\":[{\"storeId\":\"S\"}]}}")!.Result)!;
+        Assert.Null(old.DefaultProfileName);
+        Assert.Empty(old.Warnings);
+        Assert.Empty(old.Stores[0].DeliveryFolders);
     }
 }

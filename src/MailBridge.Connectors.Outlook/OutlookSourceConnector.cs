@@ -15,6 +15,8 @@ namespace MailBridge.Connectors.Outlook;
 ///   storeFile          path of the .pst/.ost; used to find the store again if Outlook assigns a new StoreID
 ///   profile            the Outlook profile the store was configured in; another running profile is refused
 ///   deliveryFolderIds  optional, ';'-separated folder ids that POP3 accounts deliver into (annotated in the folder list)
+///   deliveryFolderAccounts  optional, which accounts deliver into each of them: "folderId=a@x,b@x;folderId=c@x".
+///                      Both are filled in by discovery (<see cref="OutlookDiscovery"/>) and refreshed by a connection test.
 ///   changeToken        optional, "off" disables the cheap change token so every poll lists the folder
 /// </summary>
 public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvider
@@ -33,7 +35,7 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
     private readonly string _storeId;
     private readonly string? _storeFile;
     private readonly string? _profile;
-    private readonly HashSet<string> _deliveryFolders;
+    private IReadOnlyDictionary<string, IReadOnlyList<string>> _deliveryFolders;
     private readonly bool _tokensEnabled;
     private readonly Lock _gate = new();
     private HashSet<string> _subscribed = new(StringComparer.OrdinalIgnoreCase);
@@ -54,7 +56,7 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
         _profile = NullIfEmpty(account.Setting("profile"));
         if (_storeId.Length == 0 && _storeFile == null)
             throw new ArgumentException($"Outlook account '{account.Name}' has neither a storeId nor a storeFile setting.", nameof(account));
-        _deliveryFolders = account.Setting("deliveryFolderIds").Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        _deliveryFolders = OutlookDiscovery.ParseDeliveryFolders(account.Setting("deliveryFolderIds"), account.Setting("deliveryFolderAccounts"));
         _tokensEnabled = !account.Setting("changeToken").Equals("off", StringComparison.OrdinalIgnoreCase);
         _client.Event += OnHelperEvent;
     }
@@ -95,9 +97,16 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
             if (store.Kind == StoreKinds.Imap)
                 warnings.Add("This is an IMAP account's local cache; messages whose body Outlook has not downloaded cannot be copied until it has.");
             warnings.AddRange(store.Warnings);
+            warnings.AddRange(stores.Warnings);
 
-            await _client.ListFoldersAsync(StoreRef(), ct).ConfigureAwait(false);
-            lock (_gate) _warnings = warnings.ToArray();
+            var folders = await _client.ListFoldersAsync(StoreRef(), ct).ConfigureAwait(false);
+            warnings.AddRange(folders.Warnings);
+            lock (_gate)
+            {
+                _warnings = warnings.ToArray();
+                // What Outlook reports now is better than what was saved when the account was added.
+                if (store.DeliveryFolders.Count > 0) _deliveryFolders = OutlookDiscovery.DeliveryFolderMap(store.DeliveryFolders);
+            }
             return new ConnectionTestResult(true, $"Connected to '{store.DisplayName}' in Outlook {hello.OutlookVersion} (profile '{stores.ProfileName}').", warnings);
         }
         catch (ProviderUnavailableException ex) { return new ConnectionTestResult(false, ex.Message, warnings); }
@@ -108,7 +117,9 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
     public async Task<IReadOnlyList<SourceFolderInfo>> ListFoldersAsync(CancellationToken ct)
     {
         var result = await _client.ListFoldersAsync(StoreRef(), ct).ConfigureAwait(false);
-        return BuildFolderList(result.Folders, _deliveryFolders, _account.Address);
+        IReadOnlyDictionary<string, IReadOnlyList<string>> delivery;
+        lock (_gate) delivery = _deliveryFolders;
+        return BuildFolderList(result.Folders, delivery, _account.Address);
     }
 
     public async Task<FolderListing> ListItemsAsync(string folderId, CancellationToken ct)
@@ -176,7 +187,7 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
             catch (OutlookBodyNotAvailableException ex) { throw new ItemNotReadyException(ex.Message, ex); }
             if (result == null)
             {
-                TryDelete(path);
+                OutlookTempFiles.DeleteSoon(path);
                 return null;
             }
             // The file removes itself when the engine disposes the message, also after a crash of the upload.
@@ -193,8 +204,10 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
         }
         catch
         {
-            // Includes timeouts and cancellation: the helper may have left a partial file behind.
-            TryDelete(path);
+            // Includes time limits, cancellation and a helper that died: a partial file may be left, and the helper
+            // may still hold it open for a moment. (A conversion that finishes after the caller has stopped waiting
+            // is dealt with by the client, which removes its output when the late answer arrives.)
+            OutlookTempFiles.DeleteSoon(path);
             throw;
         }
     }
@@ -269,7 +282,14 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
     /// Turns the helper's folder tree into canonical paths. '/' is the separator; a '/' (or '\', or a control
     /// character) inside a folder name becomes '_'. Two siblings that collide after that are told apart by a suffix.
     /// </summary>
-    public static IReadOnlyList<SourceFolderInfo> BuildFolderList(IReadOnlyList<FolderDto> folders, IReadOnlySet<string>? deliveryFolderIds = null, string? accountAddress = null)
+    public static IReadOnlyList<SourceFolderInfo> BuildFolderList(IReadOnlyList<FolderDto> folders, IReadOnlySet<string>? deliveryFolderIds = null, string? accountAddress = null) =>
+        BuildFolderList(folders, deliveryFolderIds?.ToDictionary(id => id, _ => (IReadOnlyList<string>)[], StringComparer.OrdinalIgnoreCase), accountAddress);
+
+    /// <param name="deliveryFolders">
+    /// Folder id → the accounts that deliver new mail into it. An empty list means "the account this connector was
+    /// configured for" (<paramref name="accountAddress"/>).
+    /// </param>
+    public static IReadOnlyList<SourceFolderInfo> BuildFolderList(IReadOnlyList<FolderDto> folders, IReadOnlyDictionary<string, IReadOnlyList<string>>? deliveryFolders, string? accountAddress)
     {
         var byId = new Dictionary<string, FolderDto>(StringComparer.OrdinalIgnoreCase);
         foreach (var f in folders) byId.TryAdd(f.FolderId, f);
@@ -297,8 +317,16 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
         {
             if (f.FolderId.Length == 0 || !seen.Add(f.FolderId)) continue;
             var note = f.Note;
-            if (deliveryFolderIds != null && deliveryFolderIds.Contains(f.FolderId))
-                note = Join(string.IsNullOrEmpty(accountAddress) ? "POP3 delivery folder" : $"POP3 delivery folder for {accountAddress}", note);
+            if (deliveryFolders != null && deliveryFolders.TryGetValue(f.FolderId, out var accounts))
+            {
+                if (accounts.Count > 1)
+                    note = Join($"POP3 delivery folder for {string.Join(", ", accounts)} (their mail arrives together and cannot be told apart)", note);
+                else if (accounts.Count == 1)
+                    note = Join($"POP3 delivery folder for {accounts[0]}", note);
+                else
+                    note = Join(string.IsNullOrEmpty(accountAddress) ? "POP3 delivery folder" : $"POP3 delivery folder for {accountAddress}", note);
+            }
+            if (f.LocalOnly == true) note = Join(note, LocalOnlyNote);
             if (!f.MailFolder) note = Join(note, "Not a mail folder");
             list.Add(new SourceFolderInfo
             {
@@ -312,6 +340,9 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
         }
         return list;
     }
+
+    /// <summary>Note on a folder of an IMAP account that Outlook keeps on this computer only.</summary>
+    public const string LocalOnlyNote = "Only on this computer, not on the IMAP server: it can be migrated through Outlook only";
 
     public static SpecialFolder ToSpecial(string? defaultFolder) => defaultFolder switch
     {
@@ -334,23 +365,29 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
     private static string? NullIfEmpty(string? s) => string.IsNullOrEmpty(s) ? null : s;
     private static bool SameFile(string a, string b) => string.Equals(a.Replace('/', '\\').TrimEnd('\\'), b.Replace('/', '\\').TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
 
-    private static void TryDelete(string path)
+    /// <summary>
+    /// Removes what a crashed or killed agent or helper left behind: converted messages ("mb-*.eml") and the
+    /// helper's attachment work directories ("mbh-*"). Nothing else in the directory is touched. Safe to call at
+    /// start-up; files that are in use are skipped. Returns how many files and directories were removed.
+    /// </summary>
+    public static int SweepTempDirectory(string tempDirectory, TimeSpan olderThan)
     {
-        try { File.Delete(path); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-    }
-
-    /// <summary>Removes converted messages a crashed agent left behind. Safe to call at start-up; ignores files in use.</summary>
-    public static void SweepTempDirectory(string tempDirectory, TimeSpan olderThan)
-    {
+        var removed = 0;
         try
         {
-            if (!Directory.Exists(tempDirectory)) return;
+            if (!Directory.Exists(tempDirectory)) return 0;
             var cutoff = DateTime.UtcNow - olderThan;
             foreach (var file in Directory.EnumerateFiles(tempDirectory, "mb-*.eml"))
-                if (File.GetLastWriteTimeUtc(file) < cutoff) TryDelete(file);
+                if (File.GetLastWriteTimeUtc(file) <= cutoff && OutlookTempFiles.TryDelete(file)) removed++;
+            foreach (var directory in Directory.EnumerateDirectories(tempDirectory, "mbh-*"))
+            {
+                if (Directory.GetLastWriteTimeUtc(directory) > cutoff) continue;
+                try { Directory.Delete(directory, recursive: true); removed++; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return removed;
     }
 
     public async ValueTask DisposeAsync()
@@ -361,18 +398,68 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
     }
 }
 
-/// <summary>Creates connectors that all share one helper process per helper executable.</summary>
-public sealed class OutlookSourceConnectorFactory(string helperPath, string? tempDirectory = null, OutlookHelperOptions? options = null) : ISourceConnectorFactory
+/// <summary>
+/// Creates connectors that all share one helper process per helper executable. The agent creates one factory
+/// when it starts; at that moment no conversion can be in progress, so everything an earlier run left in the
+/// temporary directory (converted messages, attachment work directories) is removed there and then.
+/// </summary>
+public sealed class OutlookSourceConnectorFactory : ISourceConnectorFactory
 {
+    private readonly string _helperPath;
+    private readonly string? _tempDirectory;
+    private readonly OutlookHelperOptions? _options;
+
+    public OutlookSourceConnectorFactory(string helperPath, string? tempDirectory = null, OutlookHelperOptions? options = null)
+    {
+        _helperPath = helperPath;
+        _tempDirectory = tempDirectory;
+        _options = options;
+        if (tempDirectory != null) LeftoversRemoved = OutlookSourceConnector.SweepTempDirectory(tempDirectory, TimeSpan.Zero);
+    }
+
+    /// <summary>How many leftover files and directories of an earlier run were removed when the factory was created.</summary>
+    public int LeftoversRemoved { get; }
+
     public ISourceConnector Create(SourceAccount account)
     {
         if (account.Kind != SourceKind.Outlook) throw new ArgumentException($"Account '{account.Name}' is not an Outlook account.", nameof(account));
-        var lease = SharedOutlookHelper.Acquire(helperPath, options);
-        try { return new OutlookSourceConnector(account, lease.Client, tempDirectory, lease); }
+        var lease = SharedOutlookHelper.Acquire(_helperPath, _options);
+        try { return new OutlookSourceConnector(account, lease.Client, _tempDirectory, lease); }
         catch
         {
             _ = lease.DisposeAsync().AsTask();
             throw;
         }
+    }
+}
+
+/// <summary>Removal of converted messages nobody will read any more.</summary>
+internal static class OutlookTempFiles
+{
+    public static bool TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>
+    /// Deletes the file now, or – while the helper still holds it open – a little later. Never throws. What cannot
+    /// be removed even then is removed by the sweep at the next start.
+    /// </summary>
+    public static void DeleteSoon(string path)
+    {
+        if (string.IsNullOrEmpty(path) || TryDelete(path)) return;
+        _ = Task.Run(async () =>
+        {
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1 << attempt)).ConfigureAwait(false);
+                if (TryDelete(path)) return;
+            }
+        });
     }
 }

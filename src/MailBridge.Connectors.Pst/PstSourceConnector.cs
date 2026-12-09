@@ -85,6 +85,11 @@ public sealed class PstSourceConnector : ISourceConnector
         _factory = readerFactory ?? new XstReaderFactory();
     }
 
+    /// <summary>Capability warning shown when the PST reader cannot read Outlook categories.</summary>
+    public const string CategoriesNotCarriedWarning =
+        "Outlook categories are not carried over from PST files: the PST reader cannot read them, so migrated messages arrive without their categories. " +
+        "Which messages had categories cannot be told either. If categories matter, attach the PST in Classic Outlook and migrate it through the Outlook connector.";
+
     public SourceKind Kind => SourceKind.Pst;
 
     public SourceCapabilities Capabilities
@@ -101,6 +106,8 @@ public sealed class PstSourceConnector : ISourceConnector
                 warnings.Add("The PST reader does not expose node ids: folders are identified by path and messages by a composite key, so a renamed folder looks like a new one.");
             if (_factory.RequiresWriteAccess)
                 warnings.Add("The PST reader needs write access, so MailBridge works on a private copy of the file; the original is never opened for writing.");
+            if (!_factory.ReadsCategories)
+                warnings.Add(CategoriesNotCarriedWarning);
             return new SourceCapabilities
             {
                 StableFolderIds = _factory.ExposesNodeIds,
