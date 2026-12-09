@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using MailBridge.Core;
 using MailBridge.Storage;
@@ -17,7 +18,7 @@ public sealed class MigrationEngine : IAsyncDisposable
     private readonly Dictionary<string, Task> _accountTasks = new();
     private CancellationTokenSource? _cts;
     private readonly List<Task> _loops = [];
-    private DateTimeOffset _lastDailyReconcile;
+    private Task? _fullReconcile;
 
     public EngineContext Context { get; }
     public ScanService Scanner { get; }
@@ -58,26 +59,99 @@ public sealed class MigrationEngine : IAsyncDisposable
     {
         Context.CleanTemp();
         var uncertain = Executor.RecoverInFlight();
+        Store.Db.Exec("UPDATE scan SET finished=?, error='interrupted' WHERE finished IS NULL", Context.Now);
         var integrity = Store.Db.IntegrityCheck();
         if (integrity != "ok")
             Store.RaiseIssue(IssueSeverity.Error, "database-integrity", "local", $"The local state database failed its integrity check: {integrity}", "Stop MailBridge and restore the database from a backup, or start a new migration state. Ownership cannot be rebuilt from content alone.");
         // A heartbeat that stopped long ago means changes may have happened unobserved: record the gap and force reconciliation.
+        HeartbeatStep(afterRestart: true);
+        if (uncertain > 0) Store.Activity(null, null, "recovery", "observed", detail: $"{uncertain} write(s) were interrupted; each will be inspected before any retry");
+        Executor.RefreshPriorities();
+        Context.RequestReplan();
+    }
+
+    /// <summary>
+    /// Record that the engine is alive. A heartbeat that is suddenly old means nothing was watching in between
+    /// (the process was not running, or the computer slept): the gap is recorded and every folder is listed
+    /// again. Returns true when a gap was found. Runs on its own timer, so slow work elsewhere in the engine can
+    /// neither delay it nor be mistaken for a gap.
+    /// </summary>
+    public bool HeartbeatStep(bool afterRestart = false)
+    {
         var now = Context.Now;
+        var gap = false;
         if (long.TryParse(Store.GetMeta("heartbeat"), out var hb))
         {
             var last = DateTimeOffset.FromUnixTimeMilliseconds(hb);
             if (now - last > TimeSpan.FromSeconds(Math.Max(180, Context.Settings.IncrementalPollSeconds * 3)))
             {
-                Store.SetMeta("monitoringGap", $"{hb}|{now.ToUnixTimeMilliseconds()}");
+                // The sequence number marks the end of the gap: only a scan that starts after it closes the gap.
+                Store.SetMeta("monitoringGap", $"{hb}|{now.ToUnixTimeMilliseconds()}|{Store.NextSeq()}");
                 Store.Db.Exec("UPDATE source_folder SET hint=1");
-                Store.Activity(null, null, "gap-detected", "observed", detail: $"not running between {last:u} and {now:u}; all folders will be reconciled");
+                Store.Activity(null, null, "gap-detected", "observed", detail: afterRestart
+                    ? $"not running between {last:u} and {now:u}; all folders will be reconciled"
+                    : $"not monitoring between {last:u} and {now:u} (sleep or suspension); all folders will be reconciled");
+                gap = true;
+                Wake();
             }
         }
-        if (uncertain > 0) Store.Activity(null, null, "recovery", "observed", detail: $"{uncertain} write(s) were interrupted; each will be inspected before any retry");
         Store.SetMeta("heartbeat", now.ToUnixTimeMilliseconds().ToString());
+        CloseMonitoringGapIfReconciled();
+        return gap;
+    }
+
+    /// <summary>
+    /// The gap record is what status shows as "changes may have been missed". It is removed once every monitored
+    /// folder has completed a listing that started after the gap ended. The activity log keeps the gap itself.
+    /// </summary>
+    public bool CloseMonitoringGapIfReconciled()
+    {
+        var gap = Store.GetMeta("monitoringGap")?.Split('|');
+        if (gap == null) return false;
+        var beganAt = long.TryParse(gap[0], out var from) ? DateTimeOffset.FromUnixTimeMilliseconds(from) : (DateTimeOffset?)null;
+        var endedAt = gap.Length >= 2 && long.TryParse(gap[1], out var to) ? DateTimeOffset.FromUnixTimeMilliseconds(to) : Context.Now;
+        var endSeq = gap.Length >= 3 && long.TryParse(gap[2], out var seq) ? seq : (long?)null;
+        var enabled = Store.SourceAccounts().Where(a => a.Enabled).Select(a => a.Id).ToHashSet();
+        var monitored = Store.Folders().Where(f => f.Present && enabled.Contains(f.AccountId)
+            && Context.TargetsFor(f, includePaused: true).Any(t => t.Target.Mapping.Monitor && t.Target.Mapping.History != HistoryMode.HistoricalOnly));
+        foreach (var f in monitored)
+        {
+            if (f.LastCompleteStarted == null) return false;
+            if (endSeq != null ? f.StartSeq <= endSeq : f.LastCompleteStarted < endedAt) return false;
+        }
+        Store.Db.Exec("DELETE FROM meta WHERE key='monitoringGap'");
+        Store.Activity(null, null, "gap-closed", "observed", detail: $"the gap in monitoring from {beganAt:u} to {endedAt:u} is closed: every monitored folder has been listed completely since it ended");
+        return true;
     }
 
     // ---- deterministic steps -----------------------------------------------------------------------
+
+    /// <summary>
+    /// What scan, if any, a folder is due for now. An incomplete listing is not repeated on every pass: without a
+    /// change notification it is retried at the reconciliation interval, with one no more often than the poll interval.
+    /// </summary>
+    private string? DueScan(FolderRow folder, bool force, DateTimeOffset now)
+    {
+        var targets = Context.TargetsFor(folder);
+        if (targets.Count == 0) return null;
+        if (force) return "delta";
+        var s = Context.Settings;
+        var sinceAttempt = now - (folder.LastScanStarted ?? DateTimeOffset.MinValue);
+        if (folder.IncompleteSince != null)
+        {
+            if (folder.Hint) return sinceAttempt >= TimeSpan.FromSeconds(s.IncrementalPollSeconds) ? "hint" : null;
+            return sinceAttempt >= TimeSpan.FromSeconds(s.LightReconcileSeconds) ? "reconcile" : null;
+        }
+        if (folder.Hint) return "hint";
+        var inventoried = targets.All(t => Store.Db.Scalar<long?>("SELECT inventoried_at FROM set_folder WHERE set_id=? AND folder_id=?", t.Set.Id, folder.Id) != null);
+        if (folder.LastCompleteStarted == null || !inventoried) return "initial";
+        // A mapping that does not monitor took its snapshot; it is only listed again on request.
+        if (targets.All(t => t.Target.Mapping.History == HistoryMode.HistoricalOnly || !t.Target.Mapping.Monitor)) return null;
+        // The reconciliation listing is due by the last listing that was really fetched: polls answered by an
+        // unchanged change token do not postpone it.
+        if (now - (folder.LastListed ?? folder.LastCompleteStarted.Value) >= TimeSpan.FromSeconds(s.LightReconcileSeconds)) return "reconcile";
+        return sinceAttempt >= TimeSpan.FromSeconds(s.IncrementalPollSeconds) ? "poll" : null;
+    }
 
     public async Task<bool> AccountCycleAsync(SourceAccount account, bool forceAll, CancellationToken ct)
     {
@@ -85,36 +159,56 @@ public sealed class MigrationEngine : IAsyncDisposable
         var breaker = Context.SourceBreaker(account.Id);
         if (breaker.Blocks(Context.Now)) return false;
         var s = Context.Settings;
-        var now = Context.Now;
         var scope = "src:" + account.Id;
         var progressed = false;
         try
         {
+            var now = Context.Now;
             var discovered = long.TryParse(Store.GetMeta("discovered:" + account.Id), out var d) ? DateTimeOffset.FromUnixTimeMilliseconds(d) : (DateTimeOffset?)null;
             if (forceAll || discovered == null || Store.GetMeta("rediscover:" + account.Id) == "1" || now - discovered.Value >= TimeSpan.FromSeconds(s.FolderDiscoverySeconds))
                 await Scanner.DiscoverAsync(account, ct);
 
-            // Hinted folders first (push notifications, correlation requests), then by staleness.
-            var folders = Store.Folders(account.Id).Where(f => f.Present && f.Selectable).OrderByDescending(f => f.Hint).ThenBy(f => f.LastScanStarted ?? DateTimeOffset.MinValue).ToList();
-            foreach (var folder in folders)
+            // Each folder gets one turn per cycle: folders with a change notification first, then by staleness. The
+            // order is worked out again before every turn, so a notification that arrives while another folder is
+            // being read is served next instead of after the whole inventory. Between two ordinary turns at most one
+            // folder that already had its turn is read again, so notifications cannot starve the remaining folders.
+            var served = new HashSet<long>();
+            var extraTurn = false;
+            while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                var targets = Context.TargetsFor(folder);
-                if (targets.Count == 0) continue;
-                var snapshotOnly = targets.All(t => t.Target.Mapping.History == HistoryMode.HistoricalOnly || !t.Target.Mapping.Monitor);
-                var inventoried = targets.All(t => Store.Db.Scalar<long?>("SELECT inventoried_at FROM set_folder WHERE set_id=? AND folder_id=?", t.Set.Id, folder.Id) != null);
-                ScanOutcome outcome;
-                if (folder.Hint || forceAll || folder.LastCompleteStarted == null || !inventoried)
+                now = Context.Now;
+                var due = Store.Folders(account.Id).Where(f => f.Present && f.Selectable)
+                    .Select(f => (Folder: f, Kind: DueScan(f, forceAll && !served.Contains(f.Id), now)))
+                    .Where(x => x.Kind != null).ToList();
+                var next = due.Where(x => !served.Contains(x.Folder.Id)).OrderByDescending(x => x.Folder.Hint).ThenBy(x => x.Folder.LastScanStarted ?? DateTimeOffset.MinValue).FirstOrDefault();
+                if (next.Folder == null) break;   // every folder had its turn; later notifications start the next cycle
+                if (!next.Folder.Hint && !extraTurn && due.Where(x => served.Contains(x.Folder.Id) && x.Folder.Hint).OrderBy(x => x.Folder.LastScanStarted).FirstOrDefault() is { Folder: not null } again)
                 {
-                    if (snapshotOnly && inventoried && !folder.Hint && !forceAll) continue;
-                    outcome = await Scanner.ScanFolderAsync(account, folder, folder.Hint ? "hint" : forceAll ? "delta" : "initial", ct);
+                    next = again;
+                    extraTurn = true;
                 }
-                else if (snapshotOnly) continue;
-                else if (now - folder.LastCompleteStarted.Value >= TimeSpan.FromSeconds(s.LightReconcileSeconds))
-                    outcome = await Scanner.ScanFolderAsync(account, folder, "reconcile", ct);
-                else if (now - (folder.LastScanStarted ?? DateTimeOffset.MinValue) >= TimeSpan.FromSeconds(s.IncrementalPollSeconds))
-                    outcome = await Scanner.PollFolderAsync(account, folder, ct);
-                else continue;
+                else extraTurn = false;
+                served.Add(next.Folder.Id);
+
+                var current = next.Folder.Id;
+                // A long first inventory is read a page at a time. Between pages, folders that have been inventoried
+                // before and now have a notification are served: reading what is new in them is quick. Folders that
+                // still need their own first inventory wait for their turn.
+                async Task ServeNotifiedAsync(CancellationToken token)
+                {
+                    foreach (var f in Store.Folders(account.Id).Where(f => f.Present && f.Selectable && f.Hint && f.Id != current && f.LastCompleteStarted != null))
+                    {
+                        if (DueScan(f, false, Context.Now) is not { } kind) continue;
+                        served.Add(f.Id);
+                        var o = await Scanner.ScanFolderAsync(account, f, kind, token);
+                        progressed |= o.Added + o.Vanished > 0;
+                        if (o.Added + o.Vanished > 0) Wake();
+                    }
+                }
+                var outcome = next.Kind == "poll"
+                    ? await Scanner.PollFolderAsync(account, next.Folder, ct, ServeNotifiedAsync)
+                    : await Scanner.ScanFolderAsync(account, next.Folder, next.Kind!, ct, ServeNotifiedAsync);
                 progressed |= outcome.Added + outcome.Vanished > 0;
             }
             breaker.Success();
@@ -143,17 +237,30 @@ public sealed class MigrationEngine : IAsyncDisposable
         return progressed;
     }
 
-    public async Task<CorrelationSummary> CorrelateAsync(CancellationToken ct)
+    /// <summary>One complete correlation pass, including the look through the whole inventory for items to plan again.</summary>
+    public Task<CorrelationSummary> CorrelateAsync(CancellationToken ct) => CorrelateAsync(ct, sweep: true);
+
+    private async Task<CorrelationSummary> CorrelateAsync(CancellationToken ct, bool sweep)
     {
         await _correlateGate.WaitAsync(ct);
         try
         {
-            var summary = Correlation.Run();
+            if (sweep) Context.TakeReplanRequest();
+            var summary = Correlation.Run(sweep);
             // Full Mirror only, and only ever a proposal: nothing is deleted without an approved batch.
             if (!Store.GlobalPause) Correlation.ProposeSoftDeletes();
             return summary;
         }
         finally { _correlateGate.Release(); }
+    }
+
+    /// <summary>True when a folder with a rescan request could be scanned right now (its account is reachable and no back-off applies).</summary>
+    private bool RequestedScanIsDue()
+    {
+        var now = Context.Now;
+        foreach (var account in Store.SourceAccounts().Where(a => a.Enabled && !Context.SourceBreaker(a.Id).Blocks(now)))
+            if (Store.Folders(account.Id).Any(f => f.Present && f.Selectable && f.Hint && DueScan(f, false, now) != null)) return true;
+        return false;
     }
 
     /// <summary>
@@ -171,18 +278,13 @@ public sealed class MigrationEngine : IAsyncDisposable
             var summary = await CorrelateAsync(ct);
             progressed |= summary.Progress;
             progressed |= await Executor.FulfilContentRequestsAsync(ct) > 0;
-            var hinted = Store.Db.Scalar<long>("SELECT COUNT(*) FROM source_folder WHERE hint=1 AND present=1") > 0;
             foreach (var mailbox in Store.TargetMailboxes())
                 while (await Executor.ExecuteNextAsync(mailbox, ct)) progressed = true;
+            CloseMonitoringGapIfReconciled();
             Changed?.Invoke();
-            if (!progressed && !hinted) break;
-            if (!progressed && hinted && round > 3)
-            {
-                // Hints that cannot be satisfied (account unavailable) must not spin forever.
-                var reachable = Store.SourceAccounts().Any(a => a.Enabled && !Context.SourceBreaker(a.Id).Blocks(Context.Now)
-                    && Store.Db.Scalar<long>("SELECT COUNT(*) FROM source_folder WHERE hint=1 AND present=1 AND account_id=?", a.Id) > 0);
-                if (!reachable) break;
-            }
+            // Nothing moved in this round. Another round is only worth it when a requested rescan can run now:
+            // correlation asked for a folder to be confirmed, or an upload found its source message gone.
+            if (!progressed && !RequestedScanIsDue()) break;
         }
     }
 
@@ -197,6 +299,7 @@ public sealed class MigrationEngine : IAsyncDisposable
         {
             var m = Store.Mapping(mappingId) ?? throw new ArgumentException($"Unknown mapping '{mappingId}'.");
             Store.Db.Exec("UPDATE mapping SET json=? WHERE id=?", System.Text.Json.JsonSerializer.Serialize(m with { Paused = paused }, Store.Json), m.Id);
+            if (!paused) Store.Db.Exec("UPDATE operation SET next_attempt=0 WHERE set_id=? AND state=4 AND reason='mapping is paused'", m.SetId);
         }
         else if (setId != null)
         {
@@ -227,19 +330,42 @@ public sealed class MigrationEngine : IAsyncDisposable
         return n;
     }
 
+    /// <summary>
+    /// Try again. Failed and waiting operations are queued afresh. Operations that were blocked by something
+    /// outside MailBridge (a missing destination folder, a server without MOVE) are released to check whether
+    /// the cause has been fixed; operations waiting for an approval or a review decision are not touched. When
+    /// specific operations are named, an upload an engineer had cancelled is requested again.
+    /// </summary>
     public int Retry(string actor, IReadOnlyCollection<long>? operationIds = null)
     {
         var now = Store.Now;
-        int n;
-        if (operationIds == null)
-            n = Store.Db.Exec("UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason='retry requested' WHERE state IN (4,6)", OperationState.Retryable, now);
-        else
+        var (n, released) = Store.Db.Tx(() =>
         {
-            n = 0;
-            foreach (var id in operationIds)
-                n += Store.Db.Exec("UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason='retry requested' WHERE id=? AND state IN (4,6)", OperationState.Retryable, now, id);
-        }
+            int count;
+            if (operationIds == null)
+                count = Store.Db.Exec("UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason='retry requested' WHERE state IN (4,6)", OperationState.Retryable, now);
+            else
+            {
+                count = 0;
+                foreach (var id in operationIds)
+                {
+                    count += Store.Db.Exec("UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason='retry requested' WHERE id=? AND state IN (4,6)", OperationState.Retryable, now, id);
+                    var op = Store.Operation(id);
+                    if (op is not { Kind: OperationKind.Upload, State: OperationState.Cancelled } || !Store.IsEngineerDecision(op.Reason)) continue;
+                    // The engineer changed their mind about an upload they had cancelled: it is wanted again.
+                    if (Store.Db.Exec("UPDATE tracked_item SET disposition=?, upload_wanted=1, reason='upload requested again by an engineer' WHERE id=? AND disposition=?", Disposition.None, op.ItemId, Disposition.Declined) == 0) continue;
+                    Store.Db.Exec("UPDATE operation SET reason=? WHERE id=?", op.Reason + "; requested again later", id);
+                    count++;
+                }
+            }
+            var freed = Store.ReleaseFixableBlocks(operationIds: operationIds, reason: "retry requested; checking whether the cause has been fixed");
+            return (count + freed, freed);
+        });
+        // What the server can do is read when a connection is made. Released operations must see it as it is now
+        // (a server that offers MOVE at last), not as an idle pooled connection remembers it.
+        if (released > 0) _ = Executor.DropConnectionsAsync();
         Store.Audit(actor, "retry", $"operations={n}");
+        Context.RequestReplan();
         Wake();
         return n;
     }
@@ -256,11 +382,24 @@ public sealed class MigrationEngine : IAsyncDisposable
         Wake();
     }
 
-    public void ConfigurationChanged() { Context.InvalidateMapping(); Wake(); Changed?.Invoke(); }
+    /// <summary>Configuration was saved: drop cached mappings, re-order waiting work by the priorities as they are now, and look again.</summary>
+    public void ConfigurationChanged()
+    {
+        Context.InvalidateMapping();
+        Executor.RefreshPriorities();
+        Wake();
+        Changed?.Invoke();
+    }
 
+    /// <summary>
+    /// The safety stop halts every write to Microsoft 365: uploads, folder creation, moves, soft deletions and
+    /// flag changes. Operations wait without failing and without using their retry budget; scanning and
+    /// correlation continue, so status stays current. Releasing it lets the waiting work run straight away.
+    /// </summary>
     public void SetSafetyStop(bool on, string actor)
     {
         Store.Settings = Store.Settings with { SafetyStop = on };
+        if (!on) Store.Db.Exec("UPDATE operation SET next_attempt=0 WHERE state=4 AND reason=?", Executor.SafetyStopReason);
         Store.Audit(actor, on ? "safety-stop.engage" : "safety-stop.release", null);
         Wake();
         Changed?.Invoke();
@@ -272,6 +411,8 @@ public sealed class MigrationEngine : IAsyncDisposable
     /// <summary>
     /// Cutover check: final source checkpoint, drain, verify, then look once more for late arrivals.
     /// Changes nothing outside the mailbox copies; stopping monitoring remains an explicit engineer decision.
+    /// Late arrivals are mail first seen during the check, plus mail that arrived in a folder whose mapping does
+    /// not monitor after that mapping's snapshot: such mail is in the source and not in Microsoft 365.
     /// </summary>
     public async Task<CutoverReport> CutoverCheckAsync(VerifyLevel level, CancellationToken ct)
     {
@@ -281,10 +422,12 @@ public sealed class MigrationEngine : IAsyncDisposable
         // Recheck: did anything arrive while we were draining and verifying?
         var before = Store.Db.Scalar<long>("SELECT IFNULL(MAX(id),0) FROM tracked_item");
         await RunUntilIdleAsync(forceScan: true, ct);
-        var late = (int)Store.Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE id>?", before);
-        if (late > 0) verification = await VerifyAsync(level, ct);
+        var duringCheck = (int)Store.Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE id>?", before);
+        if (duringCheck > 0) verification = await VerifyAsync(level, ct);
+        var afterSnapshot = (int)StatusBuilder.ArrivedAfterSnapshot();
+        var late = duringCheck + afterSnapshot;
         var status = Status();
-        Store.Audit("engine", "cutover-check", $"{status.CutoverReadiness}; late arrivals={late}");
+        Store.Audit("engine", "cutover-check", $"{status.CutoverReadiness}; late arrivals={late} (during the check {duringCheck}, after a snapshot {afterSnapshot})");
         return new CutoverReport(status.CutoverReadiness, status.CutoverReasons, checkpoint, verification.Finished, late > 0, late, verification);
     }
 
@@ -294,14 +437,62 @@ public sealed class MigrationEngine : IAsyncDisposable
     {
         if (_cts != null) return;
         Recover();
+        Store.PruneActivity(Context.Settings.ActivityRetentionDays);
         _cts = new CancellationTokenSource();
         var ct = _cts.Token;
         _loops.Add(Task.Run(() => SchedulerLoopAsync(ct), ct));
         _loops.Add(Task.Run(() => ExecutorSupervisorAsync(ct), ct));
+        _loops.Add(Task.Run(() => HeartbeatLoopAsync(ct), ct));
+    }
+
+    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(15000, ct);
+                HeartbeatStep();
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex) { Context.Log.Write("error", $"heartbeat error: {ex.GetType().Name}: {ex.Message}"); }
+        }
+    }
+
+    /// <summary>
+    /// Daily full reconciliation: every folder is listed again and migrated copies are checked. Whether it is due
+    /// is decided from a time kept in the database, so restarting the agent, or a laptop that is switched off
+    /// every night, does not postpone it for ever. The verification runs as its own task, which is returned;
+    /// scanning and the heartbeat carry on beside it. Returns null when nothing was started.
+    /// </summary>
+    public Task? StartDueFullReconcile(CancellationToken ct)
+    {
+        var now = Context.Now;
+        if (!long.TryParse(Store.GetMeta("lastFullReconcile"), out var ms))
+        {
+            // First run: the initial inventory is the full reconciliation.
+            Store.SetMeta("lastFullReconcile", now.ToUnixTimeMilliseconds().ToString());
+            return null;
+        }
+        if (now - DateTimeOffset.FromUnixTimeMilliseconds(ms) < TimeSpan.FromSeconds(Context.Settings.FullReconcileSeconds)) return null;
+        if (Store.GlobalPause || _fullReconcile is { IsCompleted: false }) return null;   // stays due
+        Store.SetMeta("lastFullReconcile", now.ToUnixTimeMilliseconds().ToString());
+        Store.Db.Exec("UPDATE source_folder SET hint=1 WHERE present=1");
+        Store.Activity(null, null, "full-reconcile", "started", detail: "every folder is listed again and migrated copies are checked");
+        Store.PruneActivity(Context.Settings.ActivityRetentionDays);
+        Store.Db.Checkpoint();
+        Wake();
+        return _fullReconcile = Task.Run(async () =>
+        {
+            try { await VerifyAsync(VerifyLevel.Standard, ct); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Context.Log.Write("error", $"daily verification failed: {ex.GetType().Name}: {ex.Message}"); }
+        }, CancellationToken.None);
     }
 
     private async Task SchedulerLoopAsync(CancellationToken ct)
     {
+        var sinceSweep = Stopwatch.StartNew();
         while (!ct.IsCancellationRequested)
         {
             try
@@ -317,34 +508,14 @@ public sealed class MigrationEngine : IAsyncDisposable
                     }, ct);
                 }
                 await Task.WhenAny(Task.WhenAll(_accountTasks.Values), Task.Delay(2000, ct));
-                var summary = await CorrelateAsync(ct);
+                // The look through the whole inventory runs when something may have left an item without a plan
+                // (a cancellation, a configuration change, a restart) and otherwise a few times a minute.
+                var sweep = Context.TakeReplanRequest() || sinceSweep.Elapsed >= TimeSpan.FromSeconds(15);
+                if (sweep) sinceSweep.Restart();
+                var summary = await CorrelateAsync(ct, sweep);
                 await Executor.FulfilContentRequestsAsync(ct);
-                var now = Context.Now;
-                // The process can stay alive across sleep or hibernation: a heartbeat that is suddenly old is a gap too.
-                if (long.TryParse(Store.GetMeta("heartbeat"), out var hb))
-                {
-                    var last = DateTimeOffset.FromUnixTimeMilliseconds(hb);
-                    if (now - last > TimeSpan.FromSeconds(Math.Max(180, Context.Settings.IncrementalPollSeconds * 3)))
-                    {
-                        Store.SetMeta("monitoringGap", $"{hb}|{now.ToUnixTimeMilliseconds()}");
-                        Store.Db.Exec("UPDATE source_folder SET hint=1");
-                        Store.Activity(null, null, "gap-detected", "observed", detail: $"not monitoring between {last:u} and {now:u} (sleep or suspension); all folders will be reconciled");
-                    }
-                }
-                Store.SetMeta("heartbeat", now.ToUnixTimeMilliseconds().ToString());
-                if (now - _lastDailyReconcile >= TimeSpan.FromSeconds(Context.Settings.FullReconcileSeconds))
-                {
-                    var first = _lastDailyReconcile == default;
-                    _lastDailyReconcile = now;
-                    if (!first && !Store.GlobalPause)
-                    {
-                        // Daily full reconciliation: list every folder again, audit owned destination copies, propose approved-only deletions.
-                        Store.Db.Exec("UPDATE source_folder SET hint=1 WHERE present=1");
-                        await VerifyAsync(VerifyLevel.Standard, ct);
-                    }
-                    Store.PruneActivity(Context.Settings.ActivityRetentionDays);
-                    Store.Db.Checkpoint();
-                }
+                CloseMonitoringGapIfReconciled();
+                StartDueFullReconcile(ct);
                 Changed?.Invoke();
                 await _wake.WaitAsync(summary.Progress ? 100 : 1000, ct);
             }
@@ -404,7 +575,9 @@ public sealed class MigrationEngine : IAsyncDisposable
     {
         if (_cts == null) return;
         _cts.Cancel();
-        try { await Task.WhenAll(_loops.Concat(_accountTasks.Values)).WaitAsync(TimeSpan.FromSeconds(20)); } catch { /* cancelled or timed out */ }
+        var running = _loops.Concat(_accountTasks.Values).ToList();
+        if (_fullReconcile != null) running.Add(_fullReconcile);
+        try { await Task.WhenAll(running).WaitAsync(TimeSpan.FromSeconds(20)); } catch { /* cancelled or timed out */ }
         _loops.Clear();
         _accountTasks.Clear();
         _cts.Dispose();

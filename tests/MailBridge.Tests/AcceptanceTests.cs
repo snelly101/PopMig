@@ -98,12 +98,19 @@ public class AcceptanceTests
         foreach (var i in items.Take(40)) src.Move("Inbox", i, "A");
         rig.Time.Advance(TimeSpan.FromHours(9));
         await rig.RestartAsync();
+        var afterRestart = rig.Engine.Status();
+        Assert.Equal(TimeSpan.FromHours(9), afterRestart.MonitoringGapTo - afterRestart.MonitoringGapFrom);   // the gap is recorded, not hidden
+        Assert.Equal(4, afterRestart.PendingRescans);
+        Assert.NotEqual("Ready", afterRestart.CutoverReadiness);
         await rig.SyncAsync();
         await rig.SettleAsync();
         Assert.Equal(20, dst.Count("INBOX"));
         Assert.Equal(40, dst.Count("A"));
         Assert.Equal(60, dst.AppendCalls);
-        Assert.NotNull(rig.Engine.Status().MonitoringGapFrom);  // the gap is recorded, not hidden
+        Assert.Equal(40, dst.MoveCalls);
+        Assert.Null(rig.Engine.Status().MonitoringGapFrom);     // every folder was listed again: no longer open
+        Assert.Equal(1, rig.Activities("gap-detected"));        // the activity log keeps it
+        Assert.Equal(1, rig.Activities("gap-closed"));
     }
 
     [Fact]
@@ -238,7 +245,11 @@ public class AcceptanceTests
         await rig.SettleAsync();
         Assert.Equal(["moved by the user in M365"], dst.Subjects("Personal"));   // left exactly where the user put it
         Assert.Equal(0, dst.MoveCalls);
-        Assert.True(rig.Count("SELECT COUNT(*) FROM conflict") + rig.Count("SELECT COUNT(*) FROM issue") > 0);
+        Assert.Equal(1, dst.Total);                                               // and not re-created in the folder the source moved to
+        Assert.Equal(1, dst.AppendCalls);
+        Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));      // an explicit conflict, not a silent difference
+        Assert.Equal(1, rig.Bindings(Ownership.UserModified));
+        Assert.NotEqual("Ready", rig.Engine.Status().CutoverReadiness);
     }
 
     [Fact]
@@ -415,6 +426,12 @@ public class AcceptanceTests
         Assert.Equal(7, dst.AppendCalls);
         Assert.Equal(1, dst.Subjects("INBOX").Count(s => s == "after reset"));
         Assert.Equal(7, dst.Subjects("INBOX").Concat(dst.Subjects("A")).Distinct().Count());
+        Assert.Equal(0, dst.MoveCalls);                                           // no move on identifiers that no longer prove anything
+        Assert.Equal(7, dst.Count("INBOX"));
+        Assert.Equal(6, rig.Bindings(Ownership.Unknown));                         // ownership of the six is not fabricated back
+        Assert.Equal(1, rig.Bindings(Ownership.Created));                         // only the message uploaded after the reset is owned
+        Assert.Equal(1, rig.OpenIssues("target-uidvalidity"));
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE kind=? AND state IN (0,1,2,4,5)", OperationKind.Move));
     }
 
     [Fact]
@@ -446,14 +463,27 @@ public class AcceptanceTests
         src.Unavailable = true;                                   // PST disconnected, Outlook closed, permission lost
         src.Deliver("Inbox", Mime.Build("during outage"));
         await rig.SyncAsync();
+        rig.Time.Advance(TimeSpan.FromMinutes(10));               // well past the settlement window, still unreachable
+        await rig.SyncAsync();
         Assert.Equal(1, dst.Count("INBOX"));
-        Assert.NotEqual("Ready", rig.Engine.Status().CutoverReadiness);
-        Assert.Contains(rig.Engine.Status().Sources, s => s.State != "ok" && s.State != "Connected");
+        var during = rig.Engine.Status();
+        Assert.NotEqual("Ready", during.CutoverReadiness);
+        Assert.Equal("offline", during.State);
+        Assert.Equal("unavailable", Assert.Single(during.Sources).State);
+        Assert.False(during.UpToDate);
+        Assert.Equal(1, rig.OpenIssues("source-unavailable"));    // the outage is reported
+        // Unknown is not absent: nothing vanished, nothing departed, nothing was moved or queued for deletion.
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM tracked_item WHERE state<>0"));
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE kind<>?", OperationKind.Upload));
+        Assert.Equal(0, dst.MoveCalls);
 
         src.Unavailable = false;
         rig.Time.Advance(TimeSpan.FromMinutes(30));
         await rig.SyncAsync();
         Assert.Equal(2, dst.Count("INBOX"));
+        Assert.Equal(0, rig.OpenIssues("source-unavailable"));
+        Assert.Equal("connected", Assert.Single(rig.Engine.Status().Sources).State);
+        Assert.True(rig.Engine.Status().UpToDate);
     }
 
     [Fact]
@@ -479,13 +509,27 @@ public class AcceptanceTests
     {
         var (rig, src, dst) = Abc();
         await using var _ = rig;
+        // A second job into another mailbox runs at the same time and must not be affected.
+        var otherSource = rig.AddSource("other@old.example");
+        var otherMailbox = rig.AddMailbox("other@new.example", "tenant-b");
+        otherSource.Folder("Inbox");
+        rig.AddSet("other");
+        rig.Map("other", "other@old.example", "Inbox", "other@new.example", "INBOX");
+        for (var i = 0; i < 3; i++) otherSource.Deliver("Inbox", Mime.Build($"unaffected {i}"));
+
         dst.NextAppend = fault;
         for (var i = 0; i < 3; i++) src.Deliver("Inbox", Mime.Build($"refused {i}"));
         await rig.SyncAsync();
         Assert.True(dst.Count("INBOX") < 3);
+        Assert.Equal(3, otherMailbox.Count("INBOX"));             // the unaffected job continued
         var status = rig.Engine.Status();
         if (fault == Fault.Auth) Assert.True(status.AuthRequired);
         Assert.NotEqual("Ready", status.CutoverReadiness);
+        Assert.Equal(0, rig.Ops(OperationKind.Upload, OperationState.Failed));   // waiting, not failed
+        // Actionable: the affected mailbox is named with its state, the other one is healthy.
+        Assert.Equal(fault == Fault.Auth ? "auth-required" : fault == Fault.Quota ? "quota" : "connected", status.Targets.Single(t => t.Id == D).State);
+        Assert.Equal("connected", status.Targets.Single(t => t.Id == "other@new.example").State);
+        if (fault != Fault.Throttle) Assert.Equal(1, rig.OpenIssues(fault == Fault.Auth ? "auth-required" : "quota"));
 
         if (fault == Fault.Auth) await rig.Engine.AccountChangedAsync(D);   // the user signed in again
         rig.Time.Advance(TimeSpan.FromHours(2));
@@ -689,37 +733,81 @@ public class AcceptanceTests
         for (var i = 0; i < 3; i++) await rig.Engine.Executor.ExecuteNextAsync(mailbox, default);
 
         Assert.Equal(["urgent new mail"], dst.Subjects("INBOX"));               // delivered within a few operations
-        Assert.True(dst.Count("A") < 400);
+        Assert.Equal(22, dst.Count("A"));                                       // it went first, and the backfill carried straight on
         await rig.SyncAsync();
         Assert.Equal(400, dst.Count("A"));
+        Assert.Equal(401, dst.AppendCalls);
     }
 
     [Fact]
-    public async Task Global_pause_stops_all_writes_and_the_safety_stop_holds_moves_and_deletions()
+    public async Task Global_pause_stops_all_work_and_the_safety_stop_halts_every_write_to_microsoft_365()
     {
-        var (rig, src, dst) = Abc();
+        var (rig, src, dst) = Abc(set: s => s with { Switches = s.Switches with { ReadState = true } });
         await using var _ = rig;
         rig.Engine.Pause("engineer");
         var m = src.Deliver("Inbox", Mime.Build("paused"));
+        var read = src.Deliver("Inbox", Mime.Build("read later"));
         await rig.SyncAsync();
         Assert.Equal(0, dst.Total);
         rig.Engine.Resume("engineer");
         await rig.SyncAsync();
-        Assert.Equal(1, dst.Total);
+        Assert.Equal(2, dst.Total);
+        var foldersBefore = dst.FoldersCreated;
 
-        // The safety stop holds every change to existing destination mail; plain copying of new mail continues.
+        // The safety stop halts every write: uploads, folder creation, moves and flag changes.
         rig.Engine.SetSafetyStop(true, "engineer");
-        src.Move("Inbox", m, "A");
-        src.Deliver("Inbox", Mime.Build("still copied"));
+        src.Move("Inbox", m, "A");                                // would be a move (and would create the folder A)
+        src.Deliver("Inbox", Mime.Build("waits for the stop"));   // would be an upload
+        src.Deliver("B", Mime.Build("needs a new folder"));       // would create the folder B
+        read.Flags = MailFlags.Seen;                              // would be a flag change
         await rig.SyncAsync();
         await rig.SettleAsync();
+        Assert.Equal(2, dst.AppendCalls);
         Assert.Equal(0, dst.MoveCalls);
-        Assert.Equal(["paused", "still copied"], dst.Subjects("INBOX"));
+        Assert.Equal(0, dst.FlagCalls);
+        Assert.Equal(foldersBefore, dst.FoldersCreated);
+        Assert.Equal(["paused", "read later"], dst.Subjects("INBOX"));
+
+        // Scanning and correlation carried on, so status is current; the work waits and nothing has failed.
+        var stopped = rig.Engine.Status();
+        Assert.True(stopped.SafetyStop);
+        Assert.False(stopped.UpToDate);
+        Assert.Equal(3, stopped.QueueLive + stopped.QueueHistorical);   // the two uploads and the flag change
+        Assert.Equal(1, stopped.QueueMoves);
+        Assert.Equal(0, stopped.Failed);
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE state IN (0,4) AND attempts>0"));   // no retry budget was used
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE state IN (5,6)"));
+
         rig.Engine.SetSafetyStop(false, "engineer");
-        rig.Time.Advance(TimeSpan.FromMinutes(5));
         await rig.SyncAsync();
         Assert.Equal(["paused"], dst.Subjects("A"));
-        Assert.Equal(2, dst.AppendCalls);
+        Assert.Equal(["read later", "waits for the stop"], dst.Subjects("INBOX"));
+        Assert.Equal(["needs a new folder"], dst.Subjects("B"));
+        Assert.Equal(MailFlags.Seen, dst.Folders["INBOX"].Messages.Single(x => Rigs.Subject(x) == "read later").Flags);
+        Assert.Equal(4, dst.AppendCalls);
+        Assert.Equal(1, dst.MoveCalls);
+        Assert.Equal(1, dst.FlagCalls);
+    }
+
+    [Fact]
+    public async Task Safety_stop_engaged_while_a_message_is_being_read_defers_the_upload_without_writing()
+    {
+        var (rig, src, dst) = Abc();
+        await using var _ = rig;
+        src.Deliver("Inbox", Mime.Build("caught mid-way"));
+        await rig.ScanAndCorrelateAsync();
+        src.FetchDelay = TimeSpan.FromMilliseconds(400);
+        var mailbox = rig.Store.TargetMailboxes().Single();
+        var upload = Task.Run(() => rig.Engine.Executor.ExecuteNextAsync(mailbox, default));
+        await Rigs.UntilAsync(() => src.Fetches.Now == 1);        // the operation was picked before the stop
+        rig.Engine.SetSafetyStop(true, "engineer");
+        await upload;
+
+        Assert.Equal(0, dst.AppendCalls);
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM operation WHERE state=? AND attempts=0 AND reason=?", OperationState.Retryable, Executor.SafetyStopReason));
+        rig.Engine.SetSafetyStop(false, "engineer");              // releasing it lets the deferred work run at once
+        await rig.SyncAsync();
+        Assert.Equal(["caught mid-way"], dst.Subjects("INBOX"));
     }
 
     [Fact]

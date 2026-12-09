@@ -105,6 +105,14 @@ public sealed class TargetIndex(EngineContext ctx)
             ORDER BY t.uid
             """, r => (uint)r.L(0), folderRowId, headerFp, (long)minUid, mailboxId, path, (long)uidValidity);
 
+    /// <summary>As <see cref="Unclaimed"/>, with the size and internal date the server reported for each message.</summary>
+    public List<(uint Uid, long Size, DateTimeOffset? InternalDate)> UnclaimedDetails(string mailboxId, string path, long folderRowId, uint uidValidity, string headerFp, uint minUid) =>
+        Db.Query("""
+            SELECT t.uid, IFNULL(t.size,-1), t.internal_date FROM target_index t WHERE t.folder_id=? AND t.header_fp=? AND t.uid>=?
+              AND NOT EXISTS (SELECT 1 FROM binding b WHERE b.mailbox_id=? AND b.path=? AND b.uidvalidity=? AND b.uid=t.uid AND b.state IN (0,1,2))
+            ORDER BY t.uid
+            """, r => ((uint)r.L(0), r.L(1), r.D(2)), folderRowId, headerFp, (long)minUid, mailboxId, path, (long)uidValidity);
+
     public void Put(long folderRowId, uint uid, string headerFp, string? messageId, long size, DateTimeOffset? internalDate) =>
         Db.Exec("INSERT OR REPLACE INTO target_index(folder_id,uid,header_fp,message_id,size,internal_date) VALUES(?,?,?,?,?,?)", folderRowId, (long)uid, headerFp, messageId, size, internalDate);
 

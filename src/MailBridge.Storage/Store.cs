@@ -6,18 +6,19 @@ namespace MailBridge.Storage;
 
 public sealed record FolderRow(long Id, string AccountId, string ProviderId, string Path, SpecialFolder Special, bool Selectable, bool Present,
     string? Epoch, string? StatusToken, DateTimeOffset? LastScanStarted, DateTimeOffset? LastCompleteStarted, DateTimeOffset? LastCompleteFinished, string? LastError, long? ItemCount, string? Note,
-    DateTimeOffset FirstSeen, bool Hint, long StartSeq, long FinishSeq);
+    DateTimeOffset FirstSeen, bool Hint, long StartSeq, long FinishSeq, DateTimeOffset? LastListed = null, DateTimeOffset? IncompleteSince = null);
 
 public sealed record ItemRow(long Id, string SetId, long FolderId, string ItemId, string CorrKey, bool CorrStrong, string? HeaderFp, string? ContentFp,
     string? MessageId, long Size, DateTimeOffset? Received, DateTimeOffset? HeaderDate, MailFlags Flags, bool BodyAvailable, ItemState State, bool Classified,
-    Disposition Disposition, Lane Lane, string? Decision, string? Reason, DateTimeOffset ObservedAt, long FirstGen, long LastGen, DateTimeOffset? VanishedAt, string? Subject, long ObservedSeq);
+    Disposition Disposition, Lane Lane, string? Decision, string? Reason, DateTimeOffset ObservedAt, long FirstGen, long LastGen, DateTimeOffset? VanishedAt, string? Subject, long ObservedSeq,
+    long MovePending = 0, DepartureCause DepartureCause = DepartureCause.Unknown);
 
 public sealed record BindingRow(long Id, long? ItemId, string SetId, string? MappingId, string MailboxId, string Path, uint UidValidity, uint Uid,
     Ownership Ownership, BindingState State, VerificationLevel Verification, string? HeaderFp, string? ContentFp, long? Size, DateTimeOffset CreatedAt, string? Note);
 
 public sealed record OperationRow(long Id, OperationKind Kind, string SetId, long ItemId, long? BindingId, string MailboxId, Lane Lane, long Priority,
     OperationState State, int Attempts, DateTimeOffset NextAttempt, DateTimeOffset Created, DateTimeOffset Updated, int Revision, string? FromPath, string? ToPath,
-    string? Journal, string? ErrorClass, string? Error, string? Reason, long? ApprovalId, long? Size);
+    string? Journal, string? ErrorClass, string? Error, string? Reason, long? ApprovalId, long? Size, string? AccountId = null, int MappingPriority = 0);
 
 public sealed record ConflictRow(long Id, ConflictKind Kind, string? SetId, long? ItemId, long? BindingId, long? OperationId, ConflictStatus Status,
     DateTimeOffset Created, DateTimeOffset? Resolved, string Summary, string? Detail, string? Resolution, string? Reason);
@@ -92,7 +93,10 @@ public sealed class Store : IDisposable
     public List<Mapping> Mappings() => Db.Query("SELECT json FROM mapping ORDER BY id", r => JsonSerializer.Deserialize<Mapping>(r.S(0), Json)!);
     public Mapping? Mapping(string id) => Db.QueryOne("SELECT json FROM mapping WHERE id=?", r => JsonSerializer.Deserialize<Mapping>(r.S(0), Json)!, id);
     public DateTimeOffset? MappingBaseline(string id) => Database.Date(Db.Scalar<long?>("SELECT baseline_at FROM mapping WHERE id=?", id));
+    /// <summary>When every folder of a mapping that does not monitor had been inventoried: the moment its bounded snapshot was closed.</summary>
     public DateTimeOffset? MappingSnapshot(string id) => Database.Date(Db.Scalar<long?>("SELECT snapshot_at FROM mapping WHERE id=?", id));
+    /// <summary>When everything in the snapshot of a mapping that does not monitor had a destination copy or a recorded outcome.</summary>
+    public DateTimeOffset? MappingCompleted(string id) => Database.Date(Db.Scalar<long?>("SELECT completed_at FROM mapping WHERE id=?", id));
 
     /// <summary>
     /// Replace the mappings of a set and bump its revision. A mapping edit is configuration only:
@@ -114,6 +118,9 @@ public sealed class Store : IDisposable
                 Db.Exec("INSERT INTO mapping(id,set_id,json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json, set_id=excluded.set_id", m.Id, set.Id, JsonSerializer.Serialize(m with { SetId = set.Id }, Json));
             Db.Exec("INSERT INTO mapping_revision(set_id,revision,at,json,reason) VALUES(?,?,?,?,?)", set.Id, revision, Now,
                 JsonSerializer.Serialize(new { set = saved, mappings }, Json), reason);
+            // Saving the mapping is how an engineer fixes "folder missing" (new target, automatic creation on):
+            // operations blocked for such a cause get another look. They block again if nothing changed.
+            ReleaseFixableBlocks(set.Id, reason: "mapping saved; checking whether the cause has been fixed");
             Audit(actor, "mapping.save", $"set={set.Id} revision={revision} mappings={mappings.Count} reason={reason}");
             return saved;
         });
@@ -140,8 +147,8 @@ public sealed class Store : IDisposable
 
     // ---- folders ---------------------------------------------------------------------------
 
-    private const string FolderCols = "id,account_id,provider_id,path,special,selectable,present,epoch,status_token,last_scan_started,last_complete_started,last_complete_finished,last_error,item_count,note,first_seen,hint,start_seq,finish_seq";
-    private static FolderRow MapFolder(Row r) => new(r.L(0), r.S(1), r.S(2), r.S(3), r.E<SpecialFolder>(4), r.B(5), r.B(6), r.SN(7), r.SN(8), r.D(9), r.D(10), r.D(11), r.SN(12), r.LN(13), r.SN(14), r.D(15)!.Value, r.B(16), r.L(17), r.L(18));
+    private const string FolderCols = "id,account_id,provider_id,path,special,selectable,present,epoch,status_token,last_scan_started,last_complete_started,last_complete_finished,last_error,item_count,note,first_seen,hint,start_seq,finish_seq,last_listed,incomplete_since";
+    private static FolderRow MapFolder(Row r) => new(r.L(0), r.S(1), r.S(2), r.S(3), r.E<SpecialFolder>(4), r.B(5), r.B(6), r.SN(7), r.SN(8), r.D(9), r.D(10), r.D(11), r.SN(12), r.LN(13), r.SN(14), r.D(15)!.Value, r.B(16), r.L(17), r.L(18), r.D(19), r.D(20));
 
     public List<FolderRow> Folders(string? accountId = null) => accountId == null
         ? Db.Query($"SELECT {FolderCols} FROM source_folder ORDER BY account_id, path COLLATE NOCASE", MapFolder)
@@ -180,9 +187,11 @@ public sealed class Store : IDisposable
 
     // ---- tracked items -----------------------------------------------------------------------
 
-    public const string ItemCols = "id,set_id,folder_id,item_id,corr_key,corr_strong,header_fp,content_fp,message_id,size,received,header_date,flags,body_available,state,classified,disposition,lane,decision,reason,observed_at,first_gen,last_gen,vanished_at,subject,observed_seq";
+    public const string ItemCols = "id,set_id,folder_id,item_id,corr_key,corr_strong,header_fp,content_fp,message_id,size,received,header_date,flags,body_available,state,classified,disposition,lane,decision,reason,observed_at,first_gen,last_gen,vanished_at,subject,observed_seq,move_pending,departure_cause";
+    /// <summary><see cref="ItemCols"/> qualified with a table alias, for joins.</summary>
+    public static string ItemColsOf(string alias) => string.Join(",", ItemCols.Split(',').Select(c => alias + "." + c));
     public static ItemRow MapItem(Row r) => new(r.L(0), r.S(1), r.L(2), r.S(3), r.S(4), r.B(5), r.SN(6), r.SN(7), r.SN(8), r.L(9), r.D(10), r.D(11), (MailFlags)r.I(12), r.B(13),
-        r.E<ItemState>(14), r.B(15), r.E<Disposition>(16), r.E<Lane>(17), r.SN(18), r.SN(19), r.D(20)!.Value, r.L(21), r.L(22), r.D(23), r.SN(24), r.L(25));
+        r.E<ItemState>(14), r.B(15), r.E<Disposition>(16), r.E<Lane>(17), r.SN(18), r.SN(19), r.D(20)!.Value, r.L(21), r.L(22), r.D(23), r.SN(24), r.L(25), r.L(26), r.E<DepartureCause>(27));
 
     public ItemRow? Item(long id) => Db.QueryOne($"SELECT {ItemCols} FROM tracked_item WHERE id=?", MapItem, id);
 
@@ -200,28 +209,70 @@ public sealed class Store : IDisposable
 
     // ---- operations --------------------------------------------------------------------------
 
-    public const string OpCols = "id,kind,set_id,tracked_item_id,binding_id,mailbox_id,lane,priority,state,attempts,next_attempt,created,updated,revision,from_path,to_path,journal,error_class,error,reason,approval_id,size";
+    public const string OpCols = "id,kind,set_id,tracked_item_id,binding_id,mailbox_id,lane,priority,state,attempts,next_attempt,created,updated,revision,from_path,to_path,journal,error_class,error,reason,approval_id,size,account_id,mapping_priority";
     public static OperationRow MapOp(Row r) => new(r.L(0), r.E<OperationKind>(1), r.S(2), r.L(3), r.LN(4), r.S(5), r.E<Lane>(6), r.L(7), r.E<OperationState>(8), r.I(9),
-        r.D(10)!.Value, r.D(11)!.Value, r.D(12)!.Value, r.I(13), r.SN(14), r.SN(15), r.SN(16), r.SN(17), r.SN(18), r.SN(19), r.LN(20), r.LN(21));
+        r.D(10)!.Value, r.D(11)!.Value, r.D(12)!.Value, r.I(13), r.SN(14), r.SN(15), r.SN(16), r.SN(17), r.SN(18), r.SN(19), r.LN(20), r.LN(21), r.SN(22), r.I(23));
 
     public OperationRow? Operation(long id) => Db.QueryOne($"SELECT {OpCols} FROM operation WHERE id=?", MapOp, id);
 
-    /// <summary>Queue an operation unless a live one of the same kind already exists for the lineage. Returns its id or null.</summary>
+    /// <summary>Reason recorded when a person cancels a queued operation. An upload cancelled this way is never planned again by itself.</summary>
+    public const string CancelledByEngineer = "cancelled by the engineer";
+    /// <summary>Reason recorded when a person dismisses a held operation and keeps the destination as it is.</summary>
+    public const string KeptByEngineer = "engineer decision: destination left as it is";
+    /// <summary>Reason recorded when a person rejects an approval batch.</summary>
+    public const string RejectedByEngineer = "rejected by engineer";
+
+    /// <summary>True when the reason of a cancelled operation records a person's decision rather than an engine re-plan.</summary>
+    public static bool IsEngineerDecision(string? reason) => reason is CancelledByEngineer or KeptByEngineer or RejectedByEngineer;
+
+    /// <summary>
+    /// Queue an operation unless a live one of the same kind already exists for the lineage. Returns its id or null.
+    /// <paramref name="mappingPriority"/> is the priority of the mapping it was planned under (higher goes first).
+    /// </summary>
     public long? Enqueue(OperationKind kind, ItemRow item, string mailboxId, Lane lane, int revision, string? fromPath, string? toPath, string reason, long? bindingId = null,
-        OperationState state = OperationState.Planned, long? approvalId = null)
+        OperationState state = OperationState.Planned, long? approvalId = null, int mappingPriority = 0)
     {
         var active = Db.Scalar<long?>("SELECT id FROM operation WHERE tracked_item_id=? AND kind=? AND state IN (0,1,2,4,5)", item.Id, kind);
         if (active != null) return null;
         // Newest mail first inside a lane: priority is the negated received time.
         var priority = -(item.Received ?? item.ObservedAt).ToUnixTimeSeconds();
-        return Db.Insert("INSERT INTO operation(kind,set_id,tracked_item_id,binding_id,mailbox_id,lane,priority,state,created,updated,revision,from_path,to_path,reason,approval_id,size) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            kind, item.SetId, item.Id, bindingId, mailboxId, lane, priority, state, Now, Now, revision, fromPath, toPath, reason, approvalId, item.Size);
+        var accountId = Db.Scalar<string>("SELECT account_id FROM source_folder WHERE id=?", item.FolderId);
+        return Db.Insert("INSERT INTO operation(kind,set_id,tracked_item_id,binding_id,mailbox_id,lane,priority,state,created,updated,revision,from_path,to_path,reason,approval_id,size,account_id,mapping_priority) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            kind, item.SetId, item.Id, bindingId, mailboxId, lane, priority, state, Now, Now, revision, fromPath, toPath, reason, approvalId, item.Size, accountId, mappingPriority);
     }
 
-    public void SetOpState(long id, OperationState state, string? reason = null, string? errorClass = null, string? error = null, DateTimeOffset? nextAttempt = null)
+    /// <summary>
+    /// Change the state of an operation. A finished operation (verified or cancelled) is never brought back by
+    /// this: a failure handler that runs after someone cancelled the operation must not revive it.
+    /// </summary>
+    public bool SetOpState(long id, OperationState state, string? reason = null, string? errorClass = null, string? error = null, DateTimeOffset? nextAttempt = null)
     {
-        Db.Exec("UPDATE operation SET state=?, updated=?, reason=IFNULL(?,reason), error_class=?, error=?, next_attempt=IFNULL(?,next_attempt) WHERE id=?",
-            state, Now, reason, errorClass, error, nextAttempt, id);
+        return Db.Exec("UPDATE operation SET state=?, updated=?, reason=IFNULL(?,reason), error_class=?, error=?, next_attempt=IFNULL(?,next_attempt) WHERE id=? AND state NOT IN (3,7)",
+            state, Now, reason, errorClass, error, nextAttempt, id) > 0;
+    }
+
+    /// <summary>
+    /// Put an operation aside until <paramref name="until"/> without using its retry budget. An uncertain
+    /// operation stays uncertain; a finished one is left alone.
+    /// </summary>
+    public bool DeferOp(long id, string reason, DateTimeOffset until) =>
+        Db.Exec("UPDATE operation SET state=CASE WHEN state=2 THEN 2 ELSE 4 END, updated=?, reason=?, error_class=NULL, error=NULL, next_attempt=? WHERE id=? AND state IN (0,2,4)",
+            Now, reason, until, id) > 0;
+
+    /// <summary>
+    /// Release operations that were blocked by something outside MailBridge (<see cref="ErrorClass.Fixable"/>):
+    /// they are planned again and re-check their cause when they run. Operations waiting for an approval or a
+    /// review decision are not touched. Returns the number released.
+    /// </summary>
+    public int ReleaseFixableBlocks(string? setId = null, IReadOnlyCollection<long>? operationIds = null, string reason = "released to check whether the cause has been fixed")
+    {
+        var classes = string.Join(",", ErrorClass.Fixable.Select(c => "'" + c + "'"));
+        var sql = $"UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason=? WHERE state=5 AND approval_id IS NULL AND error_class IN ({classes})";
+        if (operationIds == null)
+            return setId == null ? Db.Exec(sql, OperationState.Planned, Now, reason) : Db.Exec(sql + " AND set_id=?", OperationState.Planned, Now, reason, setId);
+        var n = 0;
+        foreach (var id in operationIds) n += Db.Exec(sql + " AND id=?", OperationState.Planned, Now, reason, id);
+        return n;
     }
 
     public long BeginAttempt(long opId, string journal)

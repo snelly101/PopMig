@@ -18,6 +18,11 @@ public sealed record CorrItem
     /// candidate of the group was observed still saw it (or the same listing contained both).
     /// </summary>
     public bool FreshlyConfirmed { get; init; }
+    /// <summary>
+    /// An upload of this occurrence has been sent, or may have been sent, and its outcome is not settled
+    /// (in flight, uncertain, or frozen for review). Whether a destination copy exists is therefore unknown.
+    /// </summary>
+    public bool UploadUnsettled { get; init; }
 }
 
 public sealed record CorrOutcome(long CandidateId, Decision Decision, long? MovedFromId, string Reason);
@@ -60,6 +65,14 @@ public static class Correlator
         {
             foreach (var p in stale) result.FoldersNeedingScan.Add(p.FolderId);
             foreach (var c in candidates) result.Outcomes.Add(new(c.Id, Decision.Deferred, null, "Waiting for a fresh scan of the folder(s) that held the same message."));
+            return result;
+        }
+
+        // An earlier occurrence that is gone while its upload is still unsettled may or may not have a destination
+        // copy. Deciding now would either upload a second copy or miss the move: wait for the upload's outcome.
+        if (peers.Any(p => p.State != ItemState.Present && p.UploadUnsettled))
+        {
+            foreach (var c in candidates) result.Outcomes.Add(new(c.Id, Decision.Deferred, null, "An upload of the earlier occurrence of this message has not settled yet; waiting for its outcome."));
             return result;
         }
 

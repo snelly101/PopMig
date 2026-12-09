@@ -159,6 +159,20 @@ public static class ErrorClass
     public const string Disk = "disk";
     public const string MoveUnsupported = "move-unsupported";
     public const string Transient = "transient";
+    /// <summary>The destination folder does not exist and the mapping does not allow creating it.</summary>
+    public const string FolderMissing = "folder-missing";
+    /// <summary>The recoverable Deleted Items folder could not be identified.</summary>
+    public const string TrashMissing = "trash-missing";
+
+    /// <summary>
+    /// Causes of a blocked operation that someone can remove outside MailBridge (create the folder, enable
+    /// automatic creation, a server that now offers MOVE). Operations blocked for one of these are released by
+    /// Retry and by saving the mapping; operations waiting for a decision are not.
+    /// </summary>
+    public static readonly IReadOnlyList<string> Fixable = [FolderMissing, MoveUnsupported, TrashMissing];
+
+    /// <summary>Refusals that concern one message or one capability, not the health of the account.</summary>
+    public static bool IsAccountFault(string errorClass) => errorClass is not (Item or MoveUnsupported or Disk or FolderMissing or TrashMissing);
 
     public static string Classify(Exception ex) => ex switch
     {

@@ -1,6 +1,7 @@
 namespace MailBridge.Core.Mappings;
 
-public sealed record SourceFolderRef(string AccountId, string FolderId, string Path, SpecialFolder Special = SpecialFolder.None);
+/// <param name="Selectable">False for a folder that can hold no mail (an IMAP container that cannot be selected, a calendar folder). Such a folder is never in scope itself; its subfolders are.</param>
+public sealed record SourceFolderRef(string AccountId, string FolderId, string Path, SpecialFolder Special = SpecialFolder.None, bool Selectable = true);
 
 public sealed record ResolvedTarget(Mapping Mapping, string TargetMailboxId, string TargetPath);
 
@@ -40,6 +41,7 @@ public sealed class MappingEngine
     /// <summary>The single target a source folder resolves to in a set, or null when it is out of scope.</summary>
     public ResolvedTarget? Resolve(string setId, SourceFolderRef folder)
     {
+        if (!folder.Selectable) return null;
         var path = PathUtil.Normalise(folder.Path);
         Mapping? best = null;
         var bestLen = -1;
@@ -51,6 +53,8 @@ public sealed class MappingEngine
             var child = !exact && m.IncludeChildren && PathUtil.IsDescendant(path, root);
             if (!exact && !child) continue;
             if (child && IsExcluded(m, folder, path)) continue;
+            // Automatic discovery off: only the subfolders that existed when the mapping was saved are in scope.
+            if (child && !m.DiscoverNewChildren && !m.KnownChildFolderIds.Contains(folder.FolderId)) continue;
             // An exact mapping always beats an inherited one; otherwise the deepest root wins.
             var rank = exact ? int.MaxValue : root.Length;
             if (rank > bestLen) { best = m; bestLen = rank; }
@@ -58,6 +62,25 @@ public sealed class MappingEngine
         if (best == null) return null;
         return new ResolvedTarget(best, best.TargetMailboxId, TargetPathFor(best, path));
     }
+
+    /// <summary>
+    /// The subfolders of a mapping's root that exist in the current catalogue, by provider id. Stored in
+    /// <see cref="Mapping.KnownChildFolderIds"/> when a mapping with <see cref="Mapping.DiscoverNewChildren"/>
+    /// switched off is saved, so that only those subfolders are included and later ones are left out.
+    /// </summary>
+    public List<string> ChildFolderIds(Mapping m)
+    {
+        var root = RootPath(m);
+        return _pathById.Where(kv => kv.Key.Account == m.SourceAccountId && PathUtil.IsDescendant(kv.Value, root))
+            .OrderBy(kv => kv.Value, StringComparer.OrdinalIgnoreCase).Select(kv => kv.Key.FolderId).ToList();
+    }
+
+    /// <summary>
+    /// The mapping as it should be stored: with automatic discovery off, <see cref="Mapping.KnownChildFolderIds"/>
+    /// becomes the list of subfolders that exist now; otherwise the list is emptied, because it is not consulted.
+    /// </summary>
+    public Mapping WithKnownChildren(Mapping m) =>
+        m with { KnownChildFolderIds = m.IncludeChildren && !m.DiscoverNewChildren ? ChildFolderIds(m) : [] };
 
     private bool IsExcluded(Mapping m, SourceFolderRef folder, string path)
     {
@@ -113,7 +136,22 @@ public sealed class MappingEngine
                 findings.Add(Err("range-inverted", $"Mapping '{m.SourcePath}' has a date range that ends before it starts.", m));
             if (m.Flatten && m.IncludeChildren)
                 findings.Add(Info("flatten", $"'{m.SourcePath}' and all its subfolders are flattened into '{m.TargetPath}'. Moves between those subfolders will not change the destination.", m));
+            if (m.IncludeChildren && !m.DiscoverNewChildren)
+            {
+                var known = m.KnownChildFolderIds.ToHashSet();
+                var current = ChildFolderIds(m);
+                var included = current.Count(known.Contains);
+                var leftOut = current.Count(id => !known.Contains(id) && !m.ExcludedFolderIds.Contains(id));
+                findings.Add(Info("children-fixed", leftOut == 0
+                    ? $"'{m.SourcePath}' includes its {included} existing subfolder(s). Subfolders created later will not be included, because automatic discovery is switched off for this mapping."
+                    : $"'{m.SourcePath}' includes {included} subfolder(s). {leftOut} other subfolder(s) are left out, because automatic discovery is switched off for this mapping and they were not there when it was saved.", m));
+            }
         }
+
+        foreach (var s in sets.Where(s => s.Switches.Categories))
+            findings.Add(new MappingFinding(IssueSeverity.Info, "categories-unsupported",
+                $"Replication set '{s.Name}' has the categories switch on. Categories are not synchronised: IMAP, which carries the mail into Exchange Online, cannot represent them. The switch has no effect.",
+                _bySet[s.Id].Select(m => m.Id).ToList()));
 
         // Same source folder mapped twice inside one set: a set must be a function folder → one target.
         foreach (var g in _mappings.GroupBy(m => (m.SetId, m.SourceAccountId, Root: RootPath(m).ToLowerInvariant())).Where(g => g.Count() > 1))
@@ -178,6 +216,18 @@ public sealed class MappingEngine
             if (sources > 1 && g.Any(r => !r.M.Flatten))
                 findings.Add(new MappingFinding(IssueSeverity.Info, "fan-in",
                     $"{sources} source folders are combined into '{g.First().Target}'. This is allowed; each message is tracked separately.", g.Select(r => r.M.Id).Distinct().ToList()));
+        }
+
+        // The same source folder arriving in the same destination folder through two replication sets: each set
+        // tracks its own copies, so every message would be uploaded once per set.
+        foreach (var g in resolved.GroupBy(r => (r.M.TargetMailboxId, Path: r.Target.ToLowerInvariant(), r.F.AccountId, r.F.FolderId)))
+        {
+            var viaSets = g.Select(r => r.M.SetId).Distinct().ToList();
+            if (viaSets.Count < 2) continue;
+            var names = viaSets.Select(id => setById.TryGetValue(id, out var s) ? $"'{s.Name}'" : $"'{id}'");
+            findings.Add(new MappingFinding(IssueSeverity.Error, "duplicate-target",
+                $"'{g.First().F.Path}' is copied to '{g.First().Target}' in the same mailbox by replication sets {string.Join(" and ", names)}. Every message would be uploaded once per set. Remove one of the mappings, or give each set its own target folder.",
+                g.Select(r => r.M.Id).Distinct().ToList()));
         }
 
         // Fan-in with conflicting policies: the same target folder fed by sets that disagree about moves.

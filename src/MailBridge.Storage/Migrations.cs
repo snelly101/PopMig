@@ -10,6 +10,7 @@ public static class Migrations
     public static readonly IReadOnlyList<(int Version, string Name, string Sql)> All =
     [
         (1, "initial schema", V1),
+        (2, "pending moves, departure causes, listing schedule, operation ordering", V2),
     ];
 
     public static int Apply(Database db)
@@ -220,5 +221,40 @@ public static class Migrations
             run_id INTEGER NOT NULL, set_id TEXT NOT NULL, mapping_id TEXT, source_account TEXT, source_path TEXT,
             mailbox_id TEXT, target_path TEXT, json TEXT NOT NULL);
         CREATE INDEX ix_vresult_run ON verification_result(run_id);
+        """;
+
+    private const string V2 = """
+        -- A proven source move that still has to be mirrored at the destination. Written in the same transaction
+        -- that relocates the lineage, so the move survives a crash before its operation is queued. The value is
+        -- the lowest operation id that can belong to this move (0 = nothing pending).
+        ALTER TABLE tracked_item ADD COLUMN move_pending INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX ix_item_move_pending ON tracked_item(set_id) WHERE move_pending <> 0;
+
+        -- DepartureCause: how the occurrence was found to be gone. Only 1 (absent from a complete listing on a
+        -- source where absence is meaningful) can ever lead to a soft-delete proposal.
+        ALTER TABLE tracked_item ADD COLUMN departure_cause INTEGER NOT NULL DEFAULT 0;
+
+        -- 1 = the occurrence needs an upload operation that has not been queued yet: the set's queue was full
+        -- (historical work waits for room) or an earlier plan fell away and it is to be planned again.
+        ALTER TABLE tracked_item ADD COLUMN upload_wanted INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX ix_item_upload_wanted ON tracked_item(set_id, lane, received DESC) WHERE upload_wanted = 1 AND state = 0;
+
+        -- Start of the newest complete listing that was really fetched. A poll answered by an unchanged change
+        -- token refreshes last_complete_started but not this, so the periodic reconciliation listing still runs.
+        ALTER TABLE source_folder ADD COLUMN last_listed INTEGER;
+        UPDATE source_folder SET last_listed = last_complete_started;
+        -- Set while the newest listing of the folder was incomplete; such a folder is retried at the
+        -- reconciliation interval instead of on every pass.
+        ALTER TABLE source_folder ADD COLUMN incomplete_since INTEGER;
+
+        -- Ordering of work: source account (fair turns between accounts that share a mailbox) and the priority
+        -- of the mapping the operation was planned under.
+        ALTER TABLE operation ADD COLUMN account_id TEXT;
+        ALTER TABLE operation ADD COLUMN mapping_priority INTEGER NOT NULL DEFAULT 0;
+        UPDATE operation SET account_id = (
+            SELECT f.account_id FROM tracked_item i JOIN source_folder f ON f.id = i.folder_id WHERE i.id = operation.tracked_item_id);
+        CREATE INDEX ix_operation_item ON operation(tracked_item_id, kind, id);
+        CREATE INDEX ix_operation_set ON operation(set_id, kind, state);
+        CREATE INDEX ix_operation_turn ON operation(mailbox_id, state, lane, account_id, mapping_priority, priority);
         """;
 }

@@ -51,6 +51,27 @@ public static class Mime
     }
 }
 
+/// <summary>Counts work in flight and remembers the highest number seen at once.</summary>
+public sealed class ConcurrencyMeter
+{
+    private int _now, _peak;
+    public int Peak => Volatile.Read(ref _peak);
+    public int Now => Volatile.Read(ref _now);
+    public void Reset() => Volatile.Write(ref _peak, Volatile.Read(ref _now));
+    public IDisposable Enter()
+    {
+        var n = Interlocked.Increment(ref _now);
+        int seen;
+        while (n > (seen = Volatile.Read(ref _peak)) && Interlocked.CompareExchange(ref _peak, n, seen) != seen) { }
+        return new Exit(this);
+    }
+    private sealed class Exit(ConcurrencyMeter meter) : IDisposable
+    {
+        private int _done;
+        public void Dispose() { if (Interlocked.Exchange(ref _done, 1) == 0) Interlocked.Decrement(ref meter._now); }
+    }
+}
+
 public sealed class SynItem
 {
     public required string Id { get; init; }
@@ -73,6 +94,12 @@ public sealed class SynFolder
     public bool IncompleteListing { get; set; }
     /// <summary>Hidden from folder discovery (permission loss).</summary>
     public bool Hidden { get; set; }
+    /// <summary>False models a folder that holds no mail: a calendar folder, an IMAP container that cannot be selected.</summary>
+    public bool Selectable { get; set; } = true;
+    /// <summary>How many times the folder's items were listed.</summary>
+    public int Listings { get; internal set; }
+    /// <summary>Listings of this folder in flight; more than one at once means two scans overlapped.</summary>
+    public ConcurrencyMeter ListingsInFlight { get; } = new();
 }
 
 /// <summary>
@@ -92,7 +119,34 @@ public sealed class SyntheticStore
     public bool DisappearanceMeaningful { get; set; } = true;
     public int FetchCount { get; private set; }
     public int WritesAttempted => 0;   // there is deliberately no write path
+    /// <summary>Message fetches in flight, to observe how many the engine runs at once against this account.</summary>
+    public ConcurrencyMeter Fetches { get; } = new();
+    /// <summary>Makes every message fetch take this long, so concurrent fetches overlap observably.</summary>
+    public TimeSpan FetchDelay { get; set; }
+    /// <summary>Called (outside the store's lock) each time metadata for a page of items has been read: folder path and page size.</summary>
+    public Action<string, int>? MetadataPageRead { get; set; }
+    /// <summary>Calls to list the folders of the account.</summary>
+    public int Discoveries { get; internal set; }
+    /// <summary>Folder paths in the order their items were listed.</summary>
+    public List<string> ListingLog { get; } = [];
     public event Action<string?>? Changed;
+
+    private TaskCompletionSource? _holdNextListing;
+    /// <summary>Completes when a listing armed with <see cref="HoldNextListing"/> has taken its snapshot and is being held back.</summary>
+    public TaskCompletionSource ListingHeld { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>
+    /// The next item listing takes its snapshot and then does not return until the returned source is completed:
+    /// a slow reply, during which the folder can change.
+    /// </summary>
+    public TaskCompletionSource HoldNextListing()
+    {
+        ListingHeld = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        return _holdNextListing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+    internal TaskCompletionSource? TakeListingHold() => Interlocked.Exchange(ref _holdNextListing, null);
+
+    /// <summary>Raise the change notification a mail client or server would send for the folder.</summary>
+    public void Notify(string path) => Changed?.Invoke(Folder(path).Id);
 
     public SynFolder Folder(string path)
     {
@@ -190,7 +244,11 @@ public sealed class SyntheticSource(SyntheticStore store, SourceKind kind = Sour
     {
         Guard();
         lock (store.Gate)
-            return Task.FromResult<IReadOnlyList<SourceFolderInfo>>(store.Folders.Where(f => !f.Hidden).Select(f => new SourceFolderInfo { FolderId = f.Id, Path = f.Path, Special = f.Special, ItemCountHint = f.Items.Count }).ToList());
+        {
+            store.Discoveries++;
+            return Task.FromResult<IReadOnlyList<SourceFolderInfo>>(store.Folders.Where(f => !f.Hidden)
+                .Select(f => new SourceFolderInfo { FolderId = f.Id, Path = f.Path, Special = f.Special, Selectable = f.Selectable, ItemCountHint = f.Items.Count }).ToList());
+        }
     }
 
     public Task<string?> GetChangeTokenAsync(string folderId, CancellationToken ct)
@@ -199,25 +257,40 @@ public sealed class SyntheticSource(SyntheticStore store, SourceKind kind = Sour
         lock (store.Gate) { var f = Find(folderId); return Task.FromResult<string?>($"{f.Epoch}:{f.Items.Count}:{(f.Items.Count == 0 ? "" : f.Items.Max(i => int.Parse(i.Id)).ToString())}:{string.Join(',', f.Items.Select(i => (int)i.Flags)).GetHashCode()}"); }
     }
 
-    public Task<FolderListing> ListItemsAsync(string folderId, CancellationToken ct)
+    public async Task<FolderListing> ListItemsAsync(string folderId, CancellationToken ct)
     {
         Guard();
+        FolderListing listing;
+        SynFolder folder;
         lock (store.Gate)
         {
-            var f = Find(folderId);
-            var items = f.IncompleteListing ? f.Items.Take(f.Items.Count / 2) : f.Items;
-            return Task.FromResult(new FolderListing { Epoch = f.Epoch, Items = items.ToDictionary(i => i.Id, i => i.Flags), Complete = !f.IncompleteListing, IncompleteReason = f.IncompleteListing ? "synthetic partial listing" : null });
+            folder = Find(folderId);
+            folder.Listings++;
+            store.ListingLog.Add(folder.Path);
+            var items = folder.IncompleteListing ? folder.Items.Take(folder.Items.Count / 2) : folder.Items;
+            listing = new FolderListing { Epoch = folder.Epoch, Items = items.ToDictionary(i => i.Id, i => i.Flags), Complete = !folder.IncompleteListing, IncompleteReason = folder.IncompleteListing ? "synthetic partial listing" : null };
         }
+        using var inFlight = folder.ListingsInFlight.Enter();
+        // The snapshot above is what the server saw. A held listing models a reply that arrives late.
+        if (store.TakeListingHold() is { } hold)
+        {
+            store.ListingHeld.TrySetResult();
+            await hold.Task.WaitAsync(ct);
+        }
+        return listing;
     }
 
     public Task<IReadOnlyList<SourceItemMeta>> FetchMetadataAsync(string folderId, IReadOnlyCollection<string> itemIds, CancellationToken ct)
     {
         Guard();
+        List<SourceItemMeta> list;
+        string path;
         lock (store.Gate)
         {
             var f = Find(folderId);
+            path = f.Path;
             var wanted = itemIds.ToHashSet();
-            var list = new List<SourceItemMeta>();
+            list = new List<SourceItemMeta>();
             foreach (var i in f.Items.Where(i => wanted.Contains(i.Id)))
             {
                 using var ms = new MemoryStream(i.Data);
@@ -225,19 +298,22 @@ public sealed class SyntheticSource(SyntheticStore store, SourceKind kind = Sour
                 var (key, strong) = Fingerprints.Correlation(i.StrongId, mid, fp, i.Data.Length);
                 list.Add(new SourceItemMeta { ItemId = i.Id, CorrelationKey = key, CorrelationStrong = strong, HeaderFingerprint = fp, MessageId = mid, Size = i.Data.Length, ReceivedDate = i.Received, HeaderDate = date, Flags = i.Flags, Subject = subject });
             }
-            return Task.FromResult<IReadOnlyList<SourceItemMeta>>(list);
         }
+        store.MetadataPageRead?.Invoke(path, itemIds.Count);
+        return Task.FromResult<IReadOnlyList<SourceItemMeta>>(list);
     }
 
-    public Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, CancellationToken ct)
+    public async Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, CancellationToken ct)
     {
         Guard();
+        using var inFlight = store.Fetches.Enter();
+        if (store.FetchDelay > TimeSpan.Zero) await Task.Delay(store.FetchDelay, ct);
         lock (store.Gate)
         {
             store.CountFetch();
             var item = Find(folderId).Items.FirstOrDefault(i => i.Id == itemId);
             if (item is { BodyPending: true }) throw new ItemNotReadyException("The message has only been downloaded as headers so far.");
-            return Task.FromResult(item == null ? null : new FetchedMessage { Mime = new MemoryStream(item.Data, writable: false) });
+            return item == null ? null : new FetchedMessage { Mime = new MemoryStream(item.Data, writable: false) };
         }
     }
 
@@ -261,7 +337,12 @@ public sealed class SynMailboxFolder
     public List<SynMessage> Messages { get; } = [];
 }
 
-public enum Fault { None, FailBefore, FailAfter, HangAfter, Throttle, Quota, Auth }
+/// <summary>
+/// What happens to the next write. FailBefore / HangBefore: the command never reaches the server (connection
+/// lost, or the process dies after journalling and before sending). FailAfter / HangAfter: the server carried it
+/// out but the answer never arrives.
+/// </summary>
+public enum Fault { None, FailBefore, FailAfter, HangAfter, Throttle, Quota, Auth, HangBefore }
 
 /// <summary>
 /// In-memory mailbox with IMAP semantics (UIDVALIDITY, UIDNEXT, APPENDUID/COPYUID optional, UID MOVE optional)
@@ -279,6 +360,14 @@ public sealed class SyntheticMailbox
     public Fault NextMove { get; set; }
     public int AppendCalls { get; private set; }
     public int MoveCalls { get; private set; }
+    public int FlagCalls { get; internal set; }
+    public int FoldersCreated { get; internal set; }
+    /// <summary>Writes in flight against this mailbox. Mailboxes of one tenant share a meter (see <see cref="TenantWrites"/>).</summary>
+    public ConcurrencyMeter Writes { get; } = new();
+    /// <summary>Writes in flight across every mailbox of the tenant this mailbox belongs to.</summary>
+    public ConcurrencyMeter TenantWrites { get; set; } = new();
+    /// <summary>Makes every write take this long, so concurrent writes overlap observably.</summary>
+    public TimeSpan WriteDelay { get; set; }
     public TaskCompletionSource Hang { get; private set; } = new();
     public TaskCompletionSource HangReached { get; private set; } = new();
 
@@ -384,14 +473,20 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
         lock (box.Gate)
         {
             var existed = box.Folders.ContainsKey(path);
+            if (!existed) box.FoldersCreated++;
             return Task.FromResult(State(box.Ensure(path), !existed));
         }
     }
 
-    private async Task<bool> ApplyFaultBeforeAsync(Fault fault)
+    private async Task<bool> ApplyFaultBeforeAsync(Fault fault, CancellationToken ct)
     {
         switch (fault)
         {
+            case Fault.HangBefore:
+                // Nothing is sent: the caller is stopped while it waits (a process kill after the journal was written).
+                box.HangReached.TrySetResult();
+                await box.Hang.Task.WaitAsync(ct);
+                throw new IOException("synthetic: connection lost before the command was sent");
             case Fault.FailBefore: throw new IOException("synthetic: connection lost before the command was sent");
             case Fault.Throttle: throw new ThrottledException("synthetic: slow down", TimeSpan.FromSeconds(20));
             case Fault.Quota: throw new QuotaExceededException("synthetic: mailbox full");
@@ -417,7 +512,10 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
         box.CountAppend();
         var fault = box.NextAppend;
         box.NextAppend = Fault.None;
-        await ApplyFaultBeforeAsync(fault);
+        using var write = box.Writes.Enter();
+        using var tenantWrite = box.TenantWrites.Enter();
+        if (box.WriteDelay > TimeSpan.Zero) await Task.Delay(box.WriteDelay, ct);
+        await ApplyFaultBeforeAsync(fault, ct);
         using var ms = new MemoryStream();
         await mime.CopyToAsync(ms, ct);
         uint uid, validity;
@@ -439,7 +537,10 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
         box.CountMove();
         var fault = box.NextMove;
         box.NextMove = Fault.None;
-        await ApplyFaultBeforeAsync(fault);
+        using var write = box.Writes.Enter();
+        using var tenantWrite = box.TenantWrites.Enter();
+        if (box.WriteDelay > TimeSpan.Zero) await Task.Delay(box.WriteDelay, ct);
+        await ApplyFaultBeforeAsync(fault, ct);
         uint newUid, validity;
         lock (box.Gate)
         {
@@ -499,6 +600,7 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
         Guard();
         lock (box.Gate)
         {
+            box.FlagCalls++;
             var m = box.Folders[path].Messages.FirstOrDefault(x => x.Uid == uid);
             if (m != null) m.Flags = (m.Flags & ~mask) | (flags & mask);
         }

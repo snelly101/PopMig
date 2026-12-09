@@ -13,37 +13,66 @@ public sealed record ScanOutcome(bool Ran, bool Complete, int Added, int Vanishe
 /// </summary>
 public sealed class ScanService(EngineContext ctx)
 {
+    /// <summary>Items whose metadata is fetched and recorded together. Each page is committed before the next is fetched.</summary>
+    public const int MetadataPage = 500;
+
     private Store Store => ctx.Store;
 
     /// <summary>Folder discovery for one account. A successful discovery is a complete view of which folders exist.</summary>
     public async Task DiscoverAsync(SourceAccount account, CancellationToken ct)
     {
-        var connector = ctx.Source(account);
-        var folders = await connector.ListFoldersAsync(ct);
-        var before = ctx.Mapping;
-        var (added, renamed, missing) = Store.UpsertFolders(account.Id, folders);
-        if (added.Count + renamed.Count + missing.Count > 0) ctx.InvalidateMapping();
-
-        foreach (var (was, newPath) in renamed)
+        var gate = ctx.LockFor("discover:" + account.Id);
+        await gate.WaitAsync(ct);
+        try
         {
-            Store.Activity(account.Name, newPath, "folder-renamed", "observed", detail: $"was '{was.Path}'");
-            HandleRename(account, was, newPath, before);
-        }
-        foreach (var gone in missing)
-        {
-            // The folder is gone from a successful, complete folder listing. Its items are "vanished": they can
-            // be matched as moves if they reappear elsewhere; otherwise they depart and their targets are retained.
-            var now = Store.Now;
-            var n = Store.Db.Exec("UPDATE tracked_item SET state=?, vanished_at=?, reason='source folder no longer exists' WHERE folder_id=? AND state=?", ItemState.Vanished, now, gone.Id, ItemState.Present);
-            Store.Activity(account.Name, gone.Path, "folder-missing", "observed", detail: $"{n} tracked item(s) marked vanished; destination copies are kept");
-        }
-        foreach (var f in added) Store.Activity(account.Name, f.Path, "folder-discovered", "observed");
+            var connector = ctx.Source(account);
+            var folders = await connector.ListFoldersAsync(ct);
+            var before = ctx.Mapping;
+            var known = Store.Folders(account.Id);
+            var (added, renamed, missing) = Store.UpsertFolders(account.Id, folders);
+            var listed = folders.Select(f => f.FolderId).ToHashSet();
+            var returned = known.Where(f => !f.Present && listed.Contains(f.ProviderId)).ToList();
+            var selectableChanged = known.Any(k => folders.FirstOrDefault(f => f.FolderId == k.ProviderId) is { } now && now.Selectable != k.Selectable);
+            if (added.Count + renamed.Count + missing.Count + returned.Count > 0 || selectableChanged) ctx.InvalidateMapping();
 
-        var mapped = Store.Folders(account.Id).Where(f => f.Present && ctx.TargetsFor(f, includePaused: true).Count > 0).Select(f => f.ProviderId).ToList();
-        if (connector.Capabilities.PushHints && mapped.Count > 0) await connector.SubscribeAsync(mapped, ct);
-        Store.SetMeta("discovered:" + account.Id, Store.Now.ToString());
-        Store.Db.Exec("DELETE FROM meta WHERE key=?", "rediscover:" + account.Id);
+            foreach (var (was, newPath) in renamed)
+            {
+                Store.Activity(account.Name, newPath, "folder-renamed", "observed", detail: $"was '{was.Path}'");
+                HandleRename(account, was, newPath, before);
+            }
+            foreach (var gone in missing)
+            {
+                // The folder is no longer in a successful folder listing: deleted, hidden, or permission to it was
+                // lost. What happened to its items is unknown. They can still be matched as moves if they reappear
+                // elsewhere; otherwise their destination copies are kept. The recorded cause keeps them out of every
+                // deletion proposal, whatever the policy.
+                var now = Store.Now;
+                var n = Store.Db.Exec("UPDATE tracked_item SET state=?, vanished_at=?, departure_cause=?, reason='source folder is no longer visible; what happened to the item is unknown' WHERE folder_id=? AND state=?",
+                    ItemState.Vanished, now, DepartureCause.FolderLost, gone.Id, ItemState.Present);
+                Store.Activity(account.Name, gone.Path, "folder-missing", "observed", detail: $"{n} tracked item(s) marked as unknown; destination copies are kept");
+                var mapped = Store.Sets().Any(s => s.Enabled && before.Resolve(s.Id, EngineContext.ToRef(gone)) != null);
+                if (n > 0 && mapped)
+                    Store.RaiseIssue(IssueSeverity.Error, "source-folder-missing", FolderScope(gone),
+                        $"Source folder '{gone.Path}' of '{account.Name}' is no longer listed by the account. It may have been deleted, or access to it may have been lost. Its {n} migrated message(s) stay in Microsoft 365: nothing is moved or deleted, because the folder can no longer be read.",
+                        "Check the folder and its permissions at the source. Monitoring of it resumes by itself when it is listed again. If it was removed on purpose, acknowledge this message.");
+            }
+            foreach (var back in returned)
+            {
+                Store.Db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", back.Id);
+                Store.ResolveIssues("source-folder-missing", FolderScope(back));
+                Store.Activity(account.Name, back.Path, "folder-returned", "observed", detail: "listed again; it will be scanned completely");
+            }
+            foreach (var f in added) Store.Activity(account.Name, f.Path, "folder-discovered", "observed");
+
+            var subscribe = Store.Folders(account.Id).Where(f => f.Present && ctx.TargetsFor(f, includePaused: true).Count > 0).Select(f => f.ProviderId).ToList();
+            if (connector.Capabilities.PushHints && subscribe.Count > 0) await connector.SubscribeAsync(subscribe, ct);
+            Store.SetMeta("discovered:" + account.Id, Store.Now.ToString());
+            Store.Db.Exec("DELETE FROM meta WHERE key=?", "rediscover:" + account.Id);
+        }
+        finally { gate.Release(); }
     }
+
+    private static string FolderScope(FolderRow f) => $"src:{f.AccountId}:folder:{f.Id}";
 
     private void HandleRename(SourceAccount account, FolderRow was, string newPath, MappingEngine before)
     {
@@ -51,7 +80,7 @@ public sealed class ScanService(EngineContext ctx)
         foreach (var set in Store.Sets().Where(s => s.Enabled))
         {
             var oldTarget = before.Resolve(set.Id, EngineContext.ToRef(was));
-            var newTarget = after.Resolve(set.Id, new SourceFolderRef(was.AccountId, was.ProviderId, newPath, was.Special));
+            var newTarget = after.Resolve(set.Id, new SourceFolderRef(was.AccountId, was.ProviderId, newPath, was.Special, was.Selectable));
             if (oldTarget == null || newTarget == null) continue;
             if (oldTarget.TargetMailboxId == newTarget.TargetMailboxId && PathUtil.Equal(oldTarget.TargetPath, newTarget.TargetPath)) continue;
             var owned = Store.Db.Scalar<long>("""
@@ -66,11 +95,11 @@ public sealed class ScanService(EngineContext ctx)
                 Store.Db.Tx(() =>
                 {
                     var approval = Store.Db.Insert("INSERT INTO approval(kind,set_id,created,summary,items) VALUES('folder-restructure',?,?,?,?)", set.Id, Store.Now, summary, owned);
-                    var items = Store.Db.Query($"SELECT {Store.ItemCols.Split(',').Select(c => "i." + c).Aggregate((a, b) => a + "," + b)} FROM tracked_item i JOIN binding b ON b.tracked_item_id=i.id WHERE i.set_id=? AND i.folder_id=? AND i.state=0 AND b.ownership=? AND b.state=?",
+                    var items = Store.Db.Query($"SELECT {Store.ItemColsOf("i")} FROM tracked_item i JOIN binding b ON b.tracked_item_id=i.id WHERE i.set_id=? AND i.folder_id=? AND i.state=0 AND b.ownership=? AND b.state=?",
                         Store.MapItem, set.Id, was.Id, Ownership.Created, BindingState.Active);
                     foreach (var item in items)
                         Store.Enqueue(OperationKind.Move, item, newTarget.TargetMailboxId, Lane.Move, set.Revision, oldTarget.TargetPath, newTarget.TargetPath,
-                            "source folder renamed; awaiting approval", state: OperationState.Blocked, approvalId: approval);
+                            "source folder renamed; awaiting approval", state: OperationState.Blocked, approvalId: approval, mappingPriority: newTarget.Mapping.Priority);
                     Store.AddConflict(ConflictKind.FolderRestructure, set.Id, null, null, approval, summary, new { approvalId = approval, from = oldTarget.TargetPath, to = newTarget.TargetPath, items = owned });
                 });
             }
@@ -83,25 +112,27 @@ public sealed class ScanService(EngineContext ctx)
     }
 
     /// <summary>Cheap poll: skip the listing when the provider can prove nothing changed.</summary>
-    public async Task<ScanOutcome> PollFolderAsync(SourceAccount account, FolderRow folder, CancellationToken ct)
-    {
-        var connector = ctx.Source(account);
-        if (connector is IChangeTokenProvider tokens && folder.StatusToken != null && folder.LastCompleteStarted != null && !folder.Hint)
+    public Task<ScanOutcome> PollFolderAsync(SourceAccount account, FolderRow folder, CancellationToken ct, Func<CancellationToken, Task>? betweenPages = null) =>
+        OneAtATimeAsync(folder, ct, async current =>
         {
-            var started = ctx.Now;
-            var startSeq = Store.NextSeq();
-            string? token;
-            try { token = await tokens.GetChangeTokenAsync(folder.ProviderId, ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { return Fail(folder, ex); }
-            if (token != null && token == folder.StatusToken)
+            var connector = ctx.Source(account);
+            if (connector is IChangeTokenProvider tokens && current.StatusToken != null && current.LastCompleteStarted != null && !current.Hint && current.IncompleteSince == null)
             {
-                // Same item set as the last complete listing: every tracked item is confirmed present as of now.
-                Store.Db.Exec("UPDATE source_folder SET last_scan_started=?, last_complete_started=?, last_complete_finished=?, start_seq=?, finish_seq=?, last_error=NULL WHERE id=?", started, started, ctx.Now, startSeq, Store.NextSeq(), folder.Id);
-                return new ScanOutcome(true, true, 0, 0, null);
+                var started = ctx.Now;
+                var startSeq = Store.NextSeq();
+                string? token;
+                try { token = await tokens.GetChangeTokenAsync(current.ProviderId, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { return Fail(current, ex); }
+                if (token != null && token == current.StatusToken)
+                {
+                    // Same item set as the last complete listing: every tracked item is confirmed present as of now.
+                    // last_listed is deliberately left alone, so the periodic reconciliation listing still becomes due.
+                    Store.Db.Exec("UPDATE source_folder SET last_scan_started=?, last_complete_started=?, last_complete_finished=?, start_seq=?, finish_seq=?, last_error=NULL WHERE id=?", started, started, ctx.Now, startSeq, Store.NextSeq(), current.Id);
+                    return new ScanOutcome(true, true, 0, 0, null);
+                }
             }
-        }
-        return await ScanFolderAsync(account, folder, "poll", ct);
-    }
+            return await ScanLockedAsync(account, current, "poll", betweenPages, ct);
+        });
 
     private ScanOutcome Fail(FolderRow folder, Exception ex)
     {
@@ -112,93 +143,207 @@ public sealed class ScanService(EngineContext ctx)
 
     public static string Describe(Exception ex) => $"{ex.GetType().Name}: {ex.Message}";
 
-    public async Task<ScanOutcome> ScanFolderAsync(SourceAccount account, FolderRow folder, string kind, CancellationToken ct)
+    /// <summary>
+    /// List one folder and record what changed. <paramref name="betweenPages"/> is called after each committed
+    /// page of new items, so that a long first inventory can give way to folders with fresh change notifications.
+    /// </summary>
+    public Task<ScanOutcome> ScanFolderAsync(SourceAccount account, FolderRow folder, string kind, CancellationToken ct, Func<CancellationToken, Task>? betweenPages = null) =>
+        OneAtATimeAsync(folder, ct, current => ScanLockedAsync(account, current, kind, betweenPages, ct));
+
+    /// <summary>
+    /// At most one scan of a folder runs at a time. A second caller waits and then takes its own listing, which
+    /// is therefore newer than the one applied before it: an older listing can never overwrite a newer one.
+    /// </summary>
+    private async Task<ScanOutcome> OneAtATimeAsync(FolderRow folder, CancellationToken ct, Func<FolderRow, Task<ScanOutcome>> scan)
+    {
+        var gate = ctx.LockFor("scan:" + folder.Id);
+        await gate.WaitAsync(ct);
+        ctx.ScansInProgress[folder.Id] = 1;
+        try { return await scan(Store.Folder(folder.Id) ?? folder); }   // the row may have moved on while waiting
+        finally
+        {
+            ctx.ScansInProgress.TryRemove(folder.Id, out _);
+            gate.Release();
+        }
+    }
+
+    /// <summary>What a scan needs to know about one replication set that covers the folder, captured before anything is written.</summary>
+    private sealed class SetPass
+    {
+        public required ReplicationSet Set { get; init; }
+        public required ResolvedTarget Target { get; init; }
+        public required bool FirstInventory { get; init; }
+        public required DateTimeOffset Baseline { get; init; }
+        /// <summary>Identifiers the set already tracks at this location (present or vanished).</summary>
+        public required HashSet<string> Known { get; init; }
+        public int Added, Vanished;
+    }
+
+    private async Task<ScanOutcome> ScanLockedAsync(SourceAccount account, FolderRow folder, string kind, Func<CancellationToken, Task>? betweenPages, CancellationToken ct)
     {
         var targets = ctx.TargetsFor(folder);
         if (targets.Count == 0) return new ScanOutcome(false, false, 0, 0, null);
+        var db = Store.Db;
         var connector = ctx.Source(account);
         var started = ctx.Now;
         var startSeq = Store.NextSeq();
-        var gen = Store.Db.Insert("INSERT INTO scan(folder_id,kind,started) VALUES(?,?,?)", folder.Id, kind, started);
-        Store.Db.Exec("UPDATE source_folder SET last_scan_started=?, hint=0 WHERE id=?", started, folder.Id);
+        var gen = db.Insert("INSERT INTO scan(folder_id,kind,started) VALUES(?,?,?)", folder.Id, kind, started);
+        db.Exec("UPDATE source_folder SET last_scan_started=?, hint=0 WHERE id=?", started, folder.Id);
+        var logSubjects = ctx.Settings.LogSubjects;
 
         FolderListing listing;
-        Dictionary<string, SourceItemMeta> metas;
+        var metas = new Dictionary<string, SourceItemMeta>();
         string? token = null;
         bool epochChanged;
+        List<SetPass> passes;
         try
         {
             if (connector is IChangeTokenProvider tokens) token = await tokens.GetChangeTokenAsync(folder.ProviderId, ct);
             listing = await connector.ListItemsAsync(folder.ProviderId, ct);
             epochChanged = folder.Epoch != null && folder.Epoch != listing.Epoch;
 
-            // Metadata is fetched only for identifiers some set has not seen yet (or all, after an epoch reset).
-            HashSet<string> need;
-            if (epochChanged) need = listing.Items.Keys.ToHashSet();
-            else
+            passes = targets.Select(t =>
             {
-                need = [];
-                foreach (var (set, _) in targets)
+                var baseline = Database.Date(db.Scalar<long?>("SELECT baseline_at FROM mapping WHERE id=?", t.Target.Mapping.Id));
+                if (baseline == null)
                 {
-                    var known = Store.Db.Query("SELECT item_id FROM tracked_item WHERE set_id=? AND folder_id=? AND state IN (0,1)", r => r.S(0), set.Id, folder.Id).ToHashSet();
-                    foreach (var id in listing.Items.Keys) if (!known.Contains(id)) need.Add(id);
+                    baseline = started;
+                    db.Exec("UPDATE mapping SET baseline_at=? WHERE id=? AND baseline_at IS NULL", started, t.Target.Mapping.Id);
+                }
+                return new SetPass
+                {
+                    Set = t.Set, Target = t.Target, Baseline = baseline.Value,
+                    FirstInventory = db.Scalar<long?>("SELECT inventoried_at FROM set_folder WHERE set_id=? AND folder_id=?", t.Set.Id, folder.Id) == null,
+                    Known = db.Query("SELECT item_id FROM tracked_item WHERE set_id=? AND folder_id=? AND state IN (0,1)", r => r.S(0), t.Set.Id, folder.Id).ToHashSet(),
+                };
+            }).ToList();
+
+            if (epochChanged)
+            {
+                // Every identifier of the folder is void, so every item must be re-identified by its metadata
+                // before anything can be concluded. Nothing is recorded until all of it has been read.
+                foreach (var page in listing.Items.Keys.Chunk(MetadataPage))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    foreach (var m in await connector.FetchMetadataAsync(folder.ProviderId, page, ct)) metas[m.ItemId] = m;
                 }
             }
-            metas = new Dictionary<string, SourceItemMeta>(need.Count);
-            foreach (var page in need.Chunk(500))
+            else
             {
-                ct.ThrowIfCancellationRequested();
-                foreach (var m in await connector.FetchMetadataAsync(folder.ProviderId, page, ct)) metas[m.ItemId] = m;
+                // Metadata is fetched only for identifiers some set has not seen yet, a page at a time. Each page is
+                // committed before the next is read: a long first inventory makes its progress durable, its items
+                // can be planned while it continues, and other folders get a turn in between.
+                var need = listing.Items.Keys.Where(id => passes.Any(p => !p.Known.Contains(id))).ToList();
+                foreach (var page in need.Chunk(MetadataPage))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var fetched = await connector.FetchMetadataAsync(folder.ProviderId, page, ct);
+                    if (fetched.Count > 0)
+                        db.Tx(() =>
+                        {
+                            var at = ctx.Now;
+                            var seq = Store.NextSeq();
+                            foreach (var p in passes)
+                                foreach (var meta in fetched)
+                                {
+                                    if (p.Known.Contains(meta.ItemId) || !listing.Items.TryGetValue(meta.ItemId, out var flags)) continue;
+                                    if (Insert(p, folder, meta, flags, gen, at, seq, logSubjects)) p.Added++;
+                                    p.Known.Add(meta.ItemId);
+                                }
+                        });
+                    if (betweenPages != null) await betweenPages(ct);
+                }
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            Store.Db.Exec("UPDATE scan SET finished=?, error=? WHERE id=?", ctx.Now, Describe(ex), gen);
-            Store.Db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folder.Id);
+            db.Exec("UPDATE scan SET finished=?, error=? WHERE id=?", ctx.Now, Describe(ex), gen);
+            db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folder.Id);
             Fail(folder, ex);
             throw;
         }
 
         var finished = ctx.Now;
         var finishSeq = Store.NextSeq();
-        int added = 0, vanished = 0;
-        var logSubjects = ctx.Settings.LogSubjects;
-        Store.Db.Tx(() =>
+        var superseded = false;
+        db.Tx(() =>
         {
-            foreach (var (set, target) in targets)
+            // Belt and braces behind the one-scan-at-a-time rule: a listing that began before a newer complete
+            // listing was applied proves nothing about absence and must not be recorded as the newest view.
+            superseded = (Store.Folder(folder.Id)?.FinishSeq ?? 0) > startSeq;
+            var absenceKnown = listing.Complete && !superseded;
+            foreach (var p in passes)
             {
-                var (a, v) = ApplyToSet(set, target, folder, connector.Capabilities, listing, metas, gen, finished, finishSeq, epochChanged, logSubjects);
-                added += a; vanished += v;
+                Reconcile(p, folder, connector.Capabilities, listing, metas, gen, finished, finishSeq, epochChanged, absenceKnown, logSubjects);
+                if (absenceKnown && p.FirstInventory) db.Exec("INSERT OR IGNORE INTO set_folder(set_id,folder_id,inventoried_at) VALUES(?,?,?)", p.Set.Id, folder.Id, finished);
             }
-            if (listing.Complete)
-                Store.Db.Exec("UPDATE source_folder SET epoch=?, status_token=?, last_complete_started=?, last_complete_finished=?, start_seq=?, finish_seq=?, last_error=NULL, item_count=? WHERE id=?",
-                    listing.Epoch, token, started, finished, startSeq, finishSeq, listing.Items.Count, folder.Id);
-            else
-                Store.Db.Exec("UPDATE source_folder SET last_error=?, hint=1 WHERE id=?", "Incomplete listing: " + (listing.IncompleteReason ?? "provider could not enumerate the whole folder"), folder.Id);
-            Store.Db.Exec("UPDATE scan SET finished=?, complete=?, items=?, added=?, vanished=? WHERE id=?", finished, listing.Complete, listing.Items.Count, added, vanished, gen);
+            if (absenceKnown)
+                db.Exec("UPDATE source_folder SET epoch=?, status_token=?, last_complete_started=?, last_complete_finished=?, last_listed=?, incomplete_since=NULL, start_seq=?, finish_seq=?, last_error=NULL, item_count=? WHERE id=?",
+                    listing.Epoch, token, started, finished, started, startSeq, finishSeq, listing.Items.Count, folder.Id);
+            else if (!listing.Complete)
+                // No hint: an incomplete listing is tried again at the reconciliation interval, not on every pass.
+                db.Exec("UPDATE source_folder SET last_error=?, incomplete_since=IFNULL(incomplete_since,?) WHERE id=?",
+                    "Incomplete listing: " + (listing.IncompleteReason ?? "provider could not enumerate the whole folder"), started, folder.Id);
+            db.Exec("UPDATE scan SET finished=?, complete=?, items=?, added=?, vanished=?, error=? WHERE id=?", finished, absenceKnown, listing.Items.Count,
+                passes.Sum(p => p.Added), passes.Sum(p => p.Vanished), superseded ? "superseded by a newer listing" : null, gen);
         });
+
+        var added = passes.Sum(p => p.Added);
+        var vanished = passes.Sum(p => p.Vanished);
+        var scope = FolderScope(folder);
+        if (listing.Complete && !superseded)
+        {
+            Store.ResolveIssues("listing-incomplete", scope);
+            foreach (var p in passes.Where(p => p.FirstInventory)) CloseSnapshotIfInventoried(p, finished);
+        }
+        else if (!listing.Complete)
+            Store.RaiseIssue(IssueSeverity.Warning, "listing-incomplete", scope,
+                $"Folder '{folder.Path}' of '{account.Name}' could not be listed completely: {listing.IncompleteReason ?? "the provider could not enumerate the whole folder"}. Mail that was listed is migrated. Nothing is concluded from what is missing: moves out of this folder and deletions cannot be recognised until a complete listing succeeds.",
+                "MailBridge lists the folder again at every reconciliation interval. If the cause is a damaged item or a folder that is only partly synchronised, repair or synchronise it at the source.");
         if (added + vanished > 0)
             Store.Activity(account.Name, folder.Path, "scan", listing.Complete ? "complete" : "partial", (long)(finished - started).TotalMilliseconds, detail: $"{added} new, {vanished} no longer present, {listing.Items.Count} total");
-        return new ScanOutcome(true, listing.Complete, added, vanished, null);
+        return new ScanOutcome(true, listing.Complete && !superseded, added, vanished, null);
     }
 
-    private (int Added, int Vanished) ApplyToSet(ReplicationSet set, ResolvedTarget target, FolderRow folder, SourceCapabilities caps, FolderListing listing,
-        Dictionary<string, SourceItemMeta> metas, long gen, DateTimeOffset finished, long finishSeq, bool epochChanged, bool logSubjects)
+    /// <summary>Record one newly seen occurrence. Returns false when the location is already tracked.</summary>
+    private bool Insert(SetPass p, FolderRow folder, SourceItemMeta meta, MailFlags flags, long gen, DateTimeOffset at, long seq, bool logSubjects)
     {
         var db = Store.Db;
-        var mapping = target.Mapping;
-        var firstInventory = db.Scalar<long?>("SELECT inventoried_at FROM set_folder WHERE set_id=? AND folder_id=?", set.Id, folder.Id) == null;
-        var baseline = Database.Date(db.Scalar<long?>("SELECT baseline_at FROM mapping WHERE id=?", mapping.Id));
-        if (baseline == null)
+        if (db.Scalar<long?>("SELECT id FROM tracked_item WHERE set_id=? AND folder_id=? AND item_id=? AND state IN (0,1)", p.Set.Id, folder.Id, meta.ItemId) != null) return false;
+        var mapping = p.Target.Mapping;
+        var disposition = Disposition.None;
+        var lane = p.FirstInventory ? Lane.Historical : Lane.Live;
+        if (p.FirstInventory)
         {
-            baseline = finished;
-            db.Exec("UPDATE mapping SET baseline_at=? WHERE id=?", finished, mapping.Id);
+            if (mapping.History == HistoryMode.NewMailOnly && folder.FirstSeen <= p.Baseline && (meta.ReceivedDate == null || meta.ReceivedDate < p.Baseline))
+                disposition = Disposition.Baseline;
         }
+        else if (mapping.History == HistoryMode.HistoricalOnly || !mapping.Monitor)
+            disposition = Disposition.AfterSnapshot;
+        if (disposition == Disposition.None && !MappingEngine.InDateRange(mapping, meta.ReceivedDate ?? meta.HeaderDate))
+            disposition = Disposition.OutsideDateRange;
 
+        var id = db.Insert("""
+            INSERT INTO tracked_item(set_id,folder_id,item_id,corr_key,corr_strong,header_fp,message_id,size,received,header_date,flags,body_available,state,classified,disposition,lane,observed_at,observed_seq,first_gen,last_gen,subject)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)
+            """, p.Set.Id, folder.Id, meta.ItemId, meta.CorrelationKey, meta.CorrelationStrong, meta.HeaderFingerprint, meta.MessageId, meta.Size, meta.ReceivedDate, meta.HeaderDate,
+            flags, meta.BodyAvailable, ItemState.Present, disposition, lane, at, seq, gen, gen, logSubjects ? meta.Subject : null);
+        db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id) VALUES(?,?,?,?,?,'added',?)", at, gen, p.Set.Id, folder.Id, meta.ItemId, id);
+        return true;
+    }
+
+    /// <summary>
+    /// Bring what one set tracks at this location in line with the listing: reappearances, flag changes and, only
+    /// when the listing is a complete and current view of the folder, disappearances.
+    /// </summary>
+    private void Reconcile(SetPass p, FolderRow folder, SourceCapabilities caps, FolderListing listing, Dictionary<string, SourceItemMeta> metas,
+        long gen, DateTimeOffset finished, long finishSeq, bool epochChanged, bool absenceKnown, bool logSubjects)
+    {
+        var db = Store.Db;
+        var set = p.Set;
         var existing = db.Query("SELECT id,item_id,state,flags,corr_key FROM tracked_item WHERE set_id=? AND folder_id=? AND state IN (0,1)",
             r => (Id: r.L(0), ItemId: r.S(1), State: r.E<ItemState>(2), Flags: (MailFlags)r.I(3), Key: r.S(4)), set.Id, folder.Id);
-        int added = 0, vanished = 0;
-        var seenExisting = new HashSet<long>();
+        var seen = new HashSet<long>();
 
         if (epochChanged)
         {
@@ -212,74 +357,63 @@ public sealed class ScanService(EngineContext ctx)
                 if (byKey.TryGetValue(meta.CorrelationKey, out var q) && q.Count > 0)
                 {
                     var e = q.Dequeue();
-                    seenExisting.Add(e.Id);
-                    db.Exec("UPDATE tracked_item SET item_id=?, state=?, vanished_at=NULL, flags=?, last_gen=? WHERE id=?", itemId, ItemState.Present, flags, gen, e.Id);
+                    seen.Add(e.Id);
+                    db.Exec("UPDATE tracked_item SET item_id=?, state=?, vanished_at=NULL, departure_cause=0, flags=?, last_gen=? WHERE id=?", itemId, ItemState.Present, flags, gen, e.Id);
                 }
-                else { Insert(meta, flags); added++; }
+                else if (Insert(p, folder, meta, flags, gen, finished, finishSeq, logSubjects)) p.Added++;
             }
-            db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,detail) VALUES(?,?,?,?,'*','epoch-reset',?)", finished, gen, set.Id, folder.Id, $"identifier epoch changed from {folder.Epoch} to {listing.Epoch}; {seenExisting.Count} item(s) re-identified");
+            db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,detail) VALUES(?,?,?,?,'*','epoch-reset',?)", finished, gen, set.Id, folder.Id, $"identifier epoch changed from {folder.Epoch} to {listing.Epoch}; {seen.Count} item(s) re-identified");
         }
         else
         {
-            var byId = existing.ToDictionary(e => e.ItemId);
-            foreach (var (itemId, flags) in listing.Items)
-            {
-                if (byId.TryGetValue(itemId, out var e))
-                {
-                    seenExisting.Add(e.Id);
-                    if (e.State == ItemState.Vanished)
-                    {
-                        db.Exec("UPDATE tracked_item SET state=?, vanished_at=NULL, flags=?, last_gen=?, reason='reappeared at the same location' WHERE id=?", ItemState.Present, flags, gen, e.Id);
-                        db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id) VALUES(?,?,?,?,?,'reappeared',?)", finished, gen, set.Id, folder.Id, itemId, e.Id);
-                    }
-                    else if (e.Flags != flags)
-                    {
-                        db.Exec("UPDATE tracked_item SET flags=? WHERE id=?", flags, e.Id);
-                        if (set.Switches.ReadState || set.Switches.Flags) PlanFlagSync(set, e.Id, target);
-                    }
-                }
-                else if (metas.TryGetValue(itemId, out var meta)) { Insert(meta, flags); added++; }
-            }
-        }
-
-        if (listing.Complete)
-        {
             foreach (var e in existing)
             {
-                if (seenExisting.Contains(e.Id) || e.State != ItemState.Present) continue;
-                vanished++;
-                if (caps.DisappearanceIsMeaningful)
-                    db.Exec("UPDATE tracked_item SET state=?, vanished_at=? WHERE id=?", ItemState.Vanished, finished, e.Id);
-                else
-                    // POP3: the server no longer lists it (retention, another client). That says nothing about deletion.
-                    db.Exec("UPDATE tracked_item SET state=?, vanished_at=?, departed_at=?, reason='no longer offered by the POP3 server; not treated as a deletion' WHERE id=?", ItemState.Departed, finished, finished, e.Id);
-                db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id) VALUES(?,?,?,?,?,'vanished',?)", finished, gen, set.Id, folder.Id, e.ItemId, e.Id);
+                if (!listing.Items.TryGetValue(e.ItemId, out var flags)) continue;
+                seen.Add(e.Id);
+                if (e.State == ItemState.Vanished)
+                {
+                    db.Exec("UPDATE tracked_item SET state=?, vanished_at=NULL, departure_cause=0, flags=?, last_gen=?, reason='reappeared at the same location' WHERE id=?", ItemState.Present, flags, gen, e.Id);
+                    db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id) VALUES(?,?,?,?,?,'reappeared',?)", finished, gen, set.Id, folder.Id, e.ItemId, e.Id);
+                }
+                else if (e.Flags != flags)
+                {
+                    db.Exec("UPDATE tracked_item SET flags=? WHERE id=?", flags, e.Id);
+                    if (set.Switches.ReadState || set.Switches.Flags) PlanFlagSync(set, e.Id, p.Target);
+                }
             }
-            if (firstInventory) db.Exec("INSERT OR IGNORE INTO set_folder(set_id,folder_id,inventoried_at) VALUES(?,?,?)", set.Id, folder.Id, finished);
         }
-        return (added, vanished);
 
-        void Insert(SourceItemMeta meta, MailFlags flags)
+        if (!absenceKnown) return;
+        foreach (var e in existing)
         {
-            var disposition = Disposition.None;
-            var lane = firstInventory ? Lane.Historical : Lane.Live;
-            if (firstInventory)
-            {
-                if (mapping.History == HistoryMode.NewMailOnly && folder.FirstSeen <= baseline && (meta.ReceivedDate == null || meta.ReceivedDate < baseline))
-                    disposition = Disposition.Baseline;
-            }
-            else if (mapping.History == HistoryMode.HistoricalOnly || !mapping.Monitor)
-                disposition = Disposition.AfterSnapshot;
-            if (disposition == Disposition.None && !MappingEngine.InDateRange(mapping, meta.ReceivedDate ?? meta.HeaderDate))
-                disposition = Disposition.OutsideDateRange;
-
-            var id = db.Insert("""
-                INSERT INTO tracked_item(set_id,folder_id,item_id,corr_key,corr_strong,header_fp,message_id,size,received,header_date,flags,body_available,state,classified,disposition,lane,observed_at,observed_seq,first_gen,last_gen,subject)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)
-                """, set.Id, folder.Id, meta.ItemId, meta.CorrelationKey, meta.CorrelationStrong, meta.HeaderFingerprint, meta.MessageId, meta.Size, meta.ReceivedDate, meta.HeaderDate,
-                flags, meta.BodyAvailable, ItemState.Present, disposition, lane, finished, finishSeq, gen, gen, logSubjects ? meta.Subject : null);
-            db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id) VALUES(?,?,?,?,?,'added',?)", finished, gen, set.Id, folder.Id, meta.ItemId, id);
+            if (seen.Contains(e.Id) || e.State != ItemState.Present) continue;
+            int changed;
+            if (caps.DisappearanceIsMeaningful)
+                changed = db.Exec("UPDATE tracked_item SET state=?, vanished_at=?, departure_cause=? WHERE id=? AND folder_id=? AND state=?",
+                    ItemState.Vanished, finished, DepartureCause.AbsentFromCompleteListing, e.Id, folder.Id, ItemState.Present);
+            else
+                // POP3: the server no longer lists it (retention, another client). That says nothing about deletion.
+                changed = db.Exec("UPDATE tracked_item SET state=?, vanished_at=?, departed_at=?, departure_cause=?, reason='no longer offered by the POP3 server; not treated as a deletion' WHERE id=? AND folder_id=? AND state=?",
+                    ItemState.Departed, finished, finished, DepartureCause.NotOfferedBySource, e.Id, folder.Id, ItemState.Present);
+            if (changed == 0) continue;
+            p.Vanished++;
+            db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id) VALUES(?,?,?,?,?,'vanished',?)", finished, gen, set.Id, folder.Id, e.ItemId, e.Id);
         }
+    }
+
+    /// <summary>
+    /// A mapping that does not monitor takes a bounded snapshot. It is closed, and the time recorded, once every
+    /// folder the mapping covers has been inventoried. Mail that turns up later is recorded as arriving after it.
+    /// </summary>
+    private void CloseSnapshotIfInventoried(SetPass p, DateTimeOffset at)
+    {
+        var mapping = p.Target.Mapping;
+        if (mapping.History != HistoryMode.HistoricalOnly && mapping.Monitor) return;
+        var db = Store.Db;
+        if (db.Scalar<long?>("SELECT snapshot_at FROM mapping WHERE id=?", mapping.Id) != null) return;
+        var covered = Store.Folders(mapping.SourceAccountId).Where(f => f.Present && ctx.Mapping.Resolve(p.Set.Id, EngineContext.ToRef(f))?.Mapping.Id == mapping.Id);
+        if (covered.All(f => db.Scalar<long?>("SELECT inventoried_at FROM set_folder WHERE set_id=? AND folder_id=?", p.Set.Id, f.Id) != null))
+            db.Exec("UPDATE mapping SET snapshot_at=? WHERE id=? AND snapshot_at IS NULL", at, mapping.Id);
     }
 
     private void PlanFlagSync(ReplicationSet set, long itemId, ResolvedTarget target)
@@ -287,6 +421,6 @@ public sealed class ScanService(EngineContext ctx)
         var item = Store.Item(itemId);
         var binding = Store.BindingForItem(itemId);
         if (item == null || binding is not { Ownership: Ownership.Created, State: BindingState.Active }) return;
-        Store.Enqueue(OperationKind.SyncFlags, item, binding.MailboxId, Lane.Live, set.Revision, binding.Path, binding.Path, "source read/flag state changed", binding.Id);
+        Store.Enqueue(OperationKind.SyncFlags, item, binding.MailboxId, Lane.Live, set.Revision, binding.Path, binding.Path, "source read/flag state changed", binding.Id, mappingPriority: target.Mapping.Priority);
     }
 }

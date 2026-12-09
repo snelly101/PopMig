@@ -15,7 +15,10 @@ public sealed record EngineStatus
     public DateTimeOffset GeneratedAt { get; init; }
     /// <summary>paused, auth-required, offline, backfilling, reconciling, attention, monitoring, idle</summary>
     public string State { get; init; } = "idle";
-    /// <summary>Mapped folders that have been asked for a rescan (a delta, a hint or a detected gap) and not yet listed again.</summary>
+    /// <summary>
+    /// Mapped folders that have been asked for a rescan (a delta, a hint or a detected gap) and whose new listing
+    /// has not finished: the request is still waiting, or the listing is being fetched right now.
+    /// </summary>
     public int PendingRescans { get; init; }
     public string StateText { get; init; } = "";
     public bool Paused { get; init; }
@@ -37,6 +40,10 @@ public sealed record EngineStatus
     public long QueueRetry { get; init; }
     public long QueueUncertain { get; init; }
     public long QueueBlocked { get; init; }
+    /// <summary>Historical items that are planned but not yet in the queue, because their replication set's queue is at its bound. Nothing is dropped; they are queued as it drains.</summary>
+    public long AwaitingQueueSpace { get; init; }
+    /// <summary>In-scope source messages without a destination copy, whatever the reason (queued, waiting for room, waiting for a decision, about to be planned).</summary>
+    public long WithoutDestinationCopy { get; init; }
     public long Failed { get; init; }
     public long AwaitingCorrelation { get; init; }
     public long Ambiguous { get; init; }
@@ -135,6 +142,10 @@ public sealed class StatusBuilder(EngineContext ctx)
         var errors = Db.Scalar<long>("SELECT COUNT(*) FROM issue WHERE resolved=0 AND acknowledged=0 AND severity=2");
         var warnings = Db.Scalar<long>("SELECT COUNT(*) FROM issue WHERE resolved=0 AND acknowledged=0 AND severity=1");
 
+        var waitingForRoom = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE upload_wanted=1 AND state=0");
+        var pendingMoves = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE move_pending<>0 AND state=0");
+        var withoutCopy = mappings.Sum(m => m.Pending);
+
         var mappedFolders = folders.Where(f => f.Present && ctx.TargetsFor(f).Count > 0).ToList();
         var monitored = mappedFolders.Where(f => ctx.TargetsFor(f).Any(t => t.Target.Mapping.Monitor && t.Target.Mapping.History != HistoryMode.HistoricalOnly)).ToList();
         var neverScanned = mappedFolders.Any(f => f.LastCompleteStarted == null);
@@ -147,12 +158,15 @@ public sealed class StatusBuilder(EngineContext ctx)
         var windowSeconds = recent[0] == 0 ? 600 : Math.Max(30, (now.ToUnixTimeMilliseconds() - recent[2]) / 1000.0);
         var perMinute = recent[0] / windowSeconds * 60;
         var queued = qLive + qHist + qMoves + qRetry;
+        var backlog = queued + waitingForRoom;
 
         var lastVerify = Store.GetMeta("lastVerification") is { } lv ? JsonSerializer.Deserialize<LastVerification>(lv, Store.Json) : null;
         var authRequired = sources.Concat(targets).Any(a => a.State == "auth-required");
         var offline = sources.Concat(targets).Where(a => a.Enabled).Any(a => a.State == "unavailable");
         var paused = Store.GlobalPause;
-        var unresolved = queued + qUncertain + qBlocked + awaiting + conflicts;
+        // An in-scope message without a destination copy is unresolved whatever the queue says: "Up to date" is
+        // only ever shown when there is none.
+        var unresolved = queued + qUncertain + qBlocked + awaiting + conflicts + waitingForRoom + pendingMoves + withoutCopy;
         var upToDate = !paused && !authRequired && !offline && fresh && unresolved == 0 && failedOps == 0 && mappedFolders.Count > 0;
 
         string state, text;
@@ -160,17 +174,18 @@ public sealed class StatusBuilder(EngineContext ctx)
         else if (mappedFolders.Count == 0) (state, text) = ("idle", "No active mappings");
         else if (authRequired) (state, text) = ("auth-required", "Waiting for sign-in");
         else if (offline) (state, text) = ("offline", "An account is unavailable — unaffected accounts continue");
-        else if (qHist > 0 || neverScanned) (state, text) = ("backfilling", "Backfilling history — new mail has priority");
-        else if (queued + qUncertain + awaiting > 0 || !fresh) (state, text) = ("reconciling", "Reconciling changes");
+        else if (qHist > 0 || neverScanned || waitingForRoom > 0) (state, text) = ("backfilling", "Backfilling history — new mail has priority");
+        else if (queued + qUncertain + awaiting + pendingMoves > 0 || !fresh) (state, text) = ("reconciling", "Reconciling changes");
         else if (qBlocked + conflicts + failedOps > 0) (state, text) = ("attention", "Waiting for engineer review");
+        else if (withoutCopy > 0) (state, text) = ("reconciling", "Reconciling changes");
         else (state, text) = ("monitoring", "Up to date — Monitoring");
 
-        var (readiness, reasons) = CutoverReadiness(sources, targets, mappedFolders, queued, qUncertain, qBlocked, failedOps, awaiting, lastVerify, fresh);
+        var (readiness, reasons) = CutoverReadiness(sources, targets, mappedFolders, queued, qUncertain, qBlocked, failedOps, awaiting + pendingMoves, lastVerify, fresh, waitingForRoom, withoutCopy);
         var gap = Store.GetMeta("monitoringGap")?.Split('|');
 
         return new EngineStatus
         {
-            Version = version, GeneratedAt = now, State = state, StateText = text, PendingRescans = mappedFolders.Count(f => f.Hint), Paused = paused, SafetyStop = settings.SafetyStop, UpToDate = upToDate,
+            Version = version, GeneratedAt = now, State = state, StateText = text, PendingRescans = mappedFolders.Count(f => f.Hint || ctx.ScansInProgress.ContainsKey(f.Id)), Paused = paused, SafetyStop = settings.SafetyStop, UpToDate = upToDate,
             Sources = sources, Targets = targets, Mappings = mappings, ActiveMappings = mappings.Count(m => !m.Paused),
             ItemsTracked = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE state=0"),
             Copied = Db.Scalar<long>("SELECT COUNT(*) FROM binding WHERE ownership IN (0,3)"),
@@ -179,15 +194,16 @@ public sealed class StatusBuilder(EngineContext ctx)
             IntentionalCopies = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE decision='Copy'"),
             BytesCopied = Db.Scalar<long>("SELECT IFNULL(SUM(size),0) FROM binding WHERE ownership IN (0,3)"),
             QueueLive = qLive, QueueHistorical = qHist, QueueMoves = qMoves, QueueRetry = qRetry, QueueUncertain = qUncertain, QueueBlocked = qBlocked,
+            AwaitingQueueSpace = waitingForRoom, WithoutDestinationCopy = withoutCopy,
             Failed = failedOps, AwaitingCorrelation = awaiting, Ambiguous = ambiguous, OpenConflicts = conflicts, OpenErrors = errors, OpenWarnings = warnings,
             OldestQueued = Database.Date(Db.Scalar<long?>("SELECT MIN(created) FROM operation WHERE state IN (0,1,2,4)")),
             LastSuccessfulScan = newest, OldestFolderScan = oldest == DateTimeOffset.MinValue ? null : oldest,
             LastVerification = lastVerify?.Finished, LastVerificationClean = lastVerify?.Clean,
             ItemsPerMinute = Math.Round(perMinute, 1), BytesPerSecond = Math.Round(recent[1] / windowSeconds, 0),
-            EtaMinutes = perMinute > 0 && queued > 0 ? Math.Round(queued / perMinute, 0) : null,
+            EtaMinutes = perMinute > 0 && backlog > 0 ? Math.Round(backlog / perMinute, 0) : null,
             AuthRequired = authRequired, CutoverReadiness = readiness, CutoverReasons = reasons,
-            MonitoringGapFrom = gap is { Length: 2 } && long.TryParse(gap[0], out var g0) ? DateTimeOffset.FromUnixTimeMilliseconds(g0) : null,
-            MonitoringGapTo = gap is { Length: 2 } && long.TryParse(gap[1], out var g1) ? DateTimeOffset.FromUnixTimeMilliseconds(g1) : null,
+            MonitoringGapFrom = gap is { Length: >= 2 } && long.TryParse(gap[0], out var g0) ? DateTimeOffset.FromUnixTimeMilliseconds(g0) : null,
+            MonitoringGapTo = gap is { Length: >= 2 } && long.TryParse(gap[1], out var g1) ? DateTimeOffset.FromUnixTimeMilliseconds(g1) : null,
         };
     }
 
@@ -196,8 +212,16 @@ public sealed class StatusBuilder(EngineContext ctx)
     /// Ready with acknowledged exceptions: the only leftovers are issues/conflicts a person explicitly accepted.
     /// Anything uncertain, unscanned or unverified is Not ready.
     /// </summary>
+    /// <summary>
+    /// Present source messages that arrived in a folder after the snapshot of a mapping that does not monitor
+    /// (historical only, or monitoring switched off). They are left out by configuration: in the source, not in
+    /// Microsoft 365.
+    /// </summary>
+    public long ArrivedAfterSnapshot() =>
+        Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item i WHERE i.state=0 AND i.disposition=? AND EXISTS (SELECT 1 FROM replication_set s WHERE s.id=i.set_id)", Disposition.AfterSnapshot);
+
     private (string, List<string>) CutoverReadiness(List<AccountHealth> sources, List<AccountHealth> targets, List<FolderRow> mapped,
-        long queued, long uncertain, long blocked, long failed, long awaiting, LastVerification? lastVerify, bool fresh)
+        long queued, long uncertain, long blocked, long failed, long awaiting, LastVerification? lastVerify, bool fresh, long waitingForRoom, long withoutCopy)
     {
         var reasons = new List<string>();
         var exceptions = new List<string>();
@@ -209,6 +233,10 @@ public sealed class StatusBuilder(EngineContext ctx)
         if (!fresh) reasons.Add("Source scans are not current; there may be changes MailBridge has not seen.");
         if (awaiting > 0) reasons.Add($"{awaiting} source change(s) are still being correlated.");
         if (queued > 0) reasons.Add($"{queued} operation(s) are still queued.");
+        if (waitingForRoom > 0) reasons.Add($"{waitingForRoom} historical message(s) are waiting for room in the upload queue.");
+        if (withoutCopy > 0) reasons.Add($"{withoutCopy} in-scope message(s) do not have a copy in Microsoft 365 yet.");
+        var gapOpen = Store.GetMeta("monitoringGap") != null;
+        if (gapOpen) reasons.Add("Monitoring was interrupted and not every folder has been listed again since; changes made in between may not have been seen yet.");
         if (uncertain > 0) reasons.Add($"{uncertain} write(s) have an uncertain outcome.");
         if (blocked > 0) reasons.Add($"{blocked} operation(s) are waiting for an engineer decision.");
 
@@ -225,6 +253,17 @@ public sealed class StatusBuilder(EngineContext ctx)
         if (openErrors > 0) reasons.Add($"{openErrors} error(s) are neither resolved nor acknowledged.");
         var ackIssues = Db.Scalar<long>("SELECT COUNT(*) FROM issue WHERE resolved=0 AND acknowledged=1 AND operation_id IS NULL");
         if (ackIssues > 0) exceptions.Add($"{ackIssues} acknowledged warning(s)/error(s).");
+
+        // Copies that are not in the folder the mapping names are a discrepancy an engineer has to look at; the
+        // verification raises one notice per folder, and only an acknowledged notice lets the result through.
+        var staleOpen = Db.Scalar<long>("SELECT COUNT(*) FROM issue WHERE code='stale-location' AND resolved=0 AND acknowledged=0");
+        if (staleOpen > 0) reasons.Add($"{staleOpen} folder(s) have migrated copies in a destination folder other than the one now mapped; review them and acknowledge, or let the moves complete.");
+
+        // Left out on purpose is not the same as migrated: both are named whenever the result is otherwise ready.
+        var declined = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item i WHERE i.state=0 AND i.disposition=? AND EXISTS (SELECT 1 FROM replication_set s WHERE s.id=i.set_id)", Disposition.Declined);
+        if (declined > 0) exceptions.Add($"{declined} message(s) were left out by an engineer's decision (upload cancelled or dismissed).");
+        var afterSnapshot = ArrivedAfterSnapshot();
+        if (afterSnapshot > 0) exceptions.Add($"{afterSnapshot} message(s) arrived after the snapshot of a mapping that does not monitor; they are in the source and were not migrated.");
 
         if (lastVerify == null || !lastVerify.AllScopes) reasons.Add("No verification of all mappings has been run.");
         else
