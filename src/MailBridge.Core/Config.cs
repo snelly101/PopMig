@@ -95,6 +95,11 @@ public sealed record Mapping
     public bool IncludeChildren { get; init; }
     /// <summary>New subfolders discovered later are included automatically when IncludeChildren is set.</summary>
     public bool DiscoverNewChildren { get; init; } = true;
+    /// <summary>
+    /// When <see cref="DiscoverNewChildren"/> is off: the provider ids of the subfolders that existed when the
+    /// mapping was last saved. Only these are included; subfolders created later are left out.
+    /// </summary>
+    public List<string> KnownChildFolderIds { get; init; } = [];
     public List<string> ExcludedFolderIds { get; init; } = [];
     public required string TargetMailboxId { get; init; }
     public required string TargetPath { get; init; }

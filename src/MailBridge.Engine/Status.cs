@@ -15,6 +15,8 @@ public sealed record EngineStatus
     public DateTimeOffset GeneratedAt { get; init; }
     /// <summary>paused, auth-required, offline, backfilling, reconciling, attention, monitoring, idle</summary>
     public string State { get; init; } = "idle";
+    /// <summary>Mapped folders that have been asked for a rescan (a delta, a hint or a detected gap) and not yet listed again.</summary>
+    public int PendingRescans { get; init; }
     public string StateText { get; init; } = "";
     public bool Paused { get; init; }
     public bool SafetyStop { get; init; }
@@ -168,7 +170,7 @@ public sealed class StatusBuilder(EngineContext ctx)
 
         return new EngineStatus
         {
-            Version = version, GeneratedAt = now, State = state, StateText = text, Paused = paused, SafetyStop = settings.SafetyStop, UpToDate = upToDate,
+            Version = version, GeneratedAt = now, State = state, StateText = text, PendingRescans = mappedFolders.Count(f => f.Hint), Paused = paused, SafetyStop = settings.SafetyStop, UpToDate = upToDate,
             Sources = sources, Targets = targets, Mappings = mappings, ActiveMappings = mappings.Count(m => !m.Paused),
             ItemsTracked = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE state=0"),
             Copied = Db.Scalar<long>("SELECT COUNT(*) FROM binding WHERE ownership IN (0,3)"),

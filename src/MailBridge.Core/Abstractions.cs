@@ -42,6 +42,34 @@ public interface IEpochAwareSource
     Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, string? expectedEpoch, CancellationToken ct);
 }
 
+/// <summary>
+/// Optional capability of a destination: an engineer-approved test of the writes a migration needs, in a
+/// dedicated test folder. Nothing outside that folder is touched and nothing is deleted permanently.
+/// </summary>
+public interface IDestinationProbe
+{
+    Task<DestinationProbeResult> ProbeWritesAsync(string testFolderPath, CancellationToken ct);
+}
+
+/// <summary>What the write test found. A null value means "not tested" (for example because an earlier step failed).</summary>
+public sealed record DestinationProbeResult
+{
+    public bool? FolderCreated { get; init; }
+    public bool? Appended { get; init; }
+    /// <summary>The server returned the new message's identity (UIDPLUS APPENDUID).</summary>
+    public bool? AppendIdentityReturned { get; init; }
+    public bool? FlagsPreserved { get; init; }
+    public bool? InternalDatePreserved { get; init; }
+    public bool? BytesIdentical { get; init; }
+    public bool? FlagsChangeable { get; init; }
+    public bool? ServerSideMove { get; init; }
+    public long? AppendLimitBytes { get; init; }
+    public string? Quota { get; init; }
+    public string TestFolderPath { get; init; } = "";
+    /// <summary>Plain-language notes: what failed and why, and what was left behind in the test folder.</summary>
+    public List<string> Notes { get; init; } = [];
+}
+
 /// <summary>Write access to exactly one destination mailbox.</summary>
 public interface IDestinationMailbox : IAsyncDisposable
 {
