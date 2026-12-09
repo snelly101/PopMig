@@ -136,6 +136,25 @@ public class HostDrivenTests
         Assert.Contains(shell.Dashboard.Sources, s => s.Name == "sales@old.example" && s.State == "Connected");
     }
 
+    [Fact]
+    public async Task Verification_page_survives_its_drop_downs_reporting_nothing_selected()
+    {
+        await using var f = new HostFixture();
+        var (shell, _) = await ConfiguredAsync(f);
+        await shell.NavigateAsync("verification");
+        // What a WPF drop-down writes into the view model while its list is being refilled.
+        shell.Verification.ScopeSetId = null!;
+        shell.Verification.ScopeMappingId = null!;
+        Assert.Equal("", shell.Verification.ScopeSetId);
+        Assert.Equal("", shell.Verification.ScopeMappingId);
+        await shell.NavigateAsync("dashboard");
+        await shell.NavigateAsync("verification");               // reloads the lists
+        Assert.Null(shell.Verification.Error);
+        await shell.Verification.RunVerificationAsync();
+        Assert.Null(shell.Verification.Error);
+        Assert.True(shell.Verification.HasReport);
+    }
+
     private static async Task<(ShellViewModel Shell, SynItem Item)> ConfiguredAsync(HostFixture f)
     {
         f.Source.Folder("Inbox"); f.Source.Folder("Filed");

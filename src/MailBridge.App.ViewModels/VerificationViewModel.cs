@@ -66,9 +66,17 @@ public sealed partial class VerificationViewModel(AppServices services) : PageVi
 
     partial void OnScopeSetIdChanged(string value)
     {
+        // A drop-down whose list is being refilled reports "nothing selected" as null. That means "all".
+        if (value == null) { ScopeSetId = ""; return; }
         var mappings = _sets.FirstOrDefault(s => s.Set.Id == value)?.Mappings ?? [];
         ScopeMappings.Sync([new("", "All mappings of the set"), .. mappings.Select(m => new Choice<string>(m.Id, $"{m.SourcePath} → {m.TargetPath}"))]);
         ScopeMappingId = "";
+        OnPropertyChanged(nameof(ScopeMappingId));   // the list was refilled: let the drop-down select again
+    }
+
+    partial void OnScopeMappingIdChanged(string value)
+    {
+        if (value == null) ScopeMappingId = "";
     }
 
     partial void OnSelectedFolderChanged(FolderEvidenceRow? value) =>
@@ -79,6 +87,7 @@ public sealed partial class VerificationViewModel(AppServices services) : PageVi
         _sets = await Agent.CallAsync<List<SetView>>(Api.SetsList);
         ScopeSets.Sync([new("", "All replication sets"), .. _sets.Select(s => new Choice<string>(s.Set.Id, s.Set.Name))]);
         if (ScopeSetId.Length > 0 && _sets.All(s => s.Set.Id != ScopeSetId)) ScopeSetId = "";
+        OnPropertyChanged(nameof(ScopeSetId));        // the list was refilled: let the drop-down select again
         if (Wizard != null) await Wizard.TickAsync();
     }
 
