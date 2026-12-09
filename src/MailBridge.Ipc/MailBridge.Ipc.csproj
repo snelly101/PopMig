@@ -1,7 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <!-- Makes the linked CsvText.cs public here (it is internal in MailBridge.Reporting). -->
+    <DefineConstants>$(DefineConstants);MAILBRIDGE_CSV_PUBLIC</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <!--
+      The one implementation of formula-safe CSV text, shared as source with the reporting module so that the
+      desktop application (which references this project but not MailBridge.Reporting) uses exactly the same code.
+    -->
+    <Compile Include="..\MailBridge.Reporting\CsvText.cs" Link="CsvText.cs" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\MailBridge.Core\MailBridge.Core.csproj" />
     <ProjectReference Include="..\MailBridge.Storage\MailBridge.Storage.csproj" />

@@ -54,6 +54,63 @@ public class CsvTests(EngagementFixture fx)
         Assert.Equal(("1", "1"), (failure["count"], failure["acknowledgedCount"]));
     }
 
+    private static readonly string[] ReportColumns =
+    [
+        "customer", "engineer", "reference", "device", "windowsUser", "generatedAtUtc", "generatedAtLocal", "productVersion", "redacted",
+        "itemsTracked", "copiesCreated", "bytesCopied", "movesPerformed", "intentionalCopies", "duplicatesSkipped",
+    ];
+
+    [Fact]
+    public void Csv_identifies_the_job_and_carries_moves_intentional_copies_and_duplicate_skips_like_the_pdf_and_json()
+    {
+        var (header, rows) = Rfc4180.ParseReport(CsvReportWriter.ToBytes(fx.Full));
+        // Columns are only ever appended: the identification columns follow everything that was there before.
+        Assert.Equal(ReportColumns, header.Skip(header.IndexOf("message") + 1));
+
+        Assert.Equal("report", rows[0]["recordType"]);                                   // first data row
+        var report = rows.Single(r => r["recordType"] == "report");
+        Assert.Equal(("Harbour & Vale Ltd", "Priya Nair", "HV-2026/014"), (report["customer"], report["engineer"], report["reference"]));
+        Assert.Equal((EngagementFixture.Device, EngagementFixture.WindowsUser), (report["device"], report["windowsUser"]));
+        Assert.Equal(fx.Full.GeneratedAtUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture), report["generatedAtUtc"]);
+        Assert.Matches(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d-05:00$", report["generatedAtLocal"]);   // local time with its explicit offset
+        Assert.Equal(fx.Full.GeneratedAtUtc, DateTimeOffset.Parse(report["generatedAtLocal"], CultureInfo.InvariantCulture));
+        Assert.Equal((fx.Full.Version, "false", "Not ready"), (report["productVersion"], report["redacted"], report["status"]));
+
+        // The scenario made exactly one move, one intentional copy and one duplicate skip; the figures are the model's.
+        var t = fx.Full.Totals;
+        Assert.Equal((1L, 1L, 1L), (t.MovesPerformed, t.IntentionalCopies, t.DuplicatesSkipped));
+        Assert.Equal(("1", "1", "1"), (report["movesPerformed"], report["intentionalCopies"], report["duplicatesSkipped"]));
+        Assert.Equal(t.ItemsTracked, long.Parse(report["itemsTracked"], CultureInfo.InvariantCulture));
+        Assert.Equal(t.CopiesCreated, long.Parse(report["copiesCreated"], CultureInfo.InvariantCulture));
+        Assert.Equal(t.BytesCopied, long.Parse(report["bytesCopied"], CultureInfo.InvariantCulture));
+        Assert.True(t.CopiesCreated > 0 && t.BytesCopied > 0);
+
+        // The same facts as the JSON carries.
+        var json = JsonReportWriter.Read(JsonReportWriter.ToJson(fx.Full));
+        Assert.Equal((json.Customer, json.Engineer, json.Reference, json.DeviceName, json.WindowsUser), (report["customer"], report["engineer"], report["reference"], report["device"], report["windowsUser"]));
+        Assert.Equal(json.Totals.MovesPerformed.ToString(CultureInfo.InvariantCulture), report["movesPerformed"]);
+
+        // Only the report row uses the identification columns.
+        foreach (var row in rows.Where(r => r["recordType"] != "report"))
+            foreach (var c in ReportColumns) Assert.Equal("", row[c]);
+    }
+
+    [Fact]
+    public void Redacted_csv_keeps_the_job_details_and_counts_but_not_the_device_or_the_windows_user()
+    {
+        var (_, rows) = Rfc4180.ParseReport(CsvReportWriter.ToBytes(fx.Redacted));
+        var report = rows.Single(r => r["recordType"] == "report");
+        Assert.Equal(("Harbour & Vale Ltd", "Priya Nair", "HV-2026/014", "true"), (report["customer"], report["engineer"], report["reference"], report["redacted"]));
+        Assert.Matches(@"^Device-[0-9A-F]{8}$", report["device"]);
+        Assert.Matches(@"^User-[0-9A-F]{8}$", report["windowsUser"]);
+        var full = Rfc4180.ParseReport(CsvReportWriter.ToBytes(fx.Full)).Rows.Single(r => r["recordType"] == "report");
+        foreach (var c in new[] { "itemsTracked", "copiesCreated", "bytesCopied", "movesPerformed", "intentionalCopies", "duplicatesSkipped", "generatedAtUtc" })
+            Assert.Equal(full[c], report[c]);
+        var text = Encoding.UTF8.GetString(CsvReportWriter.ToBytes(fx.Redacted));
+        Assert.DoesNotContain(EngagementFixture.Device, text);
+        Assert.DoesNotContain(EngagementFixture.WindowsUser, text);
+    }
+
     [Fact]
     public void A_folder_named_like_a_formula_is_neutralised_in_the_real_report()
     {
@@ -123,10 +180,16 @@ public class CsvTests(EngagementFixture fx)
             OpenIssues = attacks.Select(a => new IssueGroup { Code = a, Severity = a, ExampleMessage = a, Count = 1, Occurrences = 2 }).ToList(),
             Failures = attacks.Select(a => new FailureGroup(a, a, 1, 0)).ToList(),
             ReadinessText = "=Ready",
+            Customer = "=cmd|' /C calc'!A0", Engineer = "+Priya", Reference = "-HV,\"14\"", DeviceName = "@WS-07", WindowsUser = "\t=j.mason", Version = "=0.1.0",
         };
         var (_, rows) = Rfc4180.ParseReport(CsvReportWriter.ToBytes(model));
-        Assert.Equal(attacks.Length * 5 + 1, rows.Count);
+        Assert.Equal(attacks.Length * 5 + 2, rows.Count);                 // five record types per attack, plus the report row and the total row
         AssertNoFormulaCells(rows);
+        // Job details typed by a person are text like any other: neutralised, and intact behind the apostrophe.
+        var report = rows.Single(r => r["recordType"] == "report");
+        Assert.Equal(("'=cmd|' /C calc'!A0", "'+Priya", "'-HV,\"14\"", "'@WS-07", "'\t=j.mason", "'=0.1.0"),
+            (report["customer"], report["engineer"], report["reference"], report["device"], report["windowsUser"], report["productVersion"]));
+        foreach (var c in new[] { "itemsTracked", "copiesCreated", "bytesCopied", "movesPerformed", "intentionalCopies", "duplicatesSkipped" }) Assert.Matches(@"^\d+$", report[c]);
         // Values survive intact behind the apostrophe, including commas, quotes and line breaks.
         Assert.Contains(rows, r => r["sourcePath"] == "'=1,2\r\n\"q\"");
         Assert.Contains(rows, r => r["reason"] == "'\t=1+1");

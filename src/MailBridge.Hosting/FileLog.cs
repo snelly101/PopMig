@@ -27,6 +27,11 @@ public sealed partial class FileLog(string directory, TimeProvider? time = null)
         return text.Replace('\r', ' ').Replace('\n', ' ');
     }
 
+    private bool _closed;
+
+    /// <summary>After this returns nothing more is written (used when the logs are being removed with the local state).</summary>
+    public void Close() { lock (_gate) _closed = true; }
+
     public void Write(string level, string message)
     {
         try
@@ -35,6 +40,7 @@ public sealed partial class FileLog(string directory, TimeProvider? time = null)
             var line = $"{now:yyyy-MM-dd HH:mm:ss.fff zzz} {level.ToUpperInvariant(),-5} {Scrub(message)}{Environment.NewLine}";
             lock (_gate)
             {
+                if (_closed) return;
                 Directory.CreateDirectory(directory);
                 File.AppendAllText(Path.Combine(directory, $"mailbridge-{now:yyyyMMdd}.log"), line);
                 var today = DateOnly.FromDateTime(now.DateTime);

@@ -557,6 +557,48 @@ public class ReportModelTests(EngagementFixture fx)
     }
 
     [Fact]
+    public async Task A_recorded_write_test_is_shown_for_its_mailbox_and_its_folder_is_redacted_like_any_other()
+    {
+        await using var rig = new Rig();
+        rig.AddMailbox("sales@new.example");
+        rig.AddMailbox("finance@new.example");
+        Assert.All(ReportBuilder.Build(rig.Store, rig.Engine.Status(), null, null, EngagementFixture.Options()).Targets, t => Assert.Null(t.WriteTest));   // none run: nothing claimed
+
+        var at = new DateTimeOffset(2026, 3, 2, 9, 30, 0, TimeSpan.Zero);
+        var result = new DestinationProbeResult
+        {
+            FolderCreated = true, Appended = true, AppendIdentityReturned = true, FlagsPreserved = true, InternalDatePreserved = true, BytesIdentical = true, FlagsChangeable = true,
+            ServerSideMove = true, TestFolderPath = "Checks/Probe Folder",
+        };
+        new WriteProbeRecord(at, result).Save(rig.Store, "sales@new.example");
+        new WriteProbeRecord(at, result with { ServerSideMove = false, FlagsChangeable = null }).Save(rig.Store, "finance@new.example");
+
+        var full = ReportBuilder.Build(rig.Store, rig.Engine.Status(), null, null, EngagementFixture.Options());
+        var sales = full.Targets.Single(t => t.Address == "sales@new.example").WriteTest!;
+        Assert.Equal("Passed 2026-03-02 09:30 UTC in 'Checks/Probe Folder': create folder yes; append yes; identity of the new message returned yes; flags kept yes; date kept yes; " +
+                     "content identical yes; flags changeable yes; server-side move yes", sales);
+        var finance = full.Targets.Single(t => t.Address == "finance@new.example").WriteTest!;
+        Assert.StartsWith("Not passed ", finance);                                // one failed step is never a pass
+        Assert.Contains("flags changeable not tested; server-side move NO", finance);
+        Assert.All(full.Sources, s => Assert.Null(s.WriteTest));
+
+        var pdf = new PdfInspector(PdfReportWriter.ToBytes(full)).AllText.Replace("\n", " ");
+        Assert.Contains("Write test: Passed 2026-03-02 09:30 UTC", pdf);
+        Assert.Contains("server-side move NO", pdf);
+        Assert.Contains("\"writeTest\": \"Passed 2026-03-02", JsonReportWriter.ToJson(full));
+
+        var redacted = ReportBuilder.Build(rig.Store, rig.Engine.Status(), null, null, EngagementFixture.Options(redact: true));
+        var shown = redacted.Targets.First(t => t.WriteTest!.StartsWith("Passed")).WriteTest!;
+        Assert.DoesNotContain("Probe Folder", shown);
+        Assert.Matches(@"in 'Checks/Folder-[0-9A-F]{8}'", shown);
+
+        // Deleting the record (the mailbox was removed) removes the claim.
+        WriteProbeRecord.Delete(rig.Store, "sales@new.example");
+        Assert.Null(WriteProbeRecord.Read(rig.Store, "sales@new.example"));
+        Assert.NotNull(WriteProbeRecord.Read(rig.Store, "finance@new.example"));
+    }
+
+    [Fact]
     public void Reporting_assembly_has_no_network_or_third_party_dependencies()
     {
         var references = typeof(ReportBuilder).Assembly.GetReferencedAssemblies().Select(a => a.Name!).ToList();

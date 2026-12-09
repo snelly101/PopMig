@@ -189,7 +189,7 @@ public static class ReportBuilder
             EngineState = status.State, EngineStateText = status.StateText,
             Verification = verificationInfo,
             Sources = status.Sources.Select(a => ToAccount("Source", a, redactor)).ToList(),
-            Targets = status.Targets.Select(a => ToAccount("Target", a, redactor)).ToList(),
+            Targets = status.Targets.Select(a => ToAccount("Target", a, redactor) with { WriteTest = WriteTest(store, a.Id, redactor) }).ToList(),
             Sets = setInfos,
             Folders = options.IncludeFolderDetail ? evidence : [],
             Totals = totals, Conflicts = conflicts, Failures = failures, AcceptedExceptions = accepted, OpenIssues = openIssues,
@@ -298,6 +298,14 @@ public static class ReportBuilder
         Role = role, Name = r.Address(a.Name), Kind = a.Kind, Address = r.Address(a.Address), Enabled = a.Enabled, State = a.State,
         LastSuccessUtc = a.LastSuccess, LastError = a.LastError == null ? null : r.Text(a.LastError), Folders = a.Folders, Items = a.Items,
     };
+
+    /// <summary>The last consented write test of a destination mailbox as one line, or null when none was run.</summary>
+    private static string? WriteTest(Store store, string mailboxId, Redactor r)
+    {
+        if (WriteProbeRecord.Read(store, mailboxId) is not { } record) return null;
+        var shown = record with { Result = record.Result with { TestFolderPath = r.Path(record.Result.TestFolderPath) } };
+        return (shown.Passed ? "Passed " : "Not passed ") + shown.Summary();
+    }
 
     private static ConflictSummary BuildConflicts(Database db, Redactor r, int max)
     {

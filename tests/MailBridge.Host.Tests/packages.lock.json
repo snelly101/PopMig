@@ -138,6 +138,14 @@
           "MailBridge.Hosting": "[0.1.0, )"
         }
       },
+      "mailbridge.app.viewmodels": {
+        "type": "Project",
+        "dependencies": {
+          "CommunityToolkit.Mvvm": "[8.4.2, )",
+          "MailBridge.Auth": "[0.1.0, )",
+          "MailBridge.Ipc": "[0.1.0, )"
+        }
+      },
       "mailbridge.auth": {
         "type": "Project",
         "dependencies": {
@@ -218,6 +226,12 @@
         "dependencies": {
           "MailBridge.Engine": "[0.1.0, )"
         }
+      },
+      "CommunityToolkit.Mvvm": {
+        "type": "CentralTransitive",
+        "requested": "[8.4.2, )",
+        "resolved": "8.4.2",
+        "contentHash": "WadCzGEc2U+3e20avRLng4qNtt4zoOGWrdUISqJWrHe3/FSnrYjuM5Sb4yQb09LhkBXrrI4Zt3dLKgRMbItsrg=="
       },
       "MailKit": {
         "type": "CentralTransitive",

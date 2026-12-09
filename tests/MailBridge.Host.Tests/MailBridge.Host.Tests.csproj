@@ -10,6 +10,8 @@
     <ProjectReference Include="..\MailBridge.Testing\MailBridge.Testing.csproj" />
     <ProjectReference Include="..\..\src\MailBridge.Hosting\MailBridge.Hosting.csproj" />
     <ProjectReference Include="..\..\src\MailBridge.Cli\MailBridge.Cli.csproj" />
+    <!-- For the agent gateway only (the desktop application's connection to the agent): deliberate stop versus crash. -->
+    <ProjectReference Include="..\..\src\MailBridge.App.ViewModels\MailBridge.App.ViewModels.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

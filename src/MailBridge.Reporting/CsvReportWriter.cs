@@ -23,8 +23,10 @@ public readonly record struct CsvCell
 }
 
 /// <summary>
-/// A single CSV file holding per-folder evidence and every exception, distinguished by the first column
-/// <c>recordType</c>: <c>folder</c>, <c>total</c>, <c>conflict</c>, <c>acceptedException</c>, <c>openIssue</c>,
+/// A single CSV file holding the report's identification, per-folder evidence and every exception, distinguished
+/// by the first column <c>recordType</c>: <c>report</c> (one row: customer, engineer, reference, device, Windows
+/// user, generation time, product version and the ledger totals including moves, intentional copies and duplicate
+/// skips), <c>folder</c>, <c>total</c>, <c>conflict</c>, <c>acceptedException</c>, <c>openIssue</c>,
 /// <c>failure</c>. All record types share one header; columns that do not apply are empty.
 /// RFC 4180: comma separated, CRLF line ends, fields quoted when they contain a comma, quote, CR or LF, quotes
 /// doubled. UTF-8 with BOM so that Excel detects the encoding.
@@ -34,6 +36,7 @@ public readonly record struct CsvCell
 /// </summary>
 public static class CsvReportWriter
 {
+    /// <summary>New columns are only ever added at the end, so the position of an existing column never changes.</summary>
     public static readonly IReadOnlyList<string> Columns =
     [
         "recordType", "set", "sourceAccount", "sourcePath", "targetMailbox", "targetPath", "policy", "scope",
@@ -42,31 +45,16 @@ public static class CsvReportWriter
         "lastCompleteScanUtc", "scanCurrent", "clean", "discrepancies",
         "id", "kind", "severity", "status", "count", "occurrences", "acknowledgedCount", "firstSeenUtc", "lastSeenUtc",
         "acknowledgedAtUtc", "acknowledgedBy", "reason", "message",
+        "customer", "engineer", "reference", "device", "windowsUser", "generatedAtUtc", "generatedAtLocal", "productVersion", "redacted",
+        "itemsTracked", "copiesCreated", "bytesCopied", "movesPerformed", "intentionalCopies", "duplicatesSkipped",
     ];
 
-    /// <summary>Neutralise spreadsheet formulas, then quote per RFC 4180.</summary>
-    public static string FormatText(string value)
-    {
-        if (NeedsNeutralising(value)) value = "'" + value;
-        var quote = value.Length > 0 && (value[0] == ' ' || value[^1] == ' ');
-        foreach (var c in value)
-            if (c is ',' or '"' or '\r' or '\n') { quote = true; break; }
-        return quote ? "\"" + value.Replace("\"", "\"\"") + "\"" : value;
-    }
+    /// <summary>Neutralise spreadsheet formulas, then quote per RFC 4180. The one implementation is shared with the desktop application.</summary>
+    public static string FormatText(string value) => CsvText.Cell(value);
 
-    public static string FormatNumber(long value) => value.ToString(CultureInfo.InvariantCulture);
+    public static string FormatNumber(long value) => CsvText.Number(value);
 
-    public static bool NeedsNeutralising(string value)
-    {
-        if (value.Length == 0) return false;
-        if (value[0] is '\t' or '\r') return true;
-        foreach (var c in value)
-        {
-            if (char.IsWhiteSpace(c) || c == ' ' || c == '﻿') continue;
-            return c is '=' or '+' or '-' or '@' or '＝' or '＋' or '－' or '＠';   // including full-width forms some spreadsheets fold
-        }
-        return false;   // white space only
-    }
+    public static bool NeedsNeutralising(string value) => CsvText.NeedsNeutralising(value);
 
     /// <summary>Write rows as RFC 4180 with a UTF-8 BOM and CRLF line ends.</summary>
     public static void WriteRows(Stream output, IEnumerable<IReadOnlyList<CsvCell>> rows)
@@ -100,6 +88,19 @@ public static class CsvReportWriter
     {
         yield return Columns.Select(CsvCell.Text).ToList();
 
+        var t = model.Totals;
+
+        // Identification and ledger totals: the same facts the PDF prints in its summary and the JSON carries at the top level.
+        var report = New("report");
+        Set(report, "customer", model.Customer); Set(report, "engineer", model.Engineer); Set(report, "reference", model.Reference);
+        Set(report, "device", model.DeviceName); Set(report, "windowsUser", model.WindowsUser);
+        Set(report, "generatedAtUtc", Iso(model.GeneratedAtUtc)); Set(report, "generatedAtLocal", Local(model.GeneratedAtLocal));
+        Set(report, "productVersion", model.Version); Set(report, "redacted", Bool(model.Redacted));
+        Set(report, "itemsTracked", t.ItemsTracked); Set(report, "copiesCreated", t.CopiesCreated); Set(report, "bytesCopied", t.BytesCopied);
+        Set(report, "movesPerformed", t.MovesPerformed); Set(report, "intentionalCopies", t.IntentionalCopies); Set(report, "duplicatesSkipped", t.DuplicatesSkipped);
+        Set(report, "status", model.ReadinessText); Set(report, "message", $"{model.Product}: {model.Subtitle}");
+        yield return report;
+
         foreach (var f in model.Folders)
         {
             var row = New("folder");
@@ -115,7 +116,6 @@ public static class CsvReportWriter
             yield return row;
         }
 
-        var t = model.Totals;
         var total = New("total");
         Set(total, "sourcePresent", t.SourcePresent); Set(total, "migrated", t.Migrated); Set(total, "matchedExisting", t.MatchedExisting);
         Set(total, "missing", t.Missing); Set(total, "pending", t.Pending); Set(total, "failed", t.FailedItems); Set(total, "excluded", t.Excluded);
@@ -175,5 +175,7 @@ public static class CsvReportWriter
 
     private static void Set(CsvCell[] row, string column, CsvCell value) => row[Index[column]] = value;
     private static string Iso(DateTimeOffset? d) => d?.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) ?? "";
+    /// <summary>Local time with its explicit UTC offset, e.g. 2026-03-02T09:00:00+01:00.</summary>
+    private static string Local(DateTimeOffset d) => d.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture);
     private static string Bool(bool b) => b ? "true" : "false";
 }

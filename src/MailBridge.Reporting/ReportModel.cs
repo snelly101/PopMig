@@ -112,6 +112,8 @@ public sealed record AccountInfo
     public string? LastError { get; init; }
     public int Folders { get; init; }
     public long Items { get; init; }
+    /// <summary>Targets only: the last engineer-approved write test of the mailbox in one line, or null when none was run.</summary>
+    public string? WriteTest { get; init; }
 }
 
 public sealed record SwitchInfo

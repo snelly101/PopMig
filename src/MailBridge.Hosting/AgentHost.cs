@@ -55,33 +55,49 @@ public sealed record HealthProgress(long InScope, long Done, long Pending, long 
 /// </summary>
 public sealed class AgentHost : IAsyncDisposable
 {
+    /// <summary>Meta key of this user's own Entra application (client) id (set with <see cref="Api.SignInSet"/>).</summary>
+    public const string UserClientIdKey = "entraClientId";
+
     private static readonly JsonSerializerOptions HealthJson = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly AppPaths _paths;
     private readonly FileLog _log;
     private readonly PipeServer _server;
+    private readonly ISecretStore _secrets;
+    private readonly MicrosoftIdentity _identity;
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _removeGate = new(1, 1);
     private Task? _housekeeping;
+    private volatile string _userClientId;
+    private LocalStateRemoved? _removed;
+    private bool _disposed;
 
     public Store Store { get; }
     public MigrationEngine Engine { get; }
     public AgentService Service { get; }
     public SourceFactory Sources { get; }
 
+    /// <param name="sourceTokens">Token source for IMAP/POP3 accounts that sign in with Microsoft. Defaults to this user's own Microsoft sign-in.</param>
     public AgentHost(AppPaths paths, Action<SourceFactory, AppPaths>? registerConnectors = null, string? pipeName = null,
-        ISecretStore? secrets = null, IDestinationFactory? destinations = null)
+        ISecretStore? secrets = null, IDestinationFactory? destinations = null, ISourceTokenAcquirer? sourceTokens = null)
     {
         _paths = paths;
         paths.EnsureUserDirectories();
         _log = new FileLog(paths.Logs);
         Store = new Store(paths.Database);
-        secrets ??= new DpapiSecretStore(paths.Secrets);
-        Sources = new SourceFactory(secrets, paths.Temp).WithNetworkConnectors();
+        _secrets = secrets ?? new DpapiSecretStore(paths.Secrets);
+        _userClientId = UserClientId(Store.GetMeta(UserClientIdKey));
+        // Read at every use: a client id changed in the settings (or installed afresh) applies without a restart.
+        _identity = new MicrosoftIdentity(() => MachineConfig.Load(paths).ToEntra(_userClientId), paths.Identity);
+        Sources = new SourceFactory(_secrets, paths.Temp, new SourceTokenProvider(sourceTokens ?? _identity)).WithNetworkConnectors();
         registerConnectors?.Invoke(Sources, paths);
-        var machine = MachineConfig.Load(paths);
-        var identity = new MicrosoftIdentity(machine.ToEntra(Store.GetMeta("entraClientId") ?? ""), paths.Identity);
-        destinations ??= new ExchangeOnlineFactory(new MailboxTokenProvider(identity));
+        destinations ??= new ExchangeOnlineFactory(new MailboxTokenProvider(_identity));
         Engine = new MigrationEngine(Store, Sources, destinations, paths.Temp, null, _log);
-        Service = new AgentService(Engine, secrets, Sources, destinations, paths, _log);
+        Service = new AgentService(Engine, _secrets, Sources, destinations, paths, _log)
+        {
+            GetSignIn = GetSignIn,
+            SetUserClientId = SetUserClientId,
+            RemoveLocalState = RemoveLocalStateAsync,
+        };
         Engine.Executor.HistoricalAllowed = () =>
         {
             var (allowed, reason) = DeviceConditions.BackfillAllowed(Store.Settings, TimeProvider.System);
@@ -89,6 +105,20 @@ public sealed class AgentHost : IAsyncDisposable
             return allowed;
         };
         _server = new PipeServer(pipeName ?? IpcProtocol.PipeName(), Service.HandleAsync, m => _log.Write("warn", m));
+    }
+
+    private static string UserClientId(string? stored) => Guid.TryParse(stored, out _) ? stored!.Trim() : "";
+
+    private SignInConfig GetSignIn()
+    {
+        var machine = MachineConfig.Load(_paths);
+        return new SignInConfig(_userClientId, machine.EntraClientId, machine.ToEntra(_userClientId).ClientId, machine.UseBroker);
+    }
+
+    private void SetUserClientId(string clientId)
+    {
+        Store.SetMeta(UserClientIdKey, clientId);
+        _userClientId = clientId;
     }
 
     public void Start()
@@ -133,6 +163,42 @@ public sealed class AgentHost : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Confirmed local state removal (the confirmation text was checked by the caller): stop the engine, sign
+    /// out and remove cached authentication, delete stored source passwords, the state database, spool and logs,
+    /// then let the process exit. Mailbox content is never touched; nothing here connects to a mailbox.
+    /// </summary>
+    private async Task<LocalStateRemoved> RemoveLocalStateAsync()
+    {
+        await _removeGate.WaitAsync();
+        try
+        {
+            if (_removed != null) return _removed;
+            _log.Write("warn", "Confirmed removal of the local migration state was requested. Stopping the engine.");
+            await StopHousekeepingAsync();
+            await Engine.DisposeAsync();
+            // While the configuration can still be read: which sign-ins and which passwords belong to it.
+            var clientIds = LocalStateRemover.ClientIds(Store, MachineConfig.Load(_paths));
+            var accounts = Store.SourceAccounts().Select(a => a.Id).ToList();
+            WriteHealth("stopped");
+            await _identity.SignOutEverythingAsync(clientIds);
+            foreach (var id in accounts) _secrets.Remove(SourceFactory.SecretKey(id));
+            Store.Dispose();
+            _log.Close();
+            _removed = LocalStateRemover.DeleteFiles(_paths);
+            // The answer has to reach the caller before the process goes away.
+            _ = Task.Run(async () => { await Task.Delay(750); Service.ShutdownRequested.TrySetResult(); });
+            return _removed;
+        }
+        finally { _removeGate.Release(); }
+    }
+
+    private async Task StopHousekeepingAsync()
+    {
+        _cts.Cancel();
+        if (_housekeeping != null) { try { await _housekeeping; } catch { /* stopping */ } }
+    }
+
     /// <summary>Runs until a client asks for shutdown, the session ends or the token is cancelled.</summary>
     public async Task RunAsync(CancellationToken ct)
     {
@@ -144,13 +210,17 @@ public sealed class AgentHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _cts.Cancel();
-        if (_housekeeping != null) { try { await _housekeeping; } catch { /* stopping */ } }
+        if (_disposed) return;
+        _disposed = true;
+        await StopHousekeepingAsync();
         await _server.DisposeAsync();
-        await Engine.DisposeAsync();     // stops cleanly: in-flight writes are journalled and reconciled on next start
-        WriteHealth("stopped");
-        Store.Dispose();
-        _log.Write("info", "MailBridge agent stopped.");
+        if (_removed == null)
+        {
+            await Engine.DisposeAsync();     // stops cleanly: in-flight writes are journalled and reconciled on next start
+            WriteHealth("stopped");
+            Store.Dispose();
+            _log.Write("info", "MailBridge agent stopped.");
+        }
         _cts.Dispose();
     }
 }

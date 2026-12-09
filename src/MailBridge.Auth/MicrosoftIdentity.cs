@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using MailBridge.Core;
 using Microsoft.Identity.Client;
@@ -10,29 +11,43 @@ namespace MailBridge.Auth;
 public sealed record SignInResult(string TenantId, string Username, string HomeAccountId);
 
 /// <summary>
-/// Microsoft identity for Exchange Online IMAP. Independent of Outlook: no Outlook profile, licence or
-/// account for the destination is needed. Delegated sign-in uses the Windows broker (WAM) or the system
-/// browser with a loopback redirect; tokens are cached per Windows user, encrypted with DPAPI.
-/// The optional app-only mode uses a certificate that stays in the Windows certificate store.
+/// Microsoft identity for Exchange Online IMAP (and, for sources hosted by Microsoft 365, IMAP or POP3).
+/// Independent of Outlook: no Outlook profile, licence or account for the destination is needed. Delegated
+/// sign-in uses the Windows broker (WAM) or the system browser with a loopback redirect; tokens are cached per
+/// Windows user, encrypted with DPAPI. The optional app-only mode uses a certificate that stays in the Windows
+/// certificate store and whose private key must not be exportable.
 /// </summary>
-public sealed class MicrosoftIdentity(EntraOptions options, string cacheDirectory) : ITokenAcquirer
+public sealed class MicrosoftIdentity : ITokenAcquirer, ISourceTokenAcquirer
 {
     private static readonly string[] DelegatedScopes = [EntraOptions.ImapScope];
     private static readonly string[] AppOnlyScopes = [EntraOptions.AppOnlyScope];
+    private readonly Func<EntraOptions> _options;
+    private readonly string _cacheDirectory;
     private readonly ConcurrentDictionary<string, Task<IPublicClientApplication>> _public = new();
     private readonly ConcurrentDictionary<string, IConfidentialClientApplication> _confidential = new();
+
+    public MicrosoftIdentity(EntraOptions options, string cacheDirectory) : this(() => options, cacheDirectory) { }
+
+    /// <param name="options">Read at every use, so a client id changed in the settings applies without a restart.</param>
+    public MicrosoftIdentity(Func<EntraOptions> options, string cacheDirectory)
+    {
+        _options = options;
+        _cacheDirectory = cacheDirectory;
+    }
 
     /// <summary>Window that owns the sign-in dialog. Set by the desktop application; the background agent has none and never prompts.</summary>
     public Func<IntPtr>? ParentWindow { get; set; }
 
-    private Task<IPublicClientApplication> PublicAppAsync(string clientId, string tenantId) =>
-        _public.GetOrAdd(clientId + "|" + tenantId, _ => BuildAsync(clientId, tenantId));
+    private Task<IPublicClientApplication> PublicAppAsync(string clientId, string tenantId)
+    {
+        var broker = _options().UseBroker && OperatingSystem.IsWindows();
+        return _public.GetOrAdd(clientId + "|" + tenantId + "|" + broker, _ => BuildAsync(clientId, tenantId, broker));
+    }
 
-    private async Task<IPublicClientApplication> BuildAsync(string clientId, string tenantId)
+    private async Task<IPublicClientApplication> BuildAsync(string clientId, string tenantId, bool broker)
     {
         var builder = PublicClientApplicationBuilder.Create(clientId)
             .WithAuthority(AzureCloudInstance.AzurePublic, EntraOptions.TenantSegment(tenantId));
-        var broker = options.UseBroker && OperatingSystem.IsWindows();
         if (broker)
         {
             builder = builder.WithBroker(new BrokerOptions(BrokerOptions.OperatingSystems.Windows) { Title = "SnelsonServer MailBridge" }).WithDefaultRedirectUri();
@@ -44,21 +59,28 @@ public sealed class MicrosoftIdentity(EntraOptions options, string cacheDirector
         if (OperatingSystem.IsWindows())
         {
             // DPAPI (current user) encrypted file. On other platforms nothing is persisted: there is no plain-text fallback.
-            Directory.CreateDirectory(cacheDirectory);
-            var storage = new StorageCreationPropertiesBuilder("identity.cache", cacheDirectory).Build();
+            Directory.CreateDirectory(_cacheDirectory);
+            var storage = new StorageCreationPropertiesBuilder("identity.cache", _cacheDirectory).Build();
             var helper = await MsalCacheHelper.CreateAsync(storage).ConfigureAwait(false);
             helper.RegisterCache(app.UserTokenCache);
         }
         return app;
     }
 
-    /// <summary>Interactive sign-in. Only ever called from the desktop application in response to a user action.</summary>
-    public async Task<SignInResult> SignInAsync(string clientId, string tenantId, string? loginHint, CancellationToken ct)
+    /// <summary>Interactive sign-in for a destination mailbox. Only ever called from the desktop application in response to a user action.</summary>
+    public Task<SignInResult> SignInAsync(string clientId, string tenantId, string? loginHint, CancellationToken ct) =>
+        SignInAsync(clientId, tenantId, loginHint, DelegatedScopes, ct);
+
+    /// <summary>Interactive sign-in for an IMAP or POP3 source hosted by Microsoft 365; asks for that protocol's scope only.</summary>
+    public Task<SignInResult> SignInForSourceAsync(string clientId, string tenantId, string? loginHint, SourceKind kind, CancellationToken ct) =>
+        SignInAsync(clientId, tenantId, loginHint, [SourceAuth.ScopeFor(kind)], ct);
+
+    private async Task<SignInResult> SignInAsync(string clientId, string tenantId, string? loginHint, IReadOnlyCollection<string> scopes, CancellationToken ct)
     {
         var app = await PublicAppAsync(clientId, tenantId).ConfigureAwait(false);
         try
         {
-            var request = app.AcquireTokenInteractive(DelegatedScopes).WithPrompt(Prompt.SelectAccount);
+            var request = app.AcquireTokenInteractive(scopes).WithPrompt(Prompt.SelectAccount);
             if (!string.IsNullOrWhiteSpace(loginHint)) request = request.WithLoginHint(loginHint);
             if (ParentWindow != null) request = request.WithParentActivityOrWindow(ParentWindow());
             var result = await request.ExecuteAsync(ct).ConfigureAwait(false);
@@ -76,25 +98,39 @@ public sealed class MicrosoftIdentity(EntraOptions options, string cacheDirector
 
     public async Task<TokenResult> AcquireSilentAsync(TargetMailbox mailbox, CancellationToken ct)
     {
-        var clientId = EntraOptions.ClientIdFor(mailbox, options);
+        var clientId = EntraOptions.ClientIdFor(mailbox, _options());
         if (mailbox.AuthMode == TargetAuthMode.Certificate) return await AppOnlyAsync(mailbox, clientId, ct).ConfigureAwait(false);
+        return await DelegatedSilentAsync(clientId, mailbox.TenantId, mailbox.Setting("homeAccountId"), mailbox.SignedInIdentity, DelegatedScopes,
+            $"'{mailbox.Name}'", "Open Microsoft 365 Accounts and sign in", ct).ConfigureAwait(false);
+    }
 
-        var app = await PublicAppAsync(clientId, mailbox.TenantId).ConfigureAwait(false);
+    public async Task<TokenResult> AcquireSilentAsync(SourceAccount account, CancellationToken ct)
+    {
+        var clientId = EntraOptions.ClientIdFor(account, _options());
+        return await DelegatedSilentAsync(clientId, account.Setting(SourceAuth.TenantSetting), account.Setting(SourceAuth.HomeAccountSetting),
+            account.Setting(SourceAuth.IdentitySetting), [SourceAuth.ScopeFor(account.Kind)],
+            $"the source account '{account.Name}'", "Open Source Accounts and sign in", ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Silent renewal from the protected cache. Anything that needs a person becomes <see cref="AuthenticationRequiredException"/>.</summary>
+    private async Task<TokenResult> DelegatedSilentAsync(string clientId, string tenantId, string homeId, string identity, IReadOnlyCollection<string> scopes,
+        string what, string whereToSignIn, CancellationToken ct)
+    {
+        var app = await PublicAppAsync(clientId, tenantId).ConfigureAwait(false);
         var accounts = await app.GetAccountsAsync().ConfigureAwait(false);
-        var homeId = mailbox.Setting("homeAccountId");
         var account = accounts.FirstOrDefault(a => homeId.Length > 0 && a.HomeAccountId?.Identifier == homeId)
-                      ?? accounts.FirstOrDefault(a => string.Equals(a.Username, mailbox.SignedInIdentity, StringComparison.OrdinalIgnoreCase));
+                      ?? accounts.FirstOrDefault(a => identity.Length > 0 && string.Equals(a.Username, identity, StringComparison.OrdinalIgnoreCase));
         if (account == null)
-            throw new AuthenticationRequiredException($"Nobody is signed in for '{mailbox.Name}'. Open Microsoft 365 Accounts and sign in as {mailbox.SignedInIdentity}.");
+            throw new AuthenticationRequiredException($"Nobody is signed in for {what}. {whereToSignIn}{(identity.Length > 0 ? " as " + identity : "")}.");
         try
         {
-            var result = await app.AcquireTokenSilent(DelegatedScopes, account).ExecuteAsync(ct).ConfigureAwait(false);
+            var result = await app.AcquireTokenSilent(scopes, account).ExecuteAsync(ct).ConfigureAwait(false);
             return new TokenResult(result.AccessToken, result.TenantId, result.Account.Username, result.ExpiresOn, result.Account.HomeAccountId?.Identifier);
         }
         catch (MsalUiRequiredException ex)
         {
             // Password change, revoked session, new Conditional Access requirement, MFA due: only the user can fix this.
-            throw new AuthenticationRequiredException($"Microsoft 365 needs '{mailbox.SignedInIdentity}' to sign in again. {Explain(ex)}", ex);
+            throw new AuthenticationRequiredException($"Microsoft 365 needs '{identity}' to sign in again for {what}. {Explain(ex)}", ex);
         }
         catch (MsalServiceException ex) when (ex.StatusCode is 429 or >= 500)
         {
@@ -140,14 +176,51 @@ public sealed class MicrosoftIdentity(EntraOptions options, string cacheDirector
         foreach (var location in new[] { StoreLocation.CurrentUser, StoreLocation.LocalMachine })
         {
             using var store = new X509Store(StoreName.My, location);
-            try { store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly); } catch (System.Security.Cryptography.CryptographicException) { continue; }
+            try { store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly); } catch (CryptographicException) { continue; }
             var found = store.Certificates.Find(X509FindType.FindByThumbprint, thumbprint, validOnly: false);
             var cert = found.FirstOrDefault(c => c.HasPrivateKey);
             if (cert == null) continue;
             if (cert.NotAfter <= DateTime.Now) throw new AuthenticationRequiredException($"The certificate for '{mailboxName}' expired on {cert.NotAfter:d}.");
+            RefuseExportableKey(PrivateKeyExportable(cert), mailboxName, thumbprint);
             return cert;
         }
         throw new AuthenticationRequiredException($"The certificate for '{mailboxName}' (thumbprint ending {Tail(thumbprint)}) with its private key was not found in the Windows certificate store.");
+    }
+
+    /// <summary>
+    /// A certificate whose private key can be exported can be copied to another computer together with the
+    /// right to read the mailbox. Such a key is refused. <paramref name="exportable"/> is null when Windows
+    /// does not say (for example some smart cards); the certificate is then accepted.
+    /// </summary>
+    public static void RefuseExportableKey(bool? exportable, string mailboxName, string thumbprint)
+    {
+        if (exportable == true)
+            throw new AuthenticationRequiredException(
+                $"The certificate for '{mailboxName}' (thumbprint ending {Tail(thumbprint)}) has an exportable private key. Certificate sign-in is only accepted with a key that cannot be " +
+                "exported from this computer. Create a new certificate with a non-exportable key, upload its public part to the app registration and enter its thumbprint. See docs/entra-setup.md, section 6.");
+    }
+
+    /// <summary>
+    /// Whether the certificate's private key may be exported from this computer: true, false, or null when that
+    /// cannot be determined (no private key, a key provider that does not report it, or not Windows).
+    /// </summary>
+    public static bool? PrivateKeyExportable(X509Certificate2 certificate)
+    {
+        if (!OperatingSystem.IsWindows() || !certificate.HasPrivateKey) return null;
+        try
+        {
+            using AsymmetricAlgorithm? key = (AsymmetricAlgorithm?)certificate.GetRSAPrivateKey() ?? certificate.GetECDsaPrivateKey();
+            return key switch
+            {
+                RSACng rsa => Exportable(rsa.Key),
+                ECDsaCng ec => Exportable(ec.Key),
+                RSACryptoServiceProvider csp => csp.CspKeyContainerInfo.Exportable,
+                _ => null,
+            };
+        }
+        catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException or NotSupportedException or InvalidOperationException) { return null; }
+
+        static bool Exportable(CngKey key) => (key.ExportPolicy & (CngExportPolicies.AllowExport | CngExportPolicies.AllowPlaintextExport)) != 0;
     }
 
     private static string Tail(string s) => s.Length <= 6 ? s : s[^6..];
@@ -155,10 +228,46 @@ public sealed class MicrosoftIdentity(EntraOptions options, string cacheDirector
     public async Task SignOutAsync(TargetMailbox mailbox)
     {
         if (mailbox.AuthMode != TargetAuthMode.Delegated) return;
-        var app = await PublicAppAsync(EntraOptions.ClientIdFor(mailbox, options), mailbox.TenantId).ConfigureAwait(false);
+        await SignOutAsync(EntraOptions.ClientIdFor(mailbox, _options()), mailbox.TenantId, mailbox.Setting("homeAccountId"), mailbox.SignedInIdentity).ConfigureAwait(false);
+    }
+
+    public async Task SignOutAsync(SourceAccount account)
+    {
+        if (!SourceAuth.IsMicrosoftOAuth(account)) return;
+        await SignOutAsync(EntraOptions.ClientIdFor(account, _options()), account.Setting(SourceAuth.TenantSetting), account.Setting(SourceAuth.HomeAccountSetting),
+            account.Setting(SourceAuth.IdentitySetting)).ConfigureAwait(false);
+    }
+
+    private async Task SignOutAsync(string clientId, string tenantId, string homeId, string identity)
+    {
+        var app = await PublicAppAsync(clientId, tenantId).ConfigureAwait(false);
         foreach (var a in await app.GetAccountsAsync().ConfigureAwait(false))
-            if (a.HomeAccountId?.Identifier == mailbox.Setting("homeAccountId") || string.Equals(a.Username, mailbox.SignedInIdentity, StringComparison.OrdinalIgnoreCase))
+            if ((homeId.Length > 0 && a.HomeAccountId?.Identifier == homeId) || (identity.Length > 0 && string.Equals(a.Username, identity, StringComparison.OrdinalIgnoreCase)))
                 await app.RemoveAsync(a).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Removes every cached account of the given app registrations (used when the local state is removed).
+    /// Returns how many were removed. Invalid client ids are skipped; failures of the sign-in library are not
+    /// fatal, because the cache file is deleted afterwards anyway.
+    /// </summary>
+    public async Task<int> SignOutEverythingAsync(IEnumerable<string> clientIds)
+    {
+        var removed = 0;
+        foreach (var clientId in clientIds.Where(id => Guid.TryParse(id, out _)).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var app = await PublicAppAsync(clientId, "").ConfigureAwait(false);
+                foreach (var a in await app.GetAccountsAsync().ConfigureAwait(false))
+                {
+                    await app.RemoveAsync(a).ConfigureAwait(false);
+                    removed++;
+                }
+            }
+            catch (Exception ex) when (ex is MsalException or IOException or UnauthorizedAccessException or CryptographicException or InvalidOperationException) { }
+        }
+        return removed;
     }
 
     /// <summary>Plain-language explanation of the commonest Entra failures. Never contains tokens.</summary>
