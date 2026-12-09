@@ -45,7 +45,11 @@ foreach ($project in $projects) {
             Write-Host ("::error title={0}::{1}: {2}" -f $name, $result.testName, $message)
         }
     }
-    elseif ($code -ne 0) { Write-Host "::error title=$name::dotnet test exited with $code and wrote no results" }
+    else {
+        # No results file means that nothing ran (for example the project was never built). That is a failure, not a pass.
+        Write-Host "::error title=$name::dotnet test exited with $code and wrote no results"
+        if ($code -eq 0) { $code = 1 }
+    }
     if ($code -ne 0) { $failedProjects += $name }
     $summary.Add("| $name | $passed | $failed | $skipped |")
     Write-Host "::notice title=$name::passed=$passed failed=$failed skipped=$skipped exit=$code"

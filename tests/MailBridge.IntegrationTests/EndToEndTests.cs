@@ -20,7 +20,7 @@ public sealed class RealRig : IAsyncDisposable
     private sealed class Factory(DovecotFixture dovecot, string tmp) : ISourceConnectorFactory, IDestinationFactory
     {
         public ISourceConnector Create(SourceAccount a) => a.Kind == SourceKind.Pop3
-            ? new Pop3SourceConnector(dovecot.Pop3, dovecot.Auth(a.Address), tmp)
+            ? new Pop3SourceConnector(int.TryParse(a.Setting("port"), out var port) ? dovecot.Pop3 with { Port = port } : dovecot.Pop3, dovecot.Auth(a.Address), tmp)
             : new ImapSourceConnector(dovecot.Imap, dovecot.Auth(a.Address), tmp);
         public IDestinationMailbox Create(TargetMailbox m) => new ImapDestination(dovecot.Imap, dovecot.Auth(m.MailboxAddress), m.MailboxAddress);
     }
@@ -54,10 +54,12 @@ public sealed class RealRig : IAsyncDisposable
         (Store, Engine) = Open();
     }
 
-    public string AddSource(string prefix, SourceKind kind = SourceKind.Imap)
+    public string AddSource(string prefix, SourceKind kind = SourceKind.Imap, int? port = null)
     {
         var user = DovecotFixture.NewUser(prefix);
-        Store.Save(new SourceAccount { Id = user, Name = user, Kind = kind, Address = user, Settings = { ["host"] = "localhost", ["user"] = user } });
+        var account = new SourceAccount { Id = user, Name = user, Kind = kind, Address = user, Settings = { ["host"] = "localhost", ["user"] = user } };
+        if (port != null) account.Settings["port"] = port.Value.ToString();
+        Store.Save(account);
         return user;
     }
 
@@ -301,6 +303,54 @@ public class EndToEndTests(DovecotFixture dovecot)
         await rig.SyncAsync();
         await rig.SettleAsync();
         Assert.Equal(4, (await SubjectsAsync(dest, "Migrated/POP Inbox")).Count);
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE kind=?", OperationKind.SoftDelete));
+    }
+
+    [DovecotFact]
+    public async Task Pop3_server_without_uidl_is_migrated_once_keeps_identical_messages_apart_and_never_deletes()
+    {
+        Require();
+        await using var proxy = new NoUidlPop3Proxy(dovecot);
+        await using var rig = new RealRig(dovecot);
+        var src = rig.AddSource("nouidl", SourceKind.Pop3, proxy.Port);
+        var dest = rig.AddMailbox("dst");
+        var twin = Mime.Build("Twin message", messageId: "");
+        using (var mua = await dovecot.UserClientAsync(src))
+        {
+            await DeliverAsync(mua, "INBOX", Mime.Build("First"));
+            await DeliverAsync(mua, "INBOX", twin);
+            await DeliverAsync(mua, "INBOX", twin);          // byte-identical, no Message-ID
+            await DeliverAsync(mua, "INBOX", Mime.Build("Last"));
+        }
+        rig.AddSet("s");
+        rig.Map("s", src, Pop3SourceConnector.InboxId, dest, "Migrated/No UIDL");
+
+        await rig.SyncAsync();
+        await rig.SyncAsync();
+        Assert.True(proxy.UidlRefused > 0, "the proxy never saw a UIDL command, so the fallback was not exercised");
+        var subjects = await SubjectsAsync(dest, "Migrated/No UIDL");
+        Assert.Equal(4, subjects.Count);
+        Assert.Equal(2, subjects.Count(x => x == "Twin message"));
+
+        // Restart and further passes: nothing is uploaded twice although there are no server identifiers.
+        await rig.RestartAsync();
+        await rig.SyncAsync();
+        Assert.Equal(4, (await SubjectsAsync(dest, "Migrated/No UIDL")).Count);
+
+        // Another client removes the first message, which renumbers everything. Nothing is deleted or duplicated.
+        using (var mua = await dovecot.UserClientAsync(src))
+        {
+            await mua.Inbox.OpenAsync(FolderAccess.ReadWrite);
+            await mua.Inbox.AddFlagsAsync(new[] { 0 }, MessageFlags.Deleted, true);
+            await mua.Inbox.ExpungeAsync();
+            await DeliverAsync(mua, "INBOX", Mime.Build("Arrived later"));
+        }
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        subjects = await SubjectsAsync(dest, "Migrated/No UIDL");
+        Assert.Equal(5, subjects.Count);
+        Assert.Contains("Arrived later", subjects);
+        Assert.Contains("First", subjects);
         Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE kind=?", OperationKind.SoftDelete));
     }
 

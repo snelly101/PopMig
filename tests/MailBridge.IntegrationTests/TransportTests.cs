@@ -170,6 +170,38 @@ public class TransportTests(DovecotFixture dovecot)
     }
 
     [DovecotFact]
+    public async Task Pop3_source_without_uidl_identifies_messages_conservatively_and_says_so()
+    {
+        Require();
+        await using var proxy = new NoUidlPop3Proxy(dovecot);
+        var user = DovecotFixture.NewUser("nouidl");
+        var twin = Mime.Build("identical", messageId: "");
+        using (var mua = await dovecot.UserClientAsync(user))
+        {
+            await mua.Inbox.AppendAsync(new AppendRequest(MimeMessage.Load(new MemoryStream(Mime.Build("only one"))), MessageFlags.None));
+            await mua.Inbox.AppendAsync(new AppendRequest(MimeMessage.Load(new MemoryStream(twin)), MessageFlags.None));
+            await mua.Inbox.AppendAsync(new AppendRequest(MimeMessage.Load(new MemoryStream(twin)), MessageFlags.None));
+        }
+
+        await using var source = new Pop3SourceConnector(dovecot.Pop3 with { Port = proxy.Port }, dovecot.Auth(user), Path.Combine(dovecot.Dir, "tmp"));
+        var listing = await source.ListItemsAsync(Pop3SourceConnector.InboxId, default);
+        Assert.True(proxy.UidlRefused > 0);
+        Assert.Equal(3, listing.Items.Count);                              // the identical pair stays two items
+        Assert.All(listing.Items.Keys, id => Assert.StartsWith("h:", id));
+        Assert.Contains(source.Capabilities.Warnings, w => w.Contains("does not support UIDL"));
+        var metas = await source.FetchMetadataAsync(Pop3SourceConnector.InboxId, listing.Items.Keys.ToList(), default);
+        Assert.Equal(3, metas.Count);
+        Assert.All(metas, m => Assert.False(m.CorrelationStrong));         // never a strong identity without UIDL
+        foreach (var m in metas)
+        {
+            using var fetched = await source.FetchMimeAsync(Pop3SourceConnector.InboxId, m.ItemId, default);
+            Assert.NotNull(fetched);
+        }
+        var again = await source.ListItemsAsync(Pop3SourceConnector.InboxId, default);
+        Assert.Equal(listing.Items.Keys.Order(), again.Items.Keys.Order()); // stable across sessions
+    }
+
+    [DovecotFact]
     public async Task Wrong_password_is_reported_as_authentication_required_not_as_an_outage()
     {
         Require();
