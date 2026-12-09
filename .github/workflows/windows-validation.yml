@@ -1,0 +1,68 @@
+name: Windows validation
+
+# Builds and exercises MailBridge on a real Windows machine: PowerShell 5.1 parsing of the deployment kit,
+# build and publish, every test project (including rendering every page of the desktop application), and a
+# smoke test of the published executables. Outlook and Exchange Online are not available here, so this is
+# not the live validation described in docs/test-matrix.md.
+
+on:
+  push:
+    branches: ['main', 'claude/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Deployment kit parses under Windows PowerShell 5.1
+        shell: powershell
+        run: .\scripts\ci\Test-Scripts.ps1
+
+      - name: Build and publish (scripts\build.ps1)
+        shell: powershell
+        run: .\scripts\build.ps1 -SkipTests -SkipInstaller
+
+      - name: Tests
+        if: success() || failure()
+        shell: powershell
+        env:
+          MAILBRIDGE_PUBLISH_DIR: ${{ github.workspace }}\artifacts\publish\win-x64
+        run: .\scripts\ci\Invoke-Tests.ps1
+
+      - name: Smoke test of the published application
+        if: success() || failure()
+        shell: powershell
+        run: .\scripts\ci\Smoke-PublishedApp.ps1
+
+      - name: Upload screenshots, test results and smoke output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-validation
+          if-no-files-found: warn
+          retention-days: 14
+          path: |
+            artifacts/ui-screenshots/
+            artifacts/test-results/
+            artifacts/smoke/
+            !artifacts/smoke/user-data/state.db*
+            !artifacts/smoke/user-data/identity/
+            !artifacts/smoke/user-data/secrets/

@@ -43,6 +43,35 @@ public static class IpcProtocol
             PipeOptions.Asynchronous, 0, 0, security);
     }
 
+    /// <summary>Options for the client end. The server is checked with <see cref="ServerIsTrusted"/> after connecting.</summary>
+    public static PipeOptions ClientOptions => OperatingSystem.IsWindows() ? PipeOptions.Asynchronous : PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly;
+
+    /// <summary>
+    /// Proves that the pipe a client has just opened belongs to this user's own agent and not to another local
+    /// account that created the same name first. The pipe's owner must be this user. An owner of the local
+    /// Administrators group is accepted too: Windows records that group as owner when the agent runs elevated,
+    /// and anyone able to create objects as that group already controls the computer.
+    /// (.NET's own CurrentUserOnly client check compares token owners instead, which wrongly refuses a
+    /// command line started "as administrator" talking to the user's ordinary agent.)
+    /// </summary>
+    public static bool ServerIsTrusted(NamedPipeClientStream pipe)
+    {
+        if (!OperatingSystem.IsWindows()) return true;   // CurrentUserOnly already enforced it
+        try
+        {
+            var owner = pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+            using var me = WindowsIdentity.GetCurrent();
+            return OwnerIsTrusted(owner, me.User);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or InvalidOperationException) { return false; }
+    }
+
+    public static bool OwnerIsTrusted(SecurityIdentifier? owner, SecurityIdentifier? currentUser)
+    {
+        if (!OperatingSystem.IsWindows() || owner == null || currentUser == null) return false;
+        return owner.Equals(currentUser) || owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+    }
+
     public static async Task WriteLineAsync(Stream stream, object value, CancellationToken ct)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(value, Json);

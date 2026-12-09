@@ -26,9 +26,15 @@ public sealed class AgentClient : IAsyncDisposable
 
     public static async Task<AgentClient> ConnectAsync(int timeoutMs = 2000, string? pipeName = null, CancellationToken ct = default)
     {
-        var pipe = new NamedPipeClientStream(".", pipeName ?? IpcProtocol.PipeName(), PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        var pipe = new NamedPipeClientStream(".", pipeName ?? IpcProtocol.PipeName(), PipeDirection.InOut, IpcProtocol.ClientOptions);
         try { await pipe.ConnectAsync(timeoutMs, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is TimeoutException or IOException or UnauthorizedAccessException)
+        {
+            await pipe.DisposeAsync().ConfigureAwait(false);
+            throw new AgentNotRunningException();
+        }
+        // Nothing is sent until the other end is proven to be this user's own agent.
+        if (!IpcProtocol.ServerIsTrusted(pipe))
         {
             await pipe.DisposeAsync().ConfigureAwait(false);
             throw new AgentNotRunningException();

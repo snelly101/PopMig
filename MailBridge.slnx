@@ -19,6 +19,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/MailBridge.App.Tests/MailBridge.App.Tests.csproj" />
+    <Project Path="tests/MailBridge.App.UiTests/MailBridge.App.UiTests.csproj" />
     <Project Path="tests/MailBridge.Host.Tests/MailBridge.Host.Tests.csproj" />
     <Project Path="tests/MailBridge.IntegrationTests/MailBridge.IntegrationTests.csproj" />
     <Project Path="tests/MailBridge.Outlook.Tests/MailBridge.Outlook.Tests.csproj" />

@@ -61,9 +61,7 @@ public partial class App : Application
 
         DispatcherUnhandledException += OnUnhandledException;
 
-        var theme = new ThemeService();
-        theme.Apply("System");
-        Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/Themes/Styles.xaml") });
+        var theme = LoadResources(this, "System");
 
         var notifier = new DeferredNotifier();
         _gateway = new AgentGateway(ct => AgentClient.ConnectAsync(2000, null, ct), new ProcessAgentLauncher(Path.Combine(AppContext.BaseDirectory, "MailBridge.Agent.exe")));
@@ -85,6 +83,18 @@ public partial class App : Application
         };
         await _shell.InitialiseAsync();
         _timer.Start();
+    }
+
+    /// <summary>
+    /// Selects the control theme, then merges the brand colours and the shared styles, in that order. Used by
+    /// start-up and by the rendering tests so both load exactly the same resources.
+    /// </summary>
+    public static ThemeService LoadResources(Application app, string mode)
+    {
+        var theme = new ThemeService();
+        theme.Apply(mode);
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/Themes/Styles.xaml") });
+        return theme;
     }
 
     private void ShowWindow()

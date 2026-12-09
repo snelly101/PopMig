@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Opens the real windows and views of MailBridge.UI and renders them. WPF needs Windows: on other systems
+    the project still compiles but is not a test project, so `dotnet test` skips it.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <IsPackable>false</IsPackable>
+    <IsTestProject Condition="!$([MSBuild]::IsOSPlatform('Windows'))">false</IsTestProject>
+    <NoWarn>$(NoWarn);WPF0001;WFO0003</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <ProjectReference Include="..\MailBridge.Testing\MailBridge.Testing.csproj" />
+    <ProjectReference Include="..\..\src\MailBridge.App\MailBridge.App.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The same fakes and in-process agent fixture as the view-model tests. -->
+    <Compile Include="..\MailBridge.App.Tests\Fakes.cs" Link="Fakes.cs" />
+    <Using Include="Xunit" />
+    <Using Include="System.IO" />
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+</Project>
