@@ -37,7 +37,8 @@ public class ImapSourceTests(DovecotFixture dovecot)
 
     private string Temp => Path.Combine(dovecot.Dir, "tmp");
 
-    private static async Task EventuallyAsync(Func<bool> condition, string what, int seconds = 20)
+    // Generous on purpose: the test server delays its answer to a wrong password, and longer after each one.
+    private static async Task EventuallyAsync(Func<bool> condition, string what, int seconds = 90)
     {
         var deadline = DateTime.UtcNow.AddSeconds(seconds);
         while (!condition())
@@ -107,9 +108,15 @@ public class ImapSourceTests(DovecotFixture dovecot)
         Assert.NotNull(listing);
         await EventuallyAsync(() => source.PushActive, "the waiting connection to come back");
         Assert.Equal(1, auth.Rejected);
-        await Task.Delay(1500);                                               // let it reach IDLE
-        await DeliverAsync(user, 1);
-        await EventuallyAsync(() => hints.Contains("INBOX"), "a change hint after the restart");
+        // The connection needs a moment to reach IDLE, and how long is the machine's business: keep delivering
+        // until a hint arrives.
+        var deadline = DateTime.UtcNow.AddSeconds(60);
+        while (!hints.Contains("INBOX"))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "no change hint arrived after the waiting connection was restarted");
+            await DeliverAsync(user, 1);
+            await Task.Delay(1000);
+        }
     }
 
     [DovecotFact]

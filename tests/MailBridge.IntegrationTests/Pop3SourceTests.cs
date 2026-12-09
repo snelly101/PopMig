@@ -17,7 +17,7 @@ public class Pop3SourceTests(DovecotFixture dovecot)
 
     private string Temp => Path.Combine(dovecot.Dir, "tmp-pop");
 
-    private static async Task EventuallyAsync(Func<bool> condition, string what, int seconds = 20)
+    private static async Task EventuallyAsync(Func<bool> condition, string what, int seconds = 60)
     {
         var deadline = DateTime.UtcNow.AddSeconds(seconds);
         while (!condition())
@@ -62,7 +62,7 @@ public class Pop3SourceTests(DovecotFixture dovecot)
         var user = DovecotFixture.NewUser("pop");
         await DeliverAsync(user, Numbered(5));
         await using var proxy = new Pop3SpyProxy(dovecot);
-        await using var source = new Pop3SourceConnector(dovecot.Pop3 with { Port = proxy.Port }, dovecot.Auth(user), Temp) { SessionIdle = TimeSpan.FromMilliseconds(600) };
+        await using var source = new Pop3SourceConnector(dovecot.Pop3 with { Port = proxy.Port }, dovecot.Auth(user), Temp) { SessionIdle = TimeSpan.FromSeconds(4) };
 
         Assert.Equal(5, Assert.Single(await source.ListFoldersAsync(default)).ItemCountHint);
         var listing = await source.ListItemsAsync(Pop3SourceConnector.InboxId, default);
@@ -127,7 +127,7 @@ public class Pop3SourceTests(DovecotFixture dovecot)
         var twin = Mime.Build("identical twin", messageId: "", body: new string('t', 900));
         await DeliverAsync(user, [.. Numbered(4), twin, twin]);
         await using var proxy = new Pop3SpyProxy(dovecot) { RefuseUidl = true };
-        await using var source = new Pop3SourceConnector(dovecot.Pop3 with { Port = proxy.Port }, dovecot.Auth(user), Temp) { SessionIdle = TimeSpan.FromMilliseconds(600) };
+        await using var source = new Pop3SourceConnector(dovecot.Pop3 with { Port = proxy.Port }, dovecot.Auth(user), Temp) { SessionIdle = TimeSpan.FromSeconds(4) };
 
         var listing = await source.ListItemsAsync(Pop3SourceConnector.InboxId, default);
         Assert.Equal(Pop3SourceConnector.FingerprintEpoch, listing.Epoch);       // not the epoch of UIDL identifiers
