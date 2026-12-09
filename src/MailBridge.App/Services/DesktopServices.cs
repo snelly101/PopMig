@@ -149,7 +149,7 @@ public sealed class ThemeService : IThemeService
         _mode = theme is "Light" or "Dark" ? theme : "System";
         app.ThemeMode = _mode switch { "Light" => ThemeMode.Light, "Dark" => ThemeMode.Dark, _ => ThemeMode.System };
         var dark = _mode == "Dark" || (_mode == "System" && !WindowsUsesLightTheme());
-        var brand = new ResourceDictionary { Source = new Uri(dark ? "pack://application:,,,/Themes/Brand.Dark.xaml" : "pack://application:,,,/Themes/Brand.Light.xaml") };
+        var brand = new ResourceDictionary { Source = new Uri(dark ? "pack://application:,,,/MailBridge.UI;component/Themes/Brand.Dark.xaml" : "pack://application:,,,/MailBridge.UI;component/Themes/Brand.Light.xaml") };
         var merged = app.Resources.MergedDictionaries;
         for (var i = 0; i < merged.Count; i++)
             if (merged[i].Contains("BrandThemeName")) { merged[i] = brand; return; }

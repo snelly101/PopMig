@@ -307,6 +307,49 @@ public class EndToEndTests(DovecotFixture dovecot)
     }
 
     [DovecotFact]
+    public async Task Source_folder_rebuilt_between_listing_and_upload_never_uploads_the_wrong_message()
+    {
+        Require();
+        await using var rig = new RealRig(dovecot);
+        var src = rig.AddSource("rebuilt");
+        var dest = rig.AddMailbox("dst");
+        using var mua = await dovecot.UserClientAsync(src);
+        await CreateAsync(mua, "Projects");
+        rig.AddSet("s");
+        rig.Map("s", src, "Projects", dest, "Projects");
+        var alpha = Mime.Build("Alpha", body: "alpha body");
+        var bravo = Mime.Build("Bravo", body: "bravo body");
+        var charlie = Mime.Build("Charlie", body: "charlie body");
+        foreach (var m in new[] { alpha, bravo, charlie }) await DeliverAsync(mua, "Projects", m);
+
+        // Listed and planned, but nothing uploaded yet.
+        foreach (var a in rig.Store.SourceAccounts()) await rig.Engine.AccountCycleAsync(a, true, default);
+        await rig.Engine.CorrelateAsync(default);
+
+        // The folder is deleted and recreated: new UIDVALIDITY, and the same UIDs now name other messages.
+        var folder = await mua.GetFolderAsync("Projects");
+        await folder.DeleteAsync();
+        using (var again = await dovecot.UserClientAsync(src))
+        {
+            await CreateAsync(again, "Projects");
+            foreach (var m in new[] { charlie, alpha, bravo }) await DeliverAsync(again, "Projects", m);
+        }
+
+        // The upload workers run before the next scan has noticed: this is the dangerous moment.
+        foreach (var mailbox in rig.Store.TargetMailboxes())
+            while (await rig.Engine.Executor.ExecuteNextAsync(mailbox, default)) { }
+        Assert.Empty(await SubjectsAsync(dest, "Projects"));   // nothing may be uploaded on a stale identifier
+
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        await rig.SyncAsync();
+        var subjects = await SubjectsAsync(dest, "Projects");
+        Assert.Equal(new[] { "Alpha", "Bravo", "Charlie" }, subjects.Order().ToArray());   // each exactly once, none doubled or missing
+        var report = await rig.Engine.VerifyAsync(VerifyLevel.Deep, default);
+        Assert.True(report.Clean, string.Join("; ", report.Folders.SelectMany(f => f.Discrepancies)));
+    }
+
+    [DovecotFact]
     public async Task Pop3_server_without_uidl_is_migrated_once_keeps_identical_messages_apart_and_never_deletes()
     {
         Require();

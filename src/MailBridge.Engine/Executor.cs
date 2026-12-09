@@ -298,7 +298,13 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         try
         {
             await gate.WaitAsync(ct);
-            try { fetched = await ctx.Source(account).FetchMimeAsync(folder.ProviderId, item.ItemId, ct); }
+            try
+            {
+                var source = ctx.Source(account);
+                fetched = source is IEpochAwareSource epochAware
+                    ? await epochAware.FetchMimeAsync(folder.ProviderId, item.ItemId, folder.Epoch, ct)
+                    : await source.FetchMimeAsync(folder.ProviderId, item.ItemId, ct);
+            }
             finally { gate.Release(); }
             ctx.SourceBreaker(account.Id).Success();
         }
@@ -334,6 +340,13 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
                 headerFp = content.HeaderFingerprint; contentFp = content.Hash;
                 mime.Position = 0;
                 (_, messageId, headerDate, _) = Fingerprints.HeaderFromStream(mime);
+                // Original bytes must be the message that was listed under this identifier. If its headers differ,
+                // ask the source what the identifier names now; only upload when that is still the listed message.
+                if (fetched.OriginalBytes && !string.IsNullOrEmpty(item.HeaderFp) && item.HeaderFp != headerFp && !await StillTheListedMessageAsync(account, folder, item, ct))
+                {
+                    Db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folder.Id);
+                    throw new Deferred("the source identifier no longer names the message that was listed; rescanning", TimeSpan.FromSeconds(Math.Max(5, set.SettlementSeconds / 4)));
+                }
             }
             catch (Exception ex) when (ex is FormatException or InvalidOperationException or ArgumentException)
             {
@@ -508,6 +521,21 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             Store.AddConflict(ConflictKind.UncertainWrite, set.Id, item.Id, null, op.Id, $"Upload to '{j.Path}' has an uncertain outcome: {why}. It will not be retried automatically, to avoid a duplicate.", detail);
             Store.SetOpState(op.Id, OperationState.Blocked, why);
         }
+    }
+
+    /// <summary>
+    /// True when the source still reports, for this identifier, the header fingerprint recorded when the item was
+    /// listed. Used only after the fetched bytes disagreed with that record: it tells a reused identifier (a
+    /// different message) from a harmless difference in how headers were read.
+    /// </summary>
+    private async Task<bool> StillTheListedMessageAsync(SourceAccount account, FolderRow folder, ItemRow item, CancellationToken ct)
+    {
+        try
+        {
+            var now = await ctx.Source(account).FetchMetadataAsync(folder.ProviderId, [item.ItemId], ct);
+            return now.Count == 1 && now[0].HeaderFingerprint == item.HeaderFp;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { throw new SourceSideException(ex); }
     }
 
     // ---- move / soft delete --------------------------------------------------------------------

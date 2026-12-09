@@ -753,7 +753,8 @@ public class AcceptanceTests
         sw.Restart();
         await rig.SyncAsync();                                     // a no-change pass must be cheap
         Assert.Equal(n, dst.AppendCalls);
-        Assert.True(sw.Elapsed < first, $"idle pass {sw.Elapsed} vs initial {first}");
-        Assert.True(first < TimeSpan.FromMinutes(3), $"initial pass took {first}");
+        // Bounded work is asserted by counts and by the idle pass being far cheaper than the first. No absolute time
+        // limit: synchronous=FULL makes every commit wait for the disk, and disks differ by an order of magnitude.
+        Assert.True(sw.Elapsed < first / 5, $"idle pass {sw.Elapsed} vs initial {first}");
     }
 }

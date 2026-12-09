@@ -113,7 +113,7 @@ public sealed class AgentHost : IAsyncDisposable
         s.Paused ? "paused"
         : s.AuthRequired || s.OpenConflicts > 0 || s.QueueBlocked > 0 ? "attention"
         : s.OpenErrors > 0 || s.Failed > 0 ? "error"
-        : s.UpToDate ? "idle" : "syncing";
+        : s.UpToDate || s.ActiveMappings == 0 ? "idle" : "syncing";
 
     private void WriteHealth(string? forcedState)
     {

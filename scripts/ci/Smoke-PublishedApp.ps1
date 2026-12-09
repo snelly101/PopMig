@@ -67,6 +67,11 @@ Write-Host "user=$($identity.Name) elevated=$elevated interactive=$([Environment
 
 $env:MAILBRIDGE_DATA = Join-Path $Out 'user-data'
 $env:MAILBRIDGE_MACHINE_DATA = Join-Path $Out 'machine-data'
+# The installer creates the health folder (with its access rules); the agent never creates it by itself.
+New-Item -ItemType Directory -Force -Path (Join-Path $env:MAILBRIDGE_MACHINE_DATA 'Health') | Out-Null
+# Build machines often start with a tiny desktop; make room for the 1280 x 760 window.
+try { if (Get-Command Set-DisplayResolution -ErrorAction SilentlyContinue) { Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Null } }
+catch { Write-Host "display resolution unchanged: $($_.Exception.Message)" }
 
 # ---- command line with no agent --------------------------------------------------------------
 [void](Test-Cli 'version' @('--version') @(0))
@@ -112,7 +117,7 @@ try {
     $names = @($buttons | ForEach-Object { $_.Current.Name })
     Write-Host "buttons visible at start: $($names -join ' | ')"
     # The first-launch guide is open on a new profile. Its Skip button leads to the pages.
-    $skip = $buttons | Where-Object { $_.Current.Name -like 'Skip*' } | Select-Object -First 1
+    $skip = $buttons | Where-Object { $_.Current.Name -like 'Leave the guide*' -or $_.Current.Name -like 'Skip*' } | Select-Object -First 1
     if ($skip) {
         $skip.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         Start-Sleep -Seconds 2

@@ -93,7 +93,7 @@ public partial class App : Application
     {
         var theme = new ThemeService();
         theme.Apply(mode);
-        app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/Themes/Styles.xaml") });
+        app.Resources.MergedDictionaries.Add(new ResourceDictionary { Source = new Uri("pack://application:,,,/MailBridge.UI;component/Themes/Styles.xaml") });
         return theme;
     }
 

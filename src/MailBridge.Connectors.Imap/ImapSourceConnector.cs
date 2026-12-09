@@ -11,7 +11,7 @@ namespace MailBridge.Connectors.Imap;
 /// Direct, read-only IMAP source. Folders are only ever opened with EXAMINE (FolderAccess.ReadOnly) and
 /// content is fetched with BODY.PEEK, so nothing is marked as read and no flag can change.
 /// </summary>
-public sealed class ImapSourceConnector(MailEndpoint endpoint, IMailAuthenticator auth, string tempDir) : ISourceConnector, IChangeTokenProvider
+public sealed class ImapSourceConnector(MailEndpoint endpoint, IMailAuthenticator auth, string tempDir) : ISourceConnector, IChangeTokenProvider, IEpochAwareSource
 {
     private const int ChunkBytes = 4 * 1024 * 1024;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -145,9 +145,14 @@ public sealed class ImapSourceConnector(MailEndpoint endpoint, IMailAuthenticato
         return list;
     }, ct);
 
-    public Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, CancellationToken ct) => RunAsync<FetchedMessage?>("Downloading a message", async client =>
+    public Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, CancellationToken ct) => FetchMimeAsync(folderId, itemId, null, ct);
+
+    public Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, string? expectedEpoch, CancellationToken ct) => RunAsync<FetchedMessage?>("Downloading a message", async client =>
     {
         var folder = await ExamineAsync(client, folderId, ct);
+        // A UID only names a message within one UIDVALIDITY. If the folder was rebuilt since it was listed,
+        // the same number may now be a different message: report "not there" and let the next scan re-identify.
+        if (expectedEpoch != null && folder.UidValidity.ToString() != expectedEpoch) return null;
         var uid = new UniqueId(folder.UidValidity, uint.Parse(itemId));
         Directory.CreateDirectory(tempDir);
         var file = new FileStream(Path.Combine(tempDir, Guid.NewGuid().ToString("N") + ".tmp"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose);

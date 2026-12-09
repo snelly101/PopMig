@@ -97,6 +97,8 @@ public class HostTests
         await f.WaitAsync(() => f.Mailbox.Count("Filed") == 1 && f.Mailbox.Count("INBOX") == 0, "the move");
         Assert.Equal(1, f.Mailbox.AppendCalls);
 
+        // The destination shows the move a moment before the ledger records it as verified; wait for the ledger.
+        await f.WaitAsync(() => f.Host.Engine.Status().Moved == 1, "the move to be recorded");
         (code, text, _) = await f.CliAsync("--status", "--json");
         Assert.Equal(CliP.Ok, code);
         var status = JsonSerializer.Deserialize<EngineStatus>(text, IpcProtocol.Json)!;

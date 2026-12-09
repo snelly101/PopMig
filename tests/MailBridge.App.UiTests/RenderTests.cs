@@ -98,8 +98,6 @@ public class RenderTests(ITestOutputHelper output)
             PresentationTraceSources.ResourceDictionarySource.Switch.Level = SourceLevels.Warning;
             PresentationTraceSources.ResourceDictionarySource.Listeners.Add(new Collect(trace));
 
-            // In the product the resources come from the entry assembly; under the test host that must be said.
-            Application.ResourceAssembly = typeof(MainWindow).Assembly;
             var app = new global::MailBridge.App.App { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             var theme = global::MailBridge.App.App.LoadResources(app, "Light");
 

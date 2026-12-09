@@ -154,8 +154,8 @@ public sealed class StatusBuilder(EngineContext ctx)
         var upToDate = !paused && !authRequired && !offline && fresh && unresolved == 0 && failedOps == 0 && mappedFolders.Count > 0;
 
         string state, text;
-        if (mappedFolders.Count == 0) (state, text) = ("idle", "No active mappings");
-        else if (paused) (state, text) = ("paused", "Paused — monitoring is not running");
+        if (paused) (state, text) = ("paused", mappedFolders.Count == 0 ? "Paused — no active mappings" : "Paused — monitoring is not running");
+        else if (mappedFolders.Count == 0) (state, text) = ("idle", "No active mappings");
         else if (authRequired) (state, text) = ("auth-required", "Waiting for sign-in");
         else if (offline) (state, text) = ("offline", "An account is unavailable — unaffected accounts continue");
         else if (qHist > 0 || neverScanned) (state, text) = ("backfilling", "Backfilling history — new mail has priority");

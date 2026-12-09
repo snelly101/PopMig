@@ -354,7 +354,7 @@ public class ViewModelTests
         Assert.Equal("exceptions", full.Kind);
 
         vm.OpenReportFolderCommand.Execute(null);
-        Assert.Equal("/reports", kit.Shell.Opened.Single());
+        Assert.Equal("/reports", kit.Shell.Opened.Single().Replace('\\', '/'));   // the path separator is the platform's
     }
 
     [Fact]

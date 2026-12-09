@@ -32,6 +32,16 @@ public interface ISourceConnector : IAsyncDisposable
     Task SubscribeAsync(IReadOnlyCollection<string> folderIds, CancellationToken ct);
 }
 
+/// <summary>
+/// A source whose item identifiers are only meaningful within one epoch of a folder (IMAP UIDs within a
+/// UIDVALIDITY). The caller says which epoch its identifier belongs to; if the folder has moved on, nothing
+/// is returned, because the same identifier may now name a different message.
+/// </summary>
+public interface IEpochAwareSource
+{
+    Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, string? expectedEpoch, CancellationToken ct);
+}
+
 /// <summary>Write access to exactly one destination mailbox.</summary>
 public interface IDestinationMailbox : IAsyncDisposable
 {
