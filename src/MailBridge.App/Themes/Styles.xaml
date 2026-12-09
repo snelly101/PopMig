@@ -196,6 +196,12 @@
         <Setter Property="VerticalAlignment" Value="Center" />
         <Setter Property="Margin" Value="6,4" />
     </Style>
+    <!-- Explicit alignment: the theme's default binds to the owning list, which a container being recycled no longer has. -->
+    <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+
     <Style x:Key="ToolbarButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
         <Setter Property="Margin" Value="0,0,6,0" />
         <Setter Property="MinWidth" Value="72" />

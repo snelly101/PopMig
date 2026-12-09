@@ -177,7 +177,19 @@ else {
     $ErrorActionPreference = $previous
     Write-Host "Get-MailBridgeHealth.ps1 -> exit $healthCode"
     Write-Host $healthOut
-    if (@(0, 4, 7) -notcontains $healthCode) { Add-Problem "Get-MailBridgeHealth.ps1 returned $healthCode for a running, unconfigured agent" }
+    if (@(0, 4, 7) -notcontains $healthCode) {
+        Add-Problem "Get-MailBridgeHealth.ps1 returned $healthCode for a running, unconfigured agent: $($healthOut -replace '\s+', ' ')"
+        # Show where it went wrong: the last lines executed before the script's own error handler.
+        $previous = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        $trace = & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Set-PSDebug -Trace 1; & '$(Join-Path $root 'deploy\Get-MailBridgeHealth.ps1')' -HealthDirectory '$healthDir' -NoCli" 2>&1 | Out-String
+        $ErrorActionPreference = $previous
+        $lines = @($trace -split "`r?`n" | Where-Object { $_ -match 'DEBUG:' })
+        Write-Host '::group::health script trace (last 40 executed lines)'
+        $lines | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
+        Write-Host '::endgroup::'
+        $tail = @($lines | Select-Object -Last 6) -join ' || '
+        Write-Host "::error title=Health script trace::$tail"
+    }
 }
 
 # ---- clean shutdown -------------------------------------------------------------------------

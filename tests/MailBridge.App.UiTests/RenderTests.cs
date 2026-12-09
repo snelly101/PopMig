@@ -112,6 +112,7 @@ public class RenderTests(ITestOutputHelper output)
                 WindowStartupLocation = WindowStartupLocation.Manual, Left = 0, Top = 0, Width = 1366, Height = 768, ShowActivated = false,
             };
             window.Show();
+            if (window.ActualWidth < 1360) problems.Add($"the test window is {window.ActualWidth:F0}x{window.ActualHeight:F0}; the screen is too small for 1366x768 (set the display resolution first)");
 
             async Task Snap(string name, bool expectView = true)
             {
@@ -121,13 +122,16 @@ public class RenderTests(ITestOutputHelper output)
                 var height = (int)Math.Ceiling(window.ActualHeight);
                 var content = (FrameworkElement)window.Content;
                 var bitmap = new RenderTargetBitmap(Math.Max(1, (int)Math.Ceiling(content.ActualWidth)), Math.Max(1, (int)Math.Ceiling(content.ActualHeight)), 96, 96, PixelFormats.Pbgra32);
-                var visual = new DrawingVisual();
-                using (var dc = visual.RenderOpen())
-                {
+                var background = new DrawingVisual();
+                using (var dc = background.RenderOpen())
                     dc.DrawRectangle(window.Background, null, new Rect(0, 0, content.ActualWidth, content.ActualHeight));
-                    dc.DrawRectangle(new VisualBrush(content), null, new Rect(0, 0, content.ActualWidth, content.ActualHeight));
-                }
-                bitmap.Render(visual);
+                bitmap.Render(background);
+                bitmap.Render(content);   // at its real size: anything drawn outside the window is cut off, as on screen
+
+                // Content laid out wider or taller than the window is clipped on screen: the engineer cannot reach it.
+                var bounds = VisualTreeHelper.GetDescendantBounds(content);
+                if (!bounds.IsEmpty && (bounds.Right > content.ActualWidth + 2 || bounds.Bottom > content.ActualHeight + 2 || bounds.Left < -2 || bounds.Top < -2))
+                    problems.Add($"{name}: content does not fit the window ({content.ActualWidth:F0}x{content.ActualHeight:F0}); it is laid out over {bounds.Left:F0},{bounds.Top:F0} to {bounds.Right:F0},{bounds.Bottom:F0}");
                 var encoder = new PngBitmapEncoder();
                 encoder.Frames.Add(BitmapFrame.Create(bitmap));
                 var file = Path.Combine(shots, $"{taken.Count + 1:00}-{name}.png");
@@ -252,8 +256,14 @@ public class RenderTests(ITestOutputHelper output)
             await Pages("dark");
             theme.Apply("Light");
             window.Width = window.MinWidth; window.Height = window.MinHeight;
-            await shell.NavigateAsync(shell.Pages[0].Key);
-            await Snap("dashboard-minimum-size");
+            await Pages("minimum-size");
+            await shell.NavigateAsync("mappings");
+            shell.Mappings.Selected = shell.Mappings.Sets[0];
+            await shell.Mappings.EditSetCommand.ExecuteAsync(null);
+            await shell.Mappings.Editor!.Pending;
+            await Snap("mappings-editor-minimum-size");
+            shell.Mappings.CancelEditCommand.Execute(null);
+            window.Width = 1366; window.Height = 768;
 
             // ---- prompt window and the notification-area icon ----
             var prompt = new PromptWindow("Approve 600 moves", "600 moves were detected at once. Type the reason for approving them.", "Record and continue", askReason: true) { ShowActivated = false };

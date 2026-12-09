@@ -32,6 +32,13 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Desktop large enough for a 1366 x 768 window
+        shell: powershell
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Add-Type -AssemblyName System.Windows.Forms
+          [System.Windows.Forms.SystemInformation]::VirtualScreen
+
       - name: Deployment kit parses under Windows PowerShell 5.1
         shell: powershell
         run: .\scripts\ci\Test-Scripts.ps1
