@@ -11,7 +11,9 @@
       1. Copies or downloads the MSI into a new, administrators-only staging directory under %SystemRoot%\Temp.
       2. Verifies the SHA-256 of the staged copy when -Sha256 is supplied. A hash is MANDATORY for URL sources.
       3. Runs:  msiexec /i <msi> /qn /norestart REBOOT=ReallySuppress /l*v <log>
-      4. Confirms the product is registered afterwards and removes the staging directory.
+      4. Confirms that exactly one MailBridge product is registered afterwards and removes the staging directory.
+      5. Records -EntraClientId, when given, for all users of this computer. This also happens when the
+         package turns out to be installed already, so the script can be run again just to set the ID.
 
     What it never does:
       * It does not download anything except the installer location you supply.
@@ -19,17 +21,23 @@
       * It does not touch per-user migration state (%LocalAppData%\SnelsonServer\MailBridge).
       * It does not start, stop or automate Outlook, and it never restarts the computer.
 
-    The same MSI performs a major upgrade when an older version is present, so this script may also be
-    used for upgrades. Upgrade-MailBridge.ps1 adds version checks on top.
+    What happens with a version that is already there (the MSI is a Windows Installer major upgrade):
+      * nothing installed                      -> installed
+      * an older version installed             -> upgraded
+      * this very package installed            -> nothing to do (exit 0)
+      * the same version from another build    -> replaced by the new build. The MSI allows a major upgrade
+                                                  between equal versions, so a rebuilt package never ends up
+                                                  registered next to the old one.
+      * a newer version installed              -> refused (exit 1): downgrades are not supported, because the
+                                                  local migration database may already have been upgraded.
+    Upgrade-MailBridge.ps1 is the variant for fleets: it never installs where MailBridge is absent unless told to.
 
     Logs: %ProgramData%\SnelsonServer\MailBridge\Logs\Install-MailBridge-<UTC timestamp>.log (script log)
           and ...-msi.log (verbose Windows Installer log).
 
-    NOTE: authored on a Linux host; not yet executed on Windows. See installer\README.md.
-
 .PARAMETER InstallerPath
     Location of the MSI: a local path, a UNC path (\\server\share\file.msi) or an https:// URL.
-    Plain http:// is refused.
+    Plain http:// is refused. Required.
 
 .PARAMETER Sha256
     Expected SHA-256 of the MSI (64 hexadecimal characters; see SHA256SUMS.txt from the build).
@@ -55,22 +63,22 @@
 
 .NOTES
     Exit codes:
-      0     installed successfully (or already installed at this version)
+      0     installed successfully (or this package was already installed)
       3010  installed successfully; a restart is required to finish replacing files that were in use
-      1     failure (hash mismatch, download failure, msiexec failure ...); the log names the real msiexec code
-      2     invalid arguments
+      1     failure (hash mismatch, download failure, msiexec failure, newer version installed ...); the log
+            names the real msiexec code
+      2     invalid arguments (missing or malformed parameter, unknown parameter)
+
+    The parameters are deliberately declared without validation attributes: a value PowerShell itself
+    rejected would end the script with exit code 1 before it could return the documented code 2.
 #>
-[CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [ValidateNotNullOrEmpty()]
     [string]$InstallerPath,
 
     [string]$Sha256,
 
     [switch]$RequireValidSignature,
 
-    [ValidatePattern('^$|^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')]
     [string]$EntraClientId,
 
     [string]$LogDirectory
@@ -83,8 +91,76 @@ $ErrorActionPreference = 'Stop'
 $script:ProductName = 'SnelsonServer MailBridge'
 $script:Publisher = 'SnelsonServer'
 $script:UpgradeCode = '{19773C68-79B3-4114-BB1C-D00F22EA6F50}'
-$script:DataRoot = Join-Path $env:ProgramData 'SnelsonServer\MailBridge'
+$script:DataRoot = Join-Path ([string]$env:ProgramData) 'SnelsonServer\MailBridge'
 $script:LogFile = $null
+
+# ---- pure logic (no file, registry or process access; exercised by deploy\tests\Test-DeployLogic.ps1)
+
+function ConvertTo-ProductVersion {
+    # Windows Installer compares the first three fields of a version and ignores a fourth.
+    # Returns a [version] major.minor.build, or $null when the text is not a version.
+    param([string]$Text)
+    $parsed = $null
+    if (-not [version]::TryParse(([string]$Text).Trim(), [ref]$parsed)) { return $null }
+    $build = [int]$parsed.Build
+    if ($build -lt 0) { $build = 0 }
+    return (New-Object System.Version([int]$parsed.Major, [int]$parsed.Minor, $build))
+}
+
+function Get-InstallAction {
+    # What installing a package means, given what is installed. The MSI is a major upgrade that also accepts
+    # an equal version (installer\Package.wxs, MajorUpgrade AllowSameVersionUpgrades="yes"), so:
+    #   Install    nothing is installed
+    #   Upgrade    an older version is installed (or its version cannot be read: Windows Installer decides)
+    #   None       this very package (same ProductCode) is installed
+    #   Reinstall  the same version from another build is installed; the new build replaces it
+    #   Downgrade  a newer version is installed; the MSI refuses
+    #   Invalid    the package's own version cannot be read
+    param([string]$InstalledVersion, [string]$InstalledProductCode, [string]$PackageVersion, [string]$PackageProductCode)
+    $package = ConvertTo-ProductVersion -Text $PackageVersion
+    if ($null -eq $package) { return 'Invalid' }
+    if ([string]::IsNullOrWhiteSpace($InstalledVersion) -and [string]::IsNullOrWhiteSpace($InstalledProductCode)) { return 'Install' }
+    $installed = ConvertTo-ProductVersion -Text $InstalledVersion
+    if ($null -eq $installed) { return 'Upgrade' }
+    $order = [int]$installed.CompareTo($package)
+    if ($order -gt 0) { return 'Downgrade' }
+    if ($order -lt 0) { return 'Upgrade' }
+    $a = ([string]$InstalledProductCode).Trim().Trim('{', '}')
+    $b = ([string]$PackageProductCode).Trim().Trim('{', '}')
+    if ($a.Length -gt 0 -and $a -ieq $b) { return 'None' }
+    return 'Reinstall'
+}
+
+function Select-InstalledProduct {
+    # Which registered product a package is compared with: the one that has the package's own ProductCode
+    # when that is registered, otherwise the newest. $Products: objects with a ProductCode, newest first.
+    param([object[]]$Products, [string]$PackageProductCode)
+    if ($null -eq $Products -or $Products.Count -eq 0) { return $null }
+    $wanted = ([string]$PackageProductCode).Trim().Trim('{', '}')
+    foreach ($product in $Products) {
+        if ($wanted.Length -gt 0 -and ([string]$product.ProductCode).Trim().Trim('{', '}') -ieq $wanted) { return $product }
+    }
+    return $Products[0]
+}
+
+function Get-InstallerArgumentProblem {
+    # What is wrong with the arguments that name the installer, or '' when they are acceptable.
+    param([string]$InstallerPath, [string]$Sha256)
+    if ([string]::IsNullOrWhiteSpace($InstallerPath)) { return '-InstallerPath is required: a local path, a UNC path or an https:// URL of the MSI.' }
+    if ($InstallerPath -match '^\s*http://') { return 'plain http:// sources are refused. Use https://, a UNC path or a local path.' }
+    $hash = ([string]$Sha256).Trim()
+    if ($hash.Length -gt 0 -and $hash -notmatch '^[0-9A-Fa-f]{64}$') { return '-Sha256 must be 64 hexadecimal characters.' }
+    if ($hash.Length -eq 0 -and $InstallerPath -match '^\s*https://') { return '-Sha256 is mandatory when the installer is downloaded from a URL.' }
+    return ''
+}
+
+function Test-GuidText {
+    # $true for a GUID in the plain form 8-4-4-4-12 (what the Entra admin centre shows).
+    param([string]$Text)
+    return (([string]$Text).Trim() -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$')
+}
+
+# ---- everything below touches the computer
 
 function Write-Log {
     param([string]$Message, [ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level = 'INFO')
@@ -104,7 +180,7 @@ function Test-IsElevated {
 function Test-IsReparsePoint {
     param([string]$Path)
     $item = Get-Item -LiteralPath $Path -Force
-    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    return (([int]$item.Attributes -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0)
 }
 
 function Set-AdminOnlyAcl {
@@ -119,7 +195,7 @@ function Initialize-AdminDirectory {
     # Creates (or adopts) an administrators-only directory below %ProgramData%\SnelsonServer\MailBridge.
     # Refuses junctions and symbolic links so that a standard user cannot redirect what SYSTEM writes.
     param([string]$Path)
-    $companyRoot = Join-Path $env:ProgramData 'SnelsonServer'
+    $companyRoot = Join-Path ([string]$env:ProgramData) 'SnelsonServer'
     foreach ($candidate in @($companyRoot, $script:DataRoot, $Path)) {
         if (-not (Test-Path -LiteralPath $candidate)) { New-Item -ItemType Directory -Path $candidate -Force | Out-Null }
         if (Test-IsReparsePoint -Path $candidate) { throw "Refusing to use '$candidate': it is a reparse point (junction or symbolic link)." }
@@ -129,7 +205,7 @@ function Initialize-AdminDirectory {
 
 function New-StagingDirectory {
     # A fresh, randomly named, administrators-only directory for the MSI.
-    $path = Join-Path $env:SystemRoot ('Temp\MailBridge-' + [guid]::NewGuid().ToString('N'))
+    $path = Join-Path ([string]$env:SystemRoot) ('Temp\MailBridge-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $path | Out-Null
     Set-AdminOnlyAcl -Path $path
     return $path
@@ -158,7 +234,7 @@ function Get-InstalledMailBridge {
     $found = @{}
     $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
     try {
-        $codes = New-Object System.Collections.Generic.List[string]
+        $codes = @()
         $packed = ConvertTo-PackedGuid -Guid $script:UpgradeCode
         foreach ($root in @('SOFTWARE\Classes\Installer\UpgradeCodes', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UpgradeCodes')) {
             $upgradeKey = $base.OpenSubKey("$root\$packed")
@@ -166,7 +242,7 @@ function Get-InstalledMailBridge {
             try {
                 foreach ($name in $upgradeKey.GetValueNames()) {
                     if ($name -match '^[0-9A-Fa-f]{32}$') {
-                        $codes.Add(([guid](ConvertTo-PackedGuid -Guid $name)).ToString('B').ToUpperInvariant())
+                        $codes += ([guid](ConvertTo-PackedGuid -Guid $name)).ToString('B').ToUpperInvariant()
                     }
                 }
             }
@@ -184,12 +260,12 @@ function Get-InstalledMailBridge {
                         $code = $sub.ToUpperInvariant()
                         $displayName = [string]$key.GetValue('DisplayName')
                         $publisher = [string]$key.GetValue('Publisher')
-                        $byCode = $codes.Contains($code)
+                        $byCode = ($codes -contains $code)
                         $byName = ($displayName -eq $script:ProductName -and $publisher -eq $script:Publisher)
                         if (-not ($byCode -or $byName)) { continue }
                         $text = [string]$key.GetValue('DisplayVersion')
-                        $parsed = $null
-                        if (-not [version]::TryParse($text, [ref]$parsed)) { $parsed = New-Object System.Version(0, 0) }
+                        $parsed = ConvertTo-ProductVersion -Text $text
+                        if ($null -eq $parsed) { $parsed = New-Object System.Version(0, 0, 0) }
                         $matchedBy = 'ProductName'
                         if ($byCode) { $matchedBy = 'UpgradeCode' }
                         $found[$code] = [pscustomobject]@{
@@ -212,7 +288,8 @@ function Get-InstalledMailBridge {
 
 function Get-MsiProperty {
     # Reads one value from the Property table of an MSI file (for example ProductVersion) without installing it.
-    param([string]$MsiPath, [ValidatePattern('^[A-Za-z_][A-Za-z0-9_.]*$')][string]$Property)
+    param([string]$MsiPath, [string]$Property)
+    if ($Property -notmatch '^[A-Za-z_][A-Za-z0-9_.]*$') { throw "Not a Windows Installer property name: $Property" }
     $installer = New-Object -ComObject WindowsInstaller.Installer
     $database = $null
     $view = $null
@@ -238,12 +315,12 @@ function Invoke-Msiexec {
     # Runs msiexec with the given argument string and returns its exit code. Retries while another
     # installation is in progress (1618).
     param([string]$Arguments)
-    $msiexec = Join-Path $env:SystemRoot 'System32\msiexec.exe'
+    $msiexec = Join-Path ([string]$env:SystemRoot) 'System32\msiexec.exe'
     $attempt = 0
     while ($true) {
         $attempt++
         $process = Start-Process -FilePath $msiexec -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
-        $code = $process.ExitCode
+        $code = [int]$process.ExitCode
         if ($code -ne 1618 -or $attempt -ge 5) { return $code }
         Write-Log "Another installation is in progress (msiexec 1618). Waiting 60 seconds (attempt $attempt of 5)." 'WARN'
         Start-Sleep -Seconds 60
@@ -312,27 +389,35 @@ function Test-InstallerFile {
 }
 #endregion Common helpers
 
+function Set-MachineEntraClientId {
+    # Records the Entra application (client) ID for all users of this computer. It is not a secret.
+    # Always the 64-bit registry view, also when the RMM runs a 32-bit PowerShell host.
+    param([string]$ClientId)
+    $value = $ClientId.Trim().ToLowerInvariant()
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.CreateSubKey('SOFTWARE\SnelsonServer\MailBridge')
+        try { $key.SetValue('EntraClientId', $value, [Microsoft.Win32.RegistryValueKind]::String) }
+        finally { $key.Dispose() }
+    }
+    finally { $base.Dispose() }
+    Write-Log "Entra application (client) ID recorded for all users of this computer: $value"
+}
+
+# ---- arguments: answered with exit code 2 before anything on the computer is looked at or changed
+$problem = ''
+if ($args.Count -gt 0) { $problem = 'unknown argument(s): ' + (@($args | ForEach-Object { [string]$_ }) -join ' ') }
+if (-not $problem) { $problem = Get-InstallerArgumentProblem -InstallerPath $InstallerPath -Sha256 $Sha256 }
+if (-not $problem -and $EntraClientId -and -not (Test-GuidText -Text $EntraClientId)) { $problem = '-EntraClientId must be a GUID (the Application (client) ID of the Entra app registration).' }
+if ($problem) {
+    Write-Host "ERROR: $problem Nothing was changed."
+    exit 2
+}
+$Sha256 = ([string]$Sha256).Trim()
+
 $exitCode = 1
 $staging = $null
 try {
-    # ---- arguments
-    if ($InstallerPath -match '^http://') {
-        Write-Host 'ERROR: plain http:// sources are refused. Use https://, a UNC path or a local path.'
-        exit 2
-    }
-    $isUrl = ($InstallerPath -match '^https://')
-    if ($Sha256) {
-        $Sha256 = $Sha256.Trim()
-        if ($Sha256 -notmatch '^[0-9A-Fa-f]{64}$') {
-            Write-Host 'ERROR: -Sha256 must be 64 hexadecimal characters.'
-            exit 2
-        }
-    }
-    elseif ($isUrl) {
-        Write-Host 'ERROR: -Sha256 is mandatory when the installer is downloaded from a URL.'
-        exit 2
-    }
-
     if (-not (Test-IsElevated)) {
         Write-Host 'ERROR: this script must run elevated (as SYSTEM or as an administrator).'
         exit 1
@@ -348,8 +433,9 @@ try {
 
     Write-Log "Install-MailBridge starting on $env:COMPUTERNAME as $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)"
     $before = @(Get-InstalledMailBridge)
-    if ($before.Count -gt 0) { Write-Log "Currently installed: version $($before[0].DisplayVersion) ($($before[0].ProductCode))" }
-    else { Write-Log 'Currently installed: none' }
+    if ($before.Count -eq 0) { Write-Log 'Currently installed: none' }
+    foreach ($product in $before) { Write-Log "Currently installed: version $($product.DisplayVersion) ($($product.ProductCode))" }
+    if ($before.Count -gt 1) { Write-Log "$($before.Count) MailBridge products are registered; there should be exactly one. Installing a package replaces every one of the same or an older version." 'WARN' }
 
     # ---- stage and verify
     $staging = New-StagingDirectory
@@ -357,16 +443,41 @@ try {
     Test-InstallerFile -MsiPath $msi -ExpectedSha256 $Sha256 -SignatureRequired ([bool]$RequireValidSignature)
 
     $msiName = Get-MsiProperty -MsiPath $msi -Property 'ProductName'
-    $msiVersion = Get-MsiProperty -MsiPath $msi -Property 'ProductVersion'
+    $msiVersion = [string](Get-MsiProperty -MsiPath $msi -Property 'ProductVersion')
+    $msiCode = [string](Get-MsiProperty -MsiPath $msi -Property 'ProductCode')
     if ($msiName -ne $script:ProductName) { throw "The file is not a $($script:ProductName) installer (ProductName is '$msiName')." }
-    Write-Log "Installer contains $msiName version $msiVersion"
+    Write-Log "Installer contains $msiName version $msiVersion ($msiCode)"
 
-    $sameVersion = @($before | Where-Object { $_.DisplayVersion -eq $msiVersion })
-    if ($sameVersion.Count -gt 0) {
-        Write-Log "Version $msiVersion is already installed. Nothing to do (use msiexec /fa to repair; see docs\installation.md)."
+    $installedVersion = ''
+    $installedCode = ''
+    $reference = Select-InstalledProduct -Products $before -PackageProductCode $msiCode
+    if ($null -ne $reference) {
+        $installedVersion = [string]$reference.DisplayVersion
+        $installedCode = [string]$reference.ProductCode
+    }
+    $action = Get-InstallAction -InstalledVersion $installedVersion -InstalledProductCode $installedCode -PackageVersion $msiVersion -PackageProductCode $msiCode
+    $installedNow = $false
+    if ($action -eq 'Invalid') {
+        throw "The installer has an unreadable ProductVersion ('$msiVersion')."
+    }
+    elseif ($action -eq 'Downgrade') {
+        Write-Log "A newer version ($installedVersion) is installed. Downgrades are not supported, because the local migration database may already have been upgraded. Nothing was changed (see docs\installation.md, 'Rolling back')." 'ERROR'
+        $exitCode = 1
+    }
+    elseif ($action -eq 'None' -and $before.Count -gt 1) {
+        Write-Log "This package (version $msiVersion, $msiCode) is already installed, but $($before.Count) MailBridge products are registered and there must be exactly one. Run Uninstall-MailBridge.ps1 (it removes every registered MailBridge product and keeps each user's migration state), then install again." 'ERROR'
+        $exitCode = 1
+        $installedNow = $true
+    }
+    elseif ($action -eq 'None') {
+        Write-Log "This package (version $msiVersion, $msiCode) is already installed. Nothing to do (use msiexec /fa to repair; see docs\installation.md)."
         $exitCode = 0
+        $installedNow = $true
     }
     else {
+        if ($action -eq 'Reinstall') {
+            Write-Log "Version $msiVersion is already installed from another build ($installedCode). This build replaces it (same-version major upgrade). Give every released build a higher version number." 'WARN'
+        }
         # ---- install
         $arguments = '/i "{0}" /qn /norestart REBOOT=ReallySuppress /l*v "{1}"' -f $msi, $msiLog
         Write-Log "Running: msiexec $arguments"
@@ -380,31 +491,36 @@ try {
                 Write-Log 'msiexec reported success but the product is not registered.' 'ERROR'
                 $exitCode = 1
             }
+            elseif ($after.Count -gt 1) {
+                foreach ($product in $after) { Write-Log "Registered: version $($product.DisplayVersion) ($($product.ProductCode))" 'ERROR' }
+                Write-Log "msiexec reported success but $($after.Count) MailBridge products are registered and there must be exactly one. Run Uninstall-MailBridge.ps1 (it removes every registered MailBridge product and keeps each user's migration state), then install again." 'ERROR'
+                $exitCode = 1
+            }
+            elseif ((Get-InstallAction -InstalledVersion ([string]$after[0].DisplayVersion) -InstalledProductCode ([string]$after[0].ProductCode) -PackageVersion $msiVersion -PackageProductCode $msiCode) -ne 'None') {
+                Write-Log "msiexec reported success but the registered product is version $($after[0].DisplayVersion) ($($after[0].ProductCode)), not this package." 'ERROR'
+                $exitCode = 1
+            }
             else {
+                $installedNow = $true
                 Write-Log "Installed: version $($after[0].DisplayVersion) ($($after[0].ProductCode))"
                 if ($exitCode -eq 3010) {
                     Write-Log 'A restart is required to finish replacing files that were in use (for example by another signed-in user). The computer was NOT restarted.' 'WARN'
                 }
                 Write-Log 'MailBridge starts for each user at their next sign-in (or from the Start menu). It is never started as SYSTEM.'
-                if ($EntraClientId) {
-                    # Always the 64-bit registry view, also when the RMM runs a 32-bit PowerShell host.
-                    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-                    try {
-                        $key = $base.CreateSubKey('SOFTWARE\SnelsonServer\MailBridge')
-                        try { $key.SetValue('EntraClientId', $EntraClientId.ToLowerInvariant(), [Microsoft.Win32.RegistryValueKind]::String) }
-                        finally { $key.Dispose() }
-                    }
-                    finally { $base.Dispose() }
-                    Write-Log "Entra application (client) ID recorded for all users of this computer: $($EntraClientId.ToLowerInvariant())"
-                }
             }
         }
         elseif ($msiExit -eq 1603) {
-            Write-Log 'msiexec 1603: fatal error during installation. If a newer version is installed, downgrades are blocked by design. See the verbose log.' 'ERROR'
+            Write-Log 'msiexec 1603: fatal error during installation. See the verbose log.' 'ERROR'
         }
         elseif ($msiExit -eq 1618) {
             Write-Log 'msiexec 1618: another installation was still in progress after five attempts.' 'ERROR'
         }
+    }
+
+    # ---- the client ID is recorded whenever MailBridge is installed, also when there was nothing to install
+    if ($EntraClientId) {
+        if ($installedNow) { Set-MachineEntraClientId -ClientId $EntraClientId }
+        else { Write-Log 'The Entra application (client) ID was NOT recorded because MailBridge is not installed by this run.' 'WARN' }
     }
 }
 catch {

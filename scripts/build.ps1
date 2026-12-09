@@ -58,9 +58,7 @@
 .NOTES
     Exit codes: 0 success; 1 any failure (the message names the failing step); 2 invalid arguments or missing prerequisite.
 #>
-[CmdletBinding()]
 param(
-    [ValidateNotNullOrEmpty()]
     [string]$Configuration = 'Release',
 
     [string]$Version,
@@ -170,11 +168,32 @@ function Invoke-CodeSign {
     }
 }
 
+function Get-NamedLicenceText {
+    # The licence text files (as shipped in licences\) that docs\third-party-licences.md names, sorted, each once.
+    # Pure: exercised by deploy\tests\Test-DeployLogic.ps1.
+    param([string]$ListText)
+    $pattern = '[A-Za-z0-9.]+(-[A-Za-z0-9.]+)*-(LICENSE|THIRD-PARTY-NOTICES|PUBLIC-DOMAIN)\.txt'
+    $names = @([regex]::Matches([string]$ListText, $pattern) | ForEach-Object { [string]$_.Value } | Sort-Object -Unique)
+    return $names
+}
+
+function Get-ArgumentProblem {
+    # What is wrong with the arguments, or '' when they are acceptable. Pure.
+    param([string]$Configuration, [string]$Version, [object[]]$Unknown)
+    if ($null -ne $Unknown -and $Unknown.Count -gt 0) { return 'unknown argument(s): ' + (@($Unknown | ForEach-Object { [string]$_ }) -join ' ') }
+    if ([string]::IsNullOrWhiteSpace($Configuration)) { return '-Configuration must not be empty.' }
+    if ($Configuration -notmatch '^[A-Za-z0-9_.-]+$') { return "-Configuration '$Configuration' is not a configuration name." }
+    if (-not [string]::IsNullOrWhiteSpace($Version) -and $Version -notmatch '^\d+\.\d+\.\d+$') {
+        return "Version '$Version' is not of the form major.minor.build. Windows Installer compares exactly three numeric fields."
+    }
+    return ''
+}
+
 function Read-PublishEntries {
     # Parses scripts\publish-projects.txt, the single list shared with build.sh.
     $listPath = Join-Path $PSScriptRoot 'publish-projects.txt'
     if (-not (Test-Path -LiteralPath $listPath -PathType Leaf)) { Stop-Build "Project list not found: $listPath" 2 }
-    $entries = New-Object System.Collections.Generic.List[object]
+    $entries = @()
     foreach ($line in [System.IO.File]::ReadAllLines($listPath)) {
         $text = $line.Trim()
         if ($text.Length -eq 0 -or $text.StartsWith('#')) { continue }
@@ -182,11 +201,17 @@ function Read-PublishEntries {
         if ($parts.Count -ne 3 -or ($parts | Where-Object { $_.Length -eq 0 })) {
             Stop-Build "Malformed line in ${listPath}: '$text' (expected: project | rid | sub-directory)." 2
         }
-        $entries.Add([pscustomobject]@{ Project = $parts[0]; Rid = $parts[1]; SubDirectory = $parts[2] })
+        $entries += [pscustomobject]@{ Project = $parts[0]; Rid = $parts[1]; SubDirectory = $parts[2] }
     }
     if ($entries.Count -eq 0) { Stop-Build "No publish entries found in $listPath." 2 }
-    return $entries.ToArray()
+    return $entries
 }
+
+# ------------------------------------------------------------------------------------------ arguments
+# Answered with exit code 2 before anything is built. The parameters carry no validation attributes on
+# purpose: a value PowerShell itself rejected would end the script with exit code 1.
+$argumentProblem = Get-ArgumentProblem -Configuration $Configuration -Version $Version -Unknown $args
+if ($argumentProblem) { Stop-Build $argumentProblem 2 }
 
 # ------------------------------------------------------------------------------------------ prerequisites
 if ($env:OS -ne 'Windows_NT') {
@@ -341,6 +366,14 @@ New-Item -ItemType Directory -Path $licencesDir, $docsDir -Force | Out-Null
 $thirdParty = Join-Path $script:RepoRoot 'docs\third-party-licences.md'
 if (-not (Test-Path -LiteralPath $thirdParty -PathType Leaf)) { Stop-Build 'docs\third-party-licences.md is missing; it must ship in licences\.' }
 Copy-Item -LiteralPath $thirdParty -Destination $licencesDir
+# The full licence texts of the bundled third-party components (docs\third-party\) ship next to the list.
+$licenceTextsDir = Join-Path $script:RepoRoot 'docs\third-party'
+if (-not (Test-Path -LiteralPath $licenceTextsDir -PathType Container)) {
+    Stop-Build 'docs\third-party\ is missing; the licence texts of the bundled components must ship in licences\.'
+}
+foreach ($text in @(Get-ChildItem -LiteralPath $licenceTextsDir -Filter '*.txt' -File)) {
+    Copy-Item -LiteralPath $text.FullName -Destination $licencesDir
+}
 foreach ($name in @('LICENSE', 'LICENSE.txt', 'LICENSE.md', 'LICENCE', 'LICENCE.txt', 'LICENCE.md', 'THIRD-PARTY-NOTICES.txt', 'THIRD-PARTY-NOTICES.md')) {
     $candidate = Join-Path $script:RepoRoot $name
     if (Test-Path -LiteralPath $candidate -PathType Leaf) { Copy-Item -LiteralPath $candidate -Destination $licencesDir }
@@ -349,11 +382,22 @@ foreach ($doc in @(Get-ChildItem -LiteralPath (Join-Path $script:RepoRoot 'docs'
     Copy-Item -LiteralPath $doc.FullName -Destination $docsDir
 }
 
+# Every licence text that docs\third-party-licences.md names must really be in the layout.
+$namedTexts = @(Get-NamedLicenceText -ListText ([System.IO.File]::ReadAllText($thirdParty)))
+if ($namedTexts.Count -eq 0) { Stop-Build 'docs\third-party-licences.md names no licence text (expected names such as XstReader-LICENSE.txt).' }
+foreach ($name in $namedTexts) {
+    $shipped = Join-Path $licencesDir $name
+    if (-not (Test-Path -LiteralPath $shipped -PathType Leaf) -or (Get-Item -LiteralPath $shipped).Length -eq 0) {
+        Stop-Build "docs\third-party-licences.md names $name, but docs\third-party\$name does not exist. Add the licence text or correct the list."
+    }
+}
+Write-Note "$($namedTexts.Count) licence text(s) copied to licences\"
+
 Write-Step 'Verify layout'
 foreach ($required in @(
         'MailBridge.exe', 'MailBridge.UI.exe', 'MailBridge.Agent.exe',
         'OutlookHelper\x64\MailBridge.OutlookHelper.exe', 'OutlookHelper\x86\MailBridge.OutlookHelper.exe',
-        'licences\third-party-licences.md')) {
+        'licences\third-party-licences.md', 'licences\XstReader-LICENSE.txt', 'licences\dotnet-runtime-LICENSE.txt')) {
     if (-not (Test-Path -LiteralPath (Join-Path $publishRoot $required) -PathType Leaf)) {
         Stop-Build "Expected file missing from the publish layout: $required"
     }

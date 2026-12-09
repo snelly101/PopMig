@@ -21,28 +21,30 @@
         and, unless -NoCli is given, "MailBridge.exe --health-check --json" is run as well; the worse of
         the two results wins.
 
-    How each snapshot is classified (exit codes are those of the MailBridge CLI):
+    How each snapshot is classified (exit codes are those of the MailBridge CLI). The tests are made in
+    this order and the first that applies decides, exactly as "MailBridge.exe --health-check" does:
         1  the snapshot cannot be read or parsed
-        6  heartbeat older than -StaleMinutes while the user is signed in (agent hung or not running)
-        3  heartbeat older than -StaleMinutes and the user is not signed in; or sessionAvailable is false;
-           or state is "stopped"
+        3  state is "stopped" (MailBridge was closed cleanly; decided before staleness, because a stopped
+           agent no longer writes heartbeats)
+        6  heartbeat older than -StaleMinutes (agent hung or not running); but
+        3  when that user is known not to be signed in (this script only: the CLI cannot know)
+    For a fresh snapshot of a running agent the worst of the following wins:
         5  authRequired is true (the user must sign in to Microsoft 365 again)
-        4  errors, conflicts or failed items are present, state is "error", or the snapshot file is not
-           owned by the user it claims to describe
+        4  errors, conflicts or failed items are present, state is "error" or "attention", or the snapshot
+           file is not owned by the user it claims to describe
+        3  sessionAvailable is false
         7  only with -RequireCutoverReady: cutoverReadiness is not "ready"
         0  none of the above
-    A stale snapshot is judged on its staleness alone: its other fields are out of date.
 
     Overall result: the worst state wins, in this order (worst first): 1, 6, 5, 4, 3, 7, 0.
     With no snapshots at all the result is 3.
 
     Output (standard output): one JSON document, then a one-line summary as the LAST line.
-    Use -SummaryOnly or -JsonOnly to get just one of them.
-
-    NOTE: authored on a Linux host; not yet executed on Windows. See installer\README.md.
+    Use -SummaryOnly or -JsonOnly to get just one of them. If the script itself fails, the lines before the
+    summary say where (line number and call stack, never data).
 
 .PARAMETER StaleMinutes
-    Age after which a heartbeat is stale. Default 10 (the product definition).
+    Age after which a heartbeat is stale, 1 to 10080. Default 10 (the product definition).
 
 .PARAMETER IgnoreSignedOutUsers
     Do not let users who are simply signed out (stale snapshot, no session) affect the exit code, as long
@@ -74,17 +76,18 @@
     Exit codes (aligned with MailBridge.exe):
       0  healthy
       1  general error (unreadable snapshot, or the script itself failed)
-      2  invalid arguments
+      2  invalid arguments (unknown parameter, -StaleMinutes out of range, -SummaryOnly with -JsonOnly)
       3  agent not running / no interactive user session / no snapshots
       4  attention needed (errors, conflicts, failed items)
       5  sign-in (authentication) required
       6  stale heartbeat / stale snapshot
       7  not ready for cut-over (only with -RequireCutoverReady) or verification discrepancies reported by the CLI
+
+    The parameters are deliberately declared without validation attributes: a value PowerShell itself
+    rejected would end the script with exit code 1 before it could return the documented code 2.
 #>
-[CmdletBinding()]
 param(
-    [ValidateRange(1, 10080)]
-    [int]$StaleMinutes = 10,
+    [string]$StaleMinutes = '10',
 
     [switch]$IgnoreSignedOutUsers,
 
@@ -102,73 +105,163 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:MaxSnapshotBytes = 1MB
-# Worst first. Index in this list = severity rank.
-$script:SeverityOrder = @(1, 6, 5, 4, 3, 7, 0)
-$script:StatusNames = @{ 0 = 'OK'; 1 = 'ERROR'; 3 = 'NOT_RUNNING'; 4 = 'ATTENTION'; 5 = 'SIGN_IN_REQUIRED'; 6 = 'STALE'; 7 = 'NOT_READY' }
+$script:MaxSnapshotBytes = 1048576
+$script:StatusNames = @{ 0 = 'OK'; 1 = 'ERROR'; 2 = 'INVALID_ARGUMENTS'; 3 = 'NOT_RUNNING'; 4 = 'ATTENTION'; 5 = 'SIGN_IN_REQUIRED'; 6 = 'STALE'; 7 = 'NOT_READY' }
+
+#region Pure logic (no file, registry, process or clock access; exercised by deploy\tests\Test-DeployLogic.ps1)
+
+function ConvertTo-UserKey {
+    # The file-name-safe key of a Windows user; a user's snapshot is <key>.json.
+    # THE RULE (stated here and in src\MailBridge.Hosting\AppPaths.cs, UserKey; keep the two the same):
+    # the name is DOMAIN, '_' and the user name (just the user name when there is no domain); then every
+    # UTF-16 character for which System.Char.IsLetterOrDigit is false and which is not '_', '-' or '.' is
+    # replaced by '_'. Nothing is removed, trimmed or case-folded.
+    param([string]$Domain, [string]$User)
+    $name = [string]$User
+    if (-not [string]::IsNullOrEmpty($Domain)) { $name = [string]$Domain + '_' + [string]$User }
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($character in $name.ToCharArray()) {
+        $code = [int]$character
+        # 95 '_', 45 '-', 46 '.'
+        if ([char]::IsLetterOrDigit([char]$character) -or $code -eq 95 -or $code -eq 45 -or $code -eq 46) { [void]$builder.Append([char]$character) }
+        else { [void]$builder.Append('_') }
+    }
+    return $builder.ToString()
+}
 
 function Get-WorstCode {
+    # Worst first: 1, 6, 5, 4, 3, 7, 0. A code outside the contract counts as a general error (1).
     param([int[]]$Codes)
-    foreach ($candidate in $script:SeverityOrder) {
-        if ($Codes -contains $candidate) { return $candidate }
+    if ($null -eq $Codes -or $Codes.Length -eq 0) { return 0 }
+    $order = @(1, 6, 5, 4, 3, 7, 0)
+    foreach ($code in $Codes) {
+        if ($order -notcontains [int]$code) { return 1 }
     }
-    # Codes outside the contract are treated as a general error.
-    if ($Codes.Count -gt 0) { return 1 }
-    return 0
+    foreach ($candidate in $order) {
+        foreach ($code in $Codes) {
+            if ([int]$code -eq [int]$candidate) { return [int]$candidate }
+        }
+    }
+    return 1
 }
+
+function ConvertTo-StaleMinutes {
+    # The -StaleMinutes argument as a whole number from 1 to 10080, or $null when it is not one.
+    param([string]$Text)
+    $trimmed = ([string]$Text).Trim()
+    if ($trimmed -notmatch '^[0-9]{1,5}$') { return $null }
+    $value = [int]$trimmed
+    if ($value -lt 1 -or $value -gt 10080) { return $null }
+    return $value
+}
+
+function Get-SnapshotExitCode {
+    # Classifies one readable snapshot. Returns a hashtable: Code (int) and Reasons (string[]).
+    # The order is that of MailBridge.exe --health-check (src\MailBridge.Cli\Program.cs, HealthCheck):
+    # "stopped" is decided before "stale", then sign-in required, then attention. Two things only this
+    # script can know are added: a stale snapshot of a user who is not signed in is "not running" (3), and
+    # the owner of the snapshot file.
+    # $SignedIn, $SessionAvailable and $OwnerVerified are $true, $false or $null (not known).
+    param(
+        [string]$State,
+        [bool]$Stale,
+        $SignedIn,
+        $SessionAvailable,
+        [bool]$AuthRequired,
+        [long]$Errors,
+        [long]$Conflicts,
+        [long]$Failed,
+        $OwnerVerified,
+        [bool]$RequireCutoverReady,
+        [string]$CutoverReadiness
+    )
+    $reasons = @()
+    if ([string]$State -ieq 'stopped') {
+        $reasons += 'agent state is stopped'
+        return @{ Code = 3; Reasons = $reasons }
+    }
+    if ($Stale) {
+        # Everything else in a stale snapshot is out of date, so only staleness is judged.
+        if ($null -ne $SignedIn -and -not [bool]$SignedIn) {
+            $reasons += 'the user is not signed in'
+            return @{ Code = 3; Reasons = $reasons }
+        }
+        return @{ Code = 6; Reasons = $reasons }
+    }
+    $codes = @(0)
+    if ($AuthRequired) { $codes += 5; $reasons += 'Microsoft 365 sign-in required' }
+    if ([string]$State -ieq 'error') { $codes += 4; $reasons += 'agent state is error' }
+    if ([string]$State -ieq 'attention') { $codes += 4; $reasons += 'agent state is attention (sign-in, conflicts or operations waiting for a decision)' }
+    if ($Errors -gt 0) { $codes += 4; $reasons += ('{0} error(s)' -f $Errors) }
+    if ($Conflicts -gt 0) { $codes += 4; $reasons += ('{0} conflict(s)' -f $Conflicts) }
+    if ($Failed -gt 0) { $codes += 4; $reasons += ('{0} failed item(s)' -f $Failed) }
+    if ($null -ne $OwnerVerified -and -not [bool]$OwnerVerified) { $codes += 4; $reasons += 'snapshot file is not owned by the user it describes' }
+    if ($null -ne $SessionAvailable -and -not [bool]$SessionAvailable) { $codes += 3; $reasons += 'no interactive session available to the agent' }
+    if ($RequireCutoverReady -and ([string]$CutoverReadiness -ine 'ready')) {
+        $codes += 7
+        $reasons += ("cut-over readiness is '{0}'" -f [string]$CutoverReadiness)
+    }
+    return @{ Code = (Get-WorstCode -Codes ([int[]]$codes)); Reasons = $reasons }
+}
+
+#endregion Pure logic
 
 function Get-Field {
     # Safe property access under strict mode.
     param($Object, [string]$Name, $Default = $null)
     if ($null -eq $Object) { return $Default }
     $property = $Object.PSObject.Properties[$Name]
-    if ($null -eq $property -or $null -eq $property.Value) { return $Default }
-    return $property.Value
+    if ($null -eq $property) { return $Default }
+    $value = $property.Value
+    if ($null -eq $value) { return $Default }
+    return $value
 }
 
 function ConvertTo-Count {
+    # A whole number from a JSON value (Windows PowerShell 5.1 yields Int32, Int64 or Decimal depending on the value).
     param($Value)
-    $number = [long]0
-    if ($null -ne $Value -and [long]::TryParse(([string]$Value), [ref]$number)) { return $number }
-    return [long]0
+    if ($null -eq $Value) { return [long]0 }
+    try { return [long]::Parse(([string]$Value), [System.Globalization.CultureInfo]::InvariantCulture) }
+    catch { return [long]0 }
 }
 
 function ConvertTo-UtcTime {
     # Windows PowerShell 5.1 leaves ISO-8601 strings as strings; PowerShell 7 converts them to DateTime.
+    # Returns a UTC DateTime, or $null when the value is not a time.
     param($Value)
     if ($null -eq $Value) { return $null }
-    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
-    if ($Value -is [System.DateTimeOffset]) { return $Value.UtcDateTime }
-    $parsed = [System.DateTimeOffset]::MinValue
-    $styles = [System.Globalization.DateTimeStyles]'AssumeUniversal'
-    if ([System.DateTimeOffset]::TryParse(([string]$Value), [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsed)) {
+    if ($Value -is [datetime]) { return ([datetime]$Value).ToUniversalTime() }
+    if ($Value -is [System.DateTimeOffset]) { return ([System.DateTimeOffset]$Value).UtcDateTime }
+    try {
+        $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal
+        $parsed = [System.DateTimeOffset]::Parse(([string]$Value), [System.Globalization.CultureInfo]::InvariantCulture, $styles)
         return $parsed.UtcDateTime
     }
-    return $null
+    catch { return $null }
 }
 
 function Format-UtcTime {
     param($Value)
     if ($null -eq $Value) { return $null }
-    return ([datetime]$Value).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    return ([datetime]$Value).ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Get-SignedInUser {
     # DOMAIN\user of every interactive session, taken from the owners of explorer.exe.
-    # Returns $null when this cannot be determined (then stale snapshots are reported as stale, code 6).
+    # Returns @{ Known = $false } when this cannot be determined (stale snapshots are then reported as stale, code 6).
+    $names = @()
     try {
-        $users = New-Object System.Collections.Generic.List[string]
         foreach ($process in @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'explorer.exe'")) {
             $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwner
-            if ($null -ne $owner -and $owner.ReturnValue -eq 0) {
-                $users.Add(('{0}\{1}' -f $owner.Domain, $owner.User))
+            if ($null -ne $owner -and [int]$owner.ReturnValue -eq 0) {
+                $names += ('{0}\{1}' -f [string]$owner.Domain, [string]$owner.User)
             }
         }
-        return , $users.ToArray()
     }
     catch {
-        return $null
+        return @{ Known = $false; Names = @() }
     }
+    return @{ Known = $true; Names = $names }
 }
 
 function Test-SnapshotOwner {
@@ -177,11 +270,11 @@ function Test-SnapshotOwner {
     param([string]$Path, [string]$User)
     try {
         $sidType = [System.Security.Principal.SecurityIdentifier]
-        $ownerSid = (Get-Acl -LiteralPath $Path).GetOwner($sidType)
-        if ($ownerSid.Value -eq 'S-1-5-18' -or $ownerSid.Value -eq 'S-1-5-32-544') { return $true }
+        $ownerSid = [string](Get-Acl -LiteralPath $Path).GetOwner($sidType).Value
+        if ($ownerSid -eq 'S-1-5-18' -or $ownerSid -eq 'S-1-5-32-544') { return $true }
         if ([string]::IsNullOrWhiteSpace($User)) { return $null }
-        $userSid = (New-Object System.Security.Principal.NTAccount($User)).Translate($sidType)
-        return ($ownerSid.Value -eq $userSid.Value)
+        $userSid = [string](New-Object System.Security.Principal.NTAccount($User)).Translate($sidType).Value
+        return ($ownerSid -eq $userSid)
     }
     catch {
         return $null
@@ -190,13 +283,14 @@ function Test-SnapshotOwner {
 
 function Get-SnapshotReport {
     # Reads and classifies one snapshot file. Always returns an ordered dictionary with an exitCode.
-    param([System.IO.FileInfo]$File, [datetime]$NowUtc, $SignedInUsers)
+    # $SignedInUsers: array of DOMAIN\user, or $null when the signed-in users are not known.
+    param([System.IO.FileInfo]$File, [datetime]$NowUtc, $SignedInUsers, [int]$StaleAfterMinutes, [bool]$CutoverGate)
 
     $report = [ordered]@{
-        file                = $File.Name
+        file                = [string]$File.Name
         user                = $null
         exitCode            = 1
-        status              = $script:StatusNames[1]
+        status              = [string]$script:StatusNames[1]
         reasons             = @()
         signedIn            = $null
         heartbeat           = $null
@@ -218,146 +312,121 @@ function Get-SnapshotReport {
         version             = $null
         ownerVerified       = $null
     }
-    $reasons = New-Object System.Collections.Generic.List[string]
+    $reasons = @()
 
     # ---- read
     $snapshot = $null
     try {
-        if (($File.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'the file is a link (reparse point)' }
-        if ($File.Length -gt $script:MaxSnapshotBytes) { throw "the file is larger than $($script:MaxSnapshotBytes) bytes" }
+        if (([int]$File.Attributes -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'the file is a link (reparse point)' }
+        if ([long]$File.Length -gt [long]$script:MaxSnapshotBytes) { throw "the file is larger than $($script:MaxSnapshotBytes) bytes" }
         $text = [System.IO.File]::ReadAllText($File.FullName, [System.Text.Encoding]::UTF8)
         $snapshot = $text | ConvertFrom-Json
         if ($null -eq $snapshot -or $snapshot -is [array] -or $snapshot -is [string] -or $snapshot -is [ValueType]) { throw 'the content is not a JSON object' }
     }
     catch {
-        $reasons.Add("unreadable snapshot: $($_.Exception.Message)")
-        $report.reasons = $reasons.ToArray()
+        $reasons += ('unreadable snapshot: {0}' -f [string]$_.Exception.Message)
+        $report.reasons = $reasons
         return $report
     }
 
     # ---- copy the informative fields
     $user = [string](Get-Field $snapshot 'user' '')
+    $state = [string](Get-Field $snapshot 'state' '')
     $report.user = $user
-    $report.state = Get-Field $snapshot 'state'
-    $report.sessionAvailable = Get-Field $snapshot 'sessionAvailable'
-    $report.authRequired = [bool](Get-Field $snapshot 'authRequired' $false)
-    $report.activeAccounts = Get-Field $snapshot 'activeAccounts'
-    $report.activeMappings = Get-Field $snapshot 'activeMappings'
+    $report.state = $state
+    $sessionAvailable = Get-Field $snapshot 'sessionAvailable'
+    if ($null -ne $sessionAvailable) { $sessionAvailable = [bool]$sessionAvailable }
+    $report.sessionAvailable = $sessionAvailable
+    $authRequired = [bool](Get-Field $snapshot 'authRequired' $false)
+    $report.authRequired = $authRequired
+    $report.activeAccounts = ConvertTo-Count (Get-Field $snapshot 'activeAccounts')
+    $report.activeMappings = ConvertTo-Count (Get-Field $snapshot 'activeMappings')
     $progress = Get-Field $snapshot 'progress'
+    $failed = ConvertTo-Count (Get-Field $progress 'failed')
     $report.progress = [ordered]@{
         inScope = ConvertTo-Count (Get-Field $progress 'inScope')
         done    = ConvertTo-Count (Get-Field $progress 'done')
         pending = ConvertTo-Count (Get-Field $progress 'pending')
-        failed  = ConvertTo-Count (Get-Field $progress 'failed')
+        failed  = $failed
     }
     $report.bytesCopied = ConvertTo-Count (Get-Field $snapshot 'bytesCopied')
     $report.queueDepth = ConvertTo-Count (Get-Field $snapshot 'queueDepth')
     $report.pendingMoves = ConvertTo-Count (Get-Field $snapshot 'pendingMoves')
-    $report.conflicts = ConvertTo-Count (Get-Field $snapshot 'conflicts')
-    $report.errors = ConvertTo-Count (Get-Field $snapshot 'errors')
+    $conflicts = ConvertTo-Count (Get-Field $snapshot 'conflicts')
+    $errors = ConvertTo-Count (Get-Field $snapshot 'errors')
+    $report.conflicts = $conflicts
+    $report.errors = $errors
     $report.lastSuccessfulCheck = Format-UtcTime (ConvertTo-UtcTime (Get-Field $snapshot 'lastSuccessfulCheck'))
-    $report.cutoverReadiness = Get-Field $snapshot 'cutoverReadiness'
-    $report.version = Get-Field $snapshot 'version'
+    $cutoverReadiness = [string](Get-Field $snapshot 'cutoverReadiness' '')
+    $report.cutoverReadiness = $cutoverReadiness
+    $report.version = [string](Get-Field $snapshot 'version' '')
 
-    if ($null -ne $SignedInUsers -and $user) {
-        $report.signedIn = (@($SignedInUsers) -contains $user)
+    $signedIn = $null
+    if ($null -ne $SignedInUsers -and $user.Length -gt 0) {
+        $signedIn = $false
+        foreach ($name in $SignedInUsers) {
+            if ([string]$name -ieq $user) { $signedIn = $true }
+        }
     }
-    $report.ownerVerified = Test-SnapshotOwner -Path $File.FullName -User $user
+    $report.signedIn = $signedIn
+    $ownerVerified = Test-SnapshotOwner -Path $File.FullName -User $user
+    $report.ownerVerified = $ownerVerified
 
     # ---- heartbeat
     $heartbeat = ConvertTo-UtcTime (Get-Field $snapshot 'heartbeat')
     $isStale = $true
     if ($null -eq $heartbeat) {
-        $reasons.Add('no valid heartbeat in the snapshot')
+        $reasons += 'no valid heartbeat in the snapshot'
     }
     else {
-        $age = ($NowUtc - $heartbeat).TotalMinutes
+        $age = [double]($NowUtc - [datetime]$heartbeat).TotalMinutes
         $report.heartbeat = Format-UtcTime $heartbeat
         $report.ageMinutes = [math]::Round($age, 1)
-        $isStale = ($age -gt $StaleMinutes)
-        if ($isStale) { $reasons.Add(('heartbeat is {0:N0} minute(s) old (limit {1})' -f $age, $StaleMinutes)) }
-        elseif ($age -lt -5) { $reasons.Add('heartbeat is in the future: check the clock on this computer') }
+        $isStale = ($age -gt [double]$StaleAfterMinutes)
+        if ($isStale) { $reasons += ('heartbeat is {0} minute(s) old (limit {1})' -f [long][math]::Floor($age), $StaleAfterMinutes) }
+        elseif ($age -lt -5.0) { $reasons += 'heartbeat is in the future: check the clock on this computer' }
     }
     $report.stale = $isStale
 
     # ---- classify
-    $codes = New-Object System.Collections.Generic.List[int]
-    if ($isStale) {
-        # Everything else in a stale snapshot is out of date, so only staleness is judged.
-        if ($report.signedIn -eq $false) {
-            $codes.Add(3)
-            $reasons.Add('the user is not signed in')
-        }
-        else {
-            $codes.Add(6)
-        }
-    }
-    else {
-        $codes.Add(0)
-        $state = [string]$report.state
-        if ($report.sessionAvailable -eq $false) { $codes.Add(3); $reasons.Add('no interactive session available to the agent') }
-        if ($state -ieq 'stopped') { $codes.Add(3); $reasons.Add('agent state is stopped') }
-        if ($report.authRequired) { $codes.Add(5); $reasons.Add('Microsoft 365 sign-in required') }
-        if ($state -ieq 'error') { $codes.Add(4); $reasons.Add('agent state is error') }
-        if ($report.errors -gt 0) { $codes.Add(4); $reasons.Add("$($report.errors) error(s)") }
-        if ($report.conflicts -gt 0) { $codes.Add(4); $reasons.Add("$($report.conflicts) conflict(s)") }
-        if ($report.progress.failed -gt 0) { $codes.Add(4); $reasons.Add("$($report.progress.failed) failed item(s)") }
-        if ($report.ownerVerified -eq $false) { $codes.Add(4); $reasons.Add('snapshot file is not owned by the user it describes') }
-        if ($RequireCutoverReady -and ([string]$report.cutoverReadiness -ine 'ready')) {
-            $codes.Add(7)
-            $reasons.Add("cut-over readiness is '$($report.cutoverReadiness)'")
-        }
-    }
-
-    $code = Get-WorstCode -Codes $codes.ToArray()
+    $verdict = Get-SnapshotExitCode -State $state -Stale $isStale -SignedIn $signedIn -SessionAvailable $sessionAvailable -AuthRequired $authRequired `
+        -Errors $errors -Conflicts $conflicts -Failed $failed -OwnerVerified $ownerVerified -RequireCutoverReady $CutoverGate -CutoverReadiness $cutoverReadiness
+    foreach ($reason in $verdict.Reasons) { $reasons += [string]$reason }
+    $code = [int]$verdict.Code
     $report.exitCode = $code
-    $report.status = $script:StatusNames[$code]
-    $report.reasons = $reasons.ToArray()
+    $report.status = [string]$script:StatusNames[$code]
+    $report.reasons = $reasons
     return $report
 }
 
-function Get-InstallFolder {
-    $default = Join-Path $env:ProgramFiles 'SnelsonServer\MailBridge'
+function Get-RegistryText {
+    # One string value below HKLM\SOFTWARE\SnelsonServer\MailBridge (64-bit view), or '' when absent or unreadable.
+    param([string]$Name)
     try {
         $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
         try {
             $key = $base.OpenSubKey('SOFTWARE\SnelsonServer\MailBridge')
-            if ($null -ne $key) {
-                try {
-                    $value = [string]$key.GetValue('InstallFolder')
-                    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
-                }
-                finally { $key.Close() }
-            }
+            if ($null -eq $key) { return '' }
+            try { return [string]$key.GetValue($Name) }
+            finally { $key.Close() }
         }
         finally { $base.Close() }
     }
     catch {
-        return $default
+        return ''
     }
-    return $default
+}
+
+function Get-InstallFolder {
+    $value = Get-RegistryText -Name 'InstallFolder'
+    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+    return (Join-Path ([string]$env:ProgramFiles) 'SnelsonServer\MailBridge')
 }
 
 function Get-DefaultHealthDirectory {
-    $default = Join-Path $env:ProgramData 'SnelsonServer\MailBridge\Health'
-    try {
-        $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-        try {
-            $key = $base.OpenSubKey('SOFTWARE\SnelsonServer\MailBridge')
-            if ($null -ne $key) {
-                try {
-                    $value = [string]$key.GetValue('HealthDirectory')
-                    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
-                }
-                finally { $key.Close() }
-            }
-        }
-        finally { $base.Close() }
-    }
-    catch {
-        return $default
-    }
-    return $default
+    $value = Get-RegistryText -Name 'HealthDirectory'
+    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value }
+    return (Join-Path ([string]$env:ProgramData) 'SnelsonServer\MailBridge\Health')
 }
 
 function Invoke-HealthCli {
@@ -368,7 +437,7 @@ function Invoke-HealthCli {
     $ErrorActionPreference = 'Continue'
     try {
         $lines = & $CliPath '--health-check' '--json' 2>$null
-        $result.exitCode = $LASTEXITCODE
+        $result.exitCode = [int]$LASTEXITCODE
         $text = (@($lines) -join "`n").Trim()
         if ($text) {
             try { $result.output = $text | ConvertFrom-Json }
@@ -377,57 +446,84 @@ function Invoke-HealthCli {
     }
     catch {
         $result.exitCode = 1
-        $result.note = "the CLI could not be run: $($_.Exception.Message)"
+        $result.note = ('the CLI could not be run: {0}' -f [string]$_.Exception.Message)
     }
     return $result
 }
 
 # =============================================================================================== main
+# Invalid arguments are answered with exit code 2, as documented.
+if ($args.Count -gt 0) {
+    Write-Output ('MailBridge health: INVALID_ARGUMENTS (exit 2) | unknown argument(s): {0}' -f (@($args | ForEach-Object { [string]$_ }) -join ' '))
+    exit 2
+}
+$staleAfter = ConvertTo-StaleMinutes -Text $StaleMinutes
+if ($null -eq $staleAfter) {
+    Write-Output 'MailBridge health: INVALID_ARGUMENTS (exit 2) | -StaleMinutes must be a whole number from 1 to 10080'
+    exit 2
+}
 if ($SummaryOnly -and $JsonOnly) {
-    Write-Output 'MailBridge health: ERROR (exit 2) | -SummaryOnly and -JsonOnly cannot be combined'
+    Write-Output 'MailBridge health: INVALID_ARGUMENTS (exit 2) | -SummaryOnly and -JsonOnly cannot be combined'
     exit 2
 }
 
 try {
     $nowUtc = [DateTime]::UtcNow
-    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-    $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
-    $isElevated = $identity.IsSystem -or $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    # Who runs this, and with what rights. When Windows does not say, the script works as a standard user.
+    $runAs = [string][Environment]::UserName
+    $isElevated = $false
+    try {
+        $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+        $runAs = [string]$identity.Name
+        $isElevated = ([bool]$identity.IsSystem) -or ([bool]$principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator))
+    }
+    catch {
+        $isElevated = $false
+    }
 
     if (-not $HealthDirectory) { $HealthDirectory = Get-DefaultHealthDirectory }
     $mode = 'currentUser'
     if ($isElevated) { $mode = 'allUsers' }
 
-    $reports = New-Object System.Collections.Generic.List[object]
-    $notes = New-Object System.Collections.Generic.List[string]
+    $reports = @()
+    $notes = @()
     $cli = $null
     $installFolder = Get-InstallFolder
-    $installed = Test-Path -LiteralPath (Join-Path $installFolder 'MailBridge.exe') -PathType Leaf
-    if (-not $installed) { $notes.Add('MailBridge does not appear to be installed on this computer') }
+    $installed = [bool](Test-Path -LiteralPath (Join-Path $installFolder 'MailBridge.exe') -PathType Leaf)
+    if (-not $installed) { $notes += 'MailBridge does not appear to be installed on this computer' }
 
     if ($mode -eq 'allUsers') {
-        $signedInUsers = Get-SignedInUser
-        if ($null -eq $signedInUsers) { $notes.Add('signed-in users could not be determined; stale snapshots are reported as stale') }
+        $signedInLookup = Get-SignedInUser
+        $signedInUsers = $null
+        if ([bool]$signedInLookup.Known) { $signedInUsers = @($signedInLookup.Names) }
+        else { $notes += 'signed-in users could not be determined; stale snapshots are reported as stale' }
         if (Test-Path -LiteralPath $HealthDirectory -PathType Container) {
             foreach ($file in @(Get-ChildItem -LiteralPath $HealthDirectory -Filter '*.json' -File -Force | Sort-Object -Property Name)) {
-                $reports.Add((Get-SnapshotReport -File $file -NowUtc $nowUtc -SignedInUsers $signedInUsers))
+                $one = Get-SnapshotReport -File $file -NowUtc $nowUtc -SignedInUsers $signedInUsers -StaleAfterMinutes $staleAfter -CutoverGate ([bool]$RequireCutoverReady)
+                $reports += , $one
             }
         }
         else {
-            $notes.Add("health directory not found: $HealthDirectory")
+            $notes += ('health directory not found: {0}' -f $HealthDirectory)
         }
     }
     else {
         # Standard user: the directory cannot be listed (by design); open the user's own snapshot by name.
-        $ownName = '{0}_{1}.json' -f $env:USERDOMAIN, $env:USERNAME
+        # The name is built exactly as the agent builds it (ConvertTo-UserKey above, AppPaths.UserKey in the agent).
+        $domain = [string][Environment]::UserDomainName
+        $userName = [string][Environment]::UserName
+        $ownName = (ConvertTo-UserKey -Domain $domain -User $userName) + '.json'
         $ownPath = Join-Path $HealthDirectory $ownName
         $ownFile = $null
         try { $ownFile = Get-Item -LiteralPath $ownPath -Force -ErrorAction Stop } catch { $ownFile = $null }
         if ($null -ne $ownFile) {
-            $reports.Add((Get-SnapshotReport -File $ownFile -NowUtc $nowUtc -SignedInUsers @(('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME))))
+            $self = @(('{0}\{1}' -f $domain, $userName))
+            $one = Get-SnapshotReport -File $ownFile -NowUtc $nowUtc -SignedInUsers $self -StaleAfterMinutes $staleAfter -CutoverGate ([bool]$RequireCutoverReady)
+            $reports += , $one
         }
         else {
-            $notes.Add("no snapshot for the current user ($ownName)")
+            $notes += ('no snapshot for the current user ({0})' -f $ownName)
         }
         if (-not $NoCli -and $installed) {
             $cli = Invoke-HealthCli -CliPath (Join-Path $installFolder 'MailBridge.exe')
@@ -435,61 +531,66 @@ try {
     }
 
     # ---- overall result: worst state wins
-    $considered = @($reports)
+    $considered = $reports
     if ($IgnoreSignedOutUsers) {
-        $active = @($reports | Where-Object { -not ($_.exitCode -eq 3 -and $_.stale -eq $true -and $_.signedIn -eq $false) })
+        $active = @($reports | Where-Object { -not ([int]$_.exitCode -eq 3 -and $_.stale -eq $true -and $_.signedIn -eq $false) })
         if ($active.Count -gt 0) { $considered = $active }
     }
-    $codes = New-Object System.Collections.Generic.List[int]
-    foreach ($report in $considered) { $codes.Add([int]$report.exitCode) }
-    if ($null -ne $cli -and $null -ne $cli.exitCode) { $codes.Add([int]$cli.exitCode) }
+    $codes = @()
+    foreach ($report in $considered) { $codes += [int]$report.exitCode }
+    if ($null -ne $cli -and $null -ne $cli.exitCode) { $codes += [int]$cli.exitCode }
     if ($codes.Count -eq 0) {
-        $codes.Add(3)
-        $notes.Add('no health snapshots: MailBridge has not run for any user, or no agent is running')
+        $codes += 3
+        $notes += 'no health snapshots: MailBridge has not run for any user, or no agent is running'
     }
-    $overall = Get-WorstCode -Codes $codes.ToArray()
+    $overall = [int](Get-WorstCode -Codes ([int[]]$codes))
 
     $counts = [ordered]@{
-        snapshots      = $reports.Count
-        healthy        = @($reports | Where-Object { $_.exitCode -eq 0 }).Count
-        attention      = @($reports | Where-Object { $_.exitCode -eq 4 }).Count
-        signInRequired = @($reports | Where-Object { $_.exitCode -eq 5 }).Count
-        stale          = @($reports | Where-Object { $_.exitCode -eq 6 }).Count
-        notRunning     = @($reports | Where-Object { $_.exitCode -eq 3 }).Count
-        notReady       = @($reports | Where-Object { $_.exitCode -eq 7 }).Count
-        unreadable     = @($reports | Where-Object { $_.exitCode -eq 1 }).Count
+        snapshots      = [int]$reports.Count
+        healthy        = [int]@($reports | Where-Object { [int]$_.exitCode -eq 0 }).Count
+        attention      = [int]@($reports | Where-Object { [int]$_.exitCode -eq 4 }).Count
+        signInRequired = [int]@($reports | Where-Object { [int]$_.exitCode -eq 5 }).Count
+        stale          = [int]@($reports | Where-Object { [int]$_.exitCode -eq 6 }).Count
+        notRunning     = [int]@($reports | Where-Object { [int]$_.exitCode -eq 3 }).Count
+        notReady       = [int]@($reports | Where-Object { [int]$_.exitCode -eq 7 }).Count
+        unreadable     = [int]@($reports | Where-Object { [int]$_.exitCode -eq 1 }).Count
     }
 
     # ---- one-line summary
     $detail = ''
-    $worstReport = @($considered | Where-Object { $_.exitCode -eq $overall -and $overall -ne 0 } | Select-Object -First 1)
-    if ($worstReport.Count -gt 0) {
-        $who = $worstReport[0].user
-        if (-not $who) { $who = $worstReport[0].file }
-        $detail = ' | {0}: {1}' -f $who, (@($worstReport[0].reasons) -join '; ')
+    $worstReport = $null
+    if ($overall -ne 0) {
+        foreach ($report in $considered) {
+            if ($null -eq $worstReport -and [int]$report.exitCode -eq $overall) { $worstReport = $report }
+        }
+    }
+    if ($null -ne $worstReport) {
+        $who = [string]$worstReport.user
+        if (-not $who) { $who = [string]$worstReport.file }
+        $detail = ' | {0}: {1}' -f $who, (@($worstReport.reasons) -join '; ')
     }
     elseif ($overall -ne 0 -and $notes.Count -gt 0) {
-        $detail = ' | ' + $notes[$notes.Count - 1]
+        $detail = ' | ' + [string]$notes[$notes.Count - 1]
     }
     $summary = 'MailBridge health: {0} (exit {1}) | users={2} healthy={3} attention={4} signInRequired={5} stale={6} notRunning={7} unreadable={8}{9}' -f `
-        $script:StatusNames[$overall], $overall, $counts.snapshots, $counts.healthy, $counts.attention, $counts.signInRequired,
+        [string]$script:StatusNames[$overall], $overall, $counts.snapshots, $counts.healthy, $counts.attention, $counts.signInRequired,
         $counts.stale, $counts.notRunning, $counts.unreadable, $detail
 
     $document = [ordered]@{
         schema                = 1
         generatedUtc          = Format-UtcTime $nowUtc
-        computer              = $env:COMPUTERNAME
+        computer              = [string]$env:COMPUTERNAME
         mode                  = $mode
-        runAs                 = $identity.Name
+        runAs                 = $runAs
         installed             = $installed
-        healthDirectory       = $HealthDirectory
-        staleThresholdMinutes = $StaleMinutes
+        healthDirectory       = [string]$HealthDirectory
+        staleThresholdMinutes = [int]$staleAfter
         exitCode              = $overall
-        status                = $script:StatusNames[$overall]
+        status                = [string]$script:StatusNames[$overall]
         summary               = $summary
         counts                = $counts
-        notes                 = $notes.ToArray()
-        users                 = $reports.ToArray()
+        notes                 = $notes
+        users                 = $reports
         cli                   = $cli
     }
 
@@ -501,6 +602,16 @@ try {
     exit $overall
 }
 catch {
-    Write-Output "MailBridge health: ERROR (exit 1) | the health script failed: $($_.Exception.Message)"
+    # Where it failed (never what it was reading), so that a failure in the field can be diagnosed.
+    # The summary stays the LAST line of the output.
+    $line = 0
+    try { $line = [int]$_.InvocationInfo.ScriptLineNumber } catch { $line = 0 }
+    try {
+        foreach ($frame in ([string]$_.ScriptStackTrace -split "`r?`n")) {
+            if ($frame) { Write-Output ('MailBridge health: trace: {0}' -f $frame) }
+        }
+    }
+    catch { $line = $line }
+    Write-Output ('MailBridge health: ERROR (exit 1) | the health script failed at line {0}: {1}' -f $line, [string]$_.Exception.Message)
     exit 1
 }
