@@ -47,6 +47,9 @@
 
     Logs: %ProgramData%\SnelsonServer\MailBridge\Logs\Uninstall-MailBridge-<UTC timestamp>.log and ...-msi.log.
 
+    NOTE: written on a Linux host and tested there with deploy\tests\Test-DeployLogic.ps1; its author has
+    not run it on Windows. See installer\README.md ("Not yet validated on Windows").
+
 .PARAMETER RemoveUserData
     Also delete %LocalAppData%\SnelsonServer\MailBridge for every user profile on this computer.
     Requires -ConfirmRemoveUserData.

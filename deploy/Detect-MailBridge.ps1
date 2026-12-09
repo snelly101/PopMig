@@ -16,6 +16,9 @@
     When more than one MailBridge product is registered (which the installer prevents) the newest version
     is reported.
 
+    NOTE: written on a Linux host and tested there with deploy\tests\Test-DeployLogic.ps1; its author has
+    not run it on Windows. See installer\README.md ("Not yet validated on Windows").
+
 .PARAMETER MinimumVersion
     Lowest acceptable version (for example 0.2.0). When omitted, any installed version is accepted.
     Windows Installer compares major.minor.build only, and so does this script.

@@ -35,6 +35,9 @@
     Logs: %ProgramData%\SnelsonServer\MailBridge\Logs\Install-MailBridge-<UTC timestamp>.log (script log)
           and ...-msi.log (verbose Windows Installer log).
 
+    NOTE: written on a Linux host and tested there with deploy\tests\Test-DeployLogic.ps1; its author has
+    not run it on Windows. See installer\README.md ("Not yet validated on Windows").
+
 .PARAMETER InstallerPath
     Location of the MSI: a local path, a UNC path (\\server\share\file.msi) or an https:// URL.
     Plain http:// is refused. Required.

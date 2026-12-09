@@ -38,6 +38,9 @@
     Staging, SHA-256 verification, logging and exit codes are the same as Install-MailBridge.ps1.
     Logs: %ProgramData%\SnelsonServer\MailBridge\Logs\Upgrade-MailBridge-<UTC timestamp>.log and ...-msi.log.
 
+    NOTE: written on a Linux host and tested there with deploy\tests\Test-DeployLogic.ps1; its author has
+    not run it on Windows. See installer\README.md ("Not yet validated on Windows").
+
 .PARAMETER InstallerPath
     Location of the MSI: a local path, a UNC path or an https:// URL. Plain http:// is refused. Required.
 

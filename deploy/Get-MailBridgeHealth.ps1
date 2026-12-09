@@ -43,6 +43,9 @@
     Use -SummaryOnly or -JsonOnly to get just one of them. If the script itself fails, the lines before the
     summary say where (line number and call stack, never data).
 
+    NOTE: written on a Linux host and tested there with deploy\tests\Test-DeployLogic.ps1; its author has
+    not run it on Windows. See installer\README.md ("Not yet validated on Windows").
+
 .PARAMETER StaleMinutes
     Age after which a heartbeat is stale, 1 to 10080. Default 10 (the product definition).
 
