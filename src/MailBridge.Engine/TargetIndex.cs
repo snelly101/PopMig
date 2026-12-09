@@ -59,7 +59,8 @@ public sealed class TargetIndex(EngineContext ctx)
             });
         }
         if (state.UidNext > 0 && state.UidNext - 1 > max) max = state.UidNext - 1;
-        Db.Exec("UPDATE target_folder SET indexed_through=?, indexed_at=? WHERE id=?", max, Store.Now, rowId);
+        // Written only when the index moved on: a folder that is merely looked at again costs no disk write.
+        if (max != through || row == null) Db.Exec("UPDATE target_folder SET indexed_through=?, indexed_at=? WHERE id=?", max, Store.Now, rowId);
         if (reset) RebindAfterReset(mailboxId, path, rowId, state.UidValidity);
         return new IndexedFolder(rowId, path, state.UidValidity, (uint)(max + 1));
     }
@@ -115,6 +116,14 @@ public sealed class TargetIndex(EngineContext ctx)
 
     public void Put(long folderRowId, uint uid, string headerFp, string? messageId, long size, DateTimeOffset? internalDate) =>
         Db.Exec("INSERT OR REPLACE INTO target_index(folder_id,uid,header_fp,message_id,size,internal_date) VALUES(?,?,?,?,?,?)", folderRowId, (long)uid, headerFp, messageId, size, internalDate);
+
+    /// <summary>
+    /// Record that the folder is indexed through <paramref name="uid"/>, the message MailBridge just appended
+    /// and put in the index itself. Only when nothing lies in between: the folder must have been indexed through
+    /// the UID before it, otherwise mail delivered by someone else in the gap would never be read into the index.
+    /// </summary>
+    public void Advance(long folderRowId, uint uid) =>
+        Db.Exec("UPDATE target_folder SET indexed_through=?, indexed_at=? WHERE id=? AND indexed_through=?", (long)uid, Store.Now, folderRowId, (long)uid - 1);
 
     public void Remove(long folderRowId, uint uid) => Db.Exec("DELETE FROM target_index WHERE folder_id=? AND uid=?", folderRowId, (long)uid);
 }

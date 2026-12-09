@@ -255,6 +255,8 @@ public static class Migrations
             SELECT f.account_id FROM tracked_item i JOIN source_folder f ON f.id = i.folder_id WHERE i.id = operation.tracked_item_id);
         CREATE INDEX ix_operation_item ON operation(tracked_item_id, kind, id);
         CREATE INDEX ix_operation_set ON operation(set_id, kind, state);
-        CREATE INDEX ix_operation_turn ON operation(mailbox_id, state, lane, account_id, mapping_priority, priority);
+        -- The order in which ready work is taken, per mailbox, lane and source account: highest mapping priority,
+        -- then newest mail. Reading in index order keeps picking the next operation cheap however long the queue is.
+        CREATE INDEX ix_operation_turn ON operation(mailbox_id, state, lane, account_id, mapping_priority DESC, priority);
         """;
 }

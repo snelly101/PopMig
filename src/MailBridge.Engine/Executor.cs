@@ -126,6 +126,18 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
     private List<string> AccountsFeeding(string mailboxId) =>
         ctx.Mappings.Where(m => m.TargetMailboxId == mailboxId).Select(m => m.SourceAccountId).Distinct().Order(StringComparer.Ordinal).ToList();
 
+    private static readonly int[] LiveLanes = [(int)Lane.Live, (int)Lane.Move, (int)Lane.Verification];
+    private static readonly int[] HistoricalLanes = [(int)Lane.Historical];
+
+    /// <summary>Order of work inside a group of lanes: lane, then the higher mapping priority, then the newest mail.</summary>
+    private static int ByPriority(OperationRow a, OperationRow b)
+    {
+        var c = ((int)a.Lane).CompareTo((int)b.Lane);
+        if (c == 0) c = b.MappingPriority.CompareTo(a.MappingPriority);
+        if (c == 0) c = a.Priority.CompareTo(b.Priority);
+        return c != 0 ? c : a.Id.CompareTo(b.Id);
+    }
+
     private OperationRow? Pick(string mailboxId)
     {
         var s = ctx.Settings;
@@ -135,11 +147,29 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         var inactive = Store.Sets().Where(x => x.Paused || !x.Enabled).Select(x => (object?)x.Id).ToList();
         var activeSets = inactive.Count == 0 ? "" : $" AND set_id NOT IN ({string.Join(",", inactive.Select(_ => "?"))})";
 
+        // Whatever account the operations belong to, ordered by the database. Used where few rows qualify.
         List<OperationRow> Ready(string where, string order, params object?[] extra) =>
             Db.Query($"SELECT {Store.OpCols} FROM operation WHERE mailbox_id=? AND next_attempt<=?{activeSets} AND {where} ORDER BY {order} LIMIT 40", Store.MapOp,
                 [mailboxId, now, .. inactive, .. extra]);
 
         OperationRow? Take(string where, string order, params object?[] extra) => Ready(where, order, extra).FirstOrDefault(r => _claimed.TryAdd(r.Id, 0));
+
+        // The ready operations of one source account in the given lanes. For every lane and ready state the first
+        // rows are read from the index in the order they are wanted, so the cost of picking the next operation does
+        // not grow with the length of the queue.
+        List<OperationRow> ReadyOf(string account, int[] lanes, string and = "", object? andValue = null, string order = "mapping_priority DESC, priority, id")
+        {
+            var parts = new List<string>();
+            var args = new List<object?>();
+            foreach (var lane in lanes)
+                foreach (var state in new[] { (int)OperationState.Planned, (int)OperationState.Retryable })
+                {
+                    parts.Add($"SELECT * FROM (SELECT {Store.OpCols} FROM operation WHERE mailbox_id=? AND state={state} AND lane={lane} AND account_id=? AND next_attempt<=?{activeSets}{and} ORDER BY {order} LIMIT 40)");
+                    args.Add(mailboxId); args.Add(account); args.Add(now); args.AddRange(inactive);
+                    if (and.Length > 0) args.Add(andValue);
+                }
+            return Db.Query(string.Join(" UNION ALL ", parts), Store.MapOp, [.. args]);
+        }
 
         // 1. Uncertain writes are reconciled before anything else touches the mailbox. Reconciliation only reads
         //    the mailbox, so it also runs while the safety stop is engaged.
@@ -147,38 +177,40 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         if (op != null) return op;
         if (s.SafetyStop) return null;
 
-        const string ready = "state IN (0,4)";
-        const string byPriority = "lane, mapping_priority DESC, priority, id";
-
         // Within a group of lanes: the mapping with the highest priority first; source accounts that share the
         // mailbox take turns, so one account's backlog cannot hold up another's; newest mail first within that.
-        OperationRow? TakeFair(string lanes)
+        OperationRow? TakeFair(int[] lanes)
         {
+            var inLanes = $"state IN (0,4) AND lane IN ({string.Join(",", lanes)})";
+            // Most of the time one of the two groups of lanes is empty: one cheap look saves asking every account.
+            if (Db.Scalar<long?>($"SELECT 1 FROM operation WHERE mailbox_id=? AND {inLanes} LIMIT 1", mailboxId) == null) return null;
             var accounts = AccountsFeeding(mailboxId);
-            var turnKey = mailboxId + "|" + lanes;
+            var turnKey = mailboxId + "|" + lanes[0];
+            var start = _lastAccount.TryGetValue(turnKey, out var last) ? accounts.IndexOf(last) : -1;
             OperationRow? best = null;
-            if (accounts.Count > 1)
+            for (var i = 1; i <= accounts.Count; i++)
             {
-                var start = accounts.IndexOf(_lastAccount.GetValueOrDefault(turnKey, ""));
-                for (var i = 1; i <= accounts.Count; i++)
-                {
-                    var account = accounts[(start + i + accounts.Count) % accounts.Count];
-                    var top = Ready($"{ready} AND {lanes} AND account_id=?", byPriority, account).FirstOrDefault(r => !_claimed.ContainsKey(r.Id));
-                    // Strictly better only: among equals, the account whose turn comes first keeps the operation.
-                    if (top != null && (best == null || top.Lane < best.Lane || (top.Lane == best.Lane && top.MappingPriority > best.MappingPriority))) best = top;
-                }
+                var account = accounts[(start + i + accounts.Count) % accounts.Count];
+                OperationRow? top = null;
+                foreach (var r in ReadyOf(account, lanes))
+                    if (!_claimed.ContainsKey(r.Id) && (top == null || ByPriority(r, top) < 0)) top = r;
+                // Strictly better only: among equals, the account whose turn comes first keeps the operation.
+                if (top != null && (best == null || top.Lane < best.Lane || (top.Lane == best.Lane && top.MappingPriority > best.MappingPriority))) best = top;
             }
-            // A single account, operations whose account has no mapping any more, or another worker took the choice.
-            best ??= Ready($"{ready} AND {lanes}", byPriority).FirstOrDefault(r => !_claimed.ContainsKey(r.Id));
+            // Operations whose account has no mapping into this mailbox any more.
+            best ??= Ready(inLanes, "lane, mapping_priority DESC, priority, id").FirstOrDefault(r => !_claimed.ContainsKey(r.Id));
             if (best == null) return null;
 
             // Ageing: every so often the longest-waiting operation of a lower-priority mapping goes first.
             if (_picks.AddOrUpdate(turnKey, 1, (_, n) => n + 1) % AgeingInterval == 0)
             {
-                var waiting = Take($"{ready} AND {lanes} AND mapping_priority<?", "id", best.MappingPriority);
-                if (waiting != null) return waiting;
+                OperationRow? waiting = null;
+                foreach (var account in accounts)
+                    foreach (var r in ReadyOf(account, lanes, " AND mapping_priority<?", best.MappingPriority, "id"))
+                        if (!_claimed.ContainsKey(r.Id) && (waiting == null || r.Id < waiting.Id)) waiting = r;
+                if (waiting != null && _claimed.TryAdd(waiting.Id, 0)) return waiting;
             }
-            if (!_claimed.TryAdd(best.Id, 0)) return Take($"{ready} AND {lanes}", byPriority);
+            if (!_claimed.TryAdd(best.Id, 0)) return Take(inLanes, "lane, mapping_priority DESC, priority, id");   // another worker took it first
             if (best.AccountId != null) _lastAccount[turnKey] = best.AccountId;
             return best;
         }
@@ -188,14 +220,14 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         // 2. Recent mail and moves first, but after a burst one historical operation always gets its turn.
         if (historicalOk && streak >= s.LiveBurst)
         {
-            op = TakeFair("lane=2");
+            op = TakeFair(HistoricalLanes);
             if (op != null) { _liveStreak[mailboxId] = 0; return op; }
         }
-        op = TakeFair("lane IN (0,1,3)");
+        op = TakeFair(LiveLanes);
         if (op != null) { _liveStreak[mailboxId] = streak + 1; return op; }
         if (historicalOk)
         {
-            op = TakeFair("lane=2");
+            op = TakeFair(HistoricalLanes);
             if (op != null) { _liveStreak[mailboxId] = 0; return op; }
         }
         return null;
@@ -445,7 +477,8 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         if (ctx.SourceBreaker(account.Id).Blocks(ctx.Now)) throw new Deferred("source account unavailable", TimeSpan.FromSeconds(30));
         if (ctx.FreeDiskBytes() < ctx.Settings.MinFreeDiskBytes) throw new IOException("No space left on device for temporary message files.");
         var path = target.TargetPath;
-        Db.Exec("UPDATE operation SET to_path=?, revision=?, mapping_priority=? WHERE id=?", path, set.Revision, target.Mapping.Priority, op.Id);
+        if (op.ToPath != path || op.Revision != set.Revision || op.MappingPriority != target.Mapping.Priority)
+            Db.Exec("UPDATE operation SET to_path=?, revision=?, mapping_priority=? WHERE id=?", path, set.Revision, target.Mapping.Priority, op.Id);
 
         // A folder that is missing and may not be created is found out before the message is read from the source.
         if (!target.Mapping.AutoCreateFolders && await conn.GetFolderAsync(path, ct) == null) { BlockForMissingFolder(op, mailbox, path); return; }
@@ -524,7 +557,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             if (ctx.Settings.SafetyStop) throw SafetyStopDeferral();   // engaged while the message was being read; creating the folder is a write too
             var indexed = await index.SyncAsync(conn, mailbox.Id, path, target.Mapping.AutoCreateFolders, ct);
             if (indexed == null) { BlockForMissingFolder(op, mailbox, path); return; }
-            Store.ResolveIssues("target-folder-missing", FolderIssueScope(mailbox, path));
+            if (op.ErrorClass == ErrorClass.FolderMissing) Store.ResolveIssues("target-folder-missing", FolderIssueScope(mailbox, path));   // it waited for this folder, and here it is
 
             // An engineer who reviewed a possible match and chose 'copy' has decided: upload without matching again.
             var forcedCopy = Db.Scalar<long>("SELECT COUNT(*) FROM conflict WHERE operation_id=? AND kind=? AND resolution='copy'", op.Id, ConflictKind.UncertainMatch) > 0;
@@ -598,23 +631,33 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
                 throw;
             }
 
+            void RecordUploaded()
+            {
+                if (carriesTnef && fetched.OriginalBytes)
+                    Store.RaiseIssue(IssueSeverity.Warning, "fidelity-tnef", "item",
+                        "A message was uploaded unchanged. It contains a winmail.dat attachment (TNEF): Outlook-specific formatting, and anything Outlook packed with it, is inside that attachment and may not be shown by other mail programs.",
+                        "Nothing was lost in the upload. Open the message in Outlook if the formatting or the packed attachments are needed.", item.Id, op.Id);
+                Store.Activity(account.Name, folder.Path, "upload", "done", sw.ElapsedMilliseconds, size, item.Subject, $"→ {mailbox.MailboxAddress}/{path}");
+            }
+
             if (result.Uid is { } newUid && result.UidValidity == indexed.UidValidity)
             {
-                CommitUpload(op, item, set, target.Mapping.Id, mailbox, journal, indexed.RowId, newUid, Ownership.Created, VerificationLevel.ServerReturnedUid, "created", $"server returned APPENDUID {result.UidValidity} {newUid}");
-                Store.EndAttempt(attempt, "ok", null);
+                // Everything the acknowledged upload leaves behind is recorded in one transaction.
+                Db.Tx(() =>
+                {
+                    CommitUpload(op, item, set, target.Mapping.Id, mailbox, journal, indexed.RowId, newUid, Ownership.Created, VerificationLevel.ServerReturnedUid, "created", $"server returned APPENDUID {result.UidValidity} {newUid}");
+                    Store.EndAttempt(attempt, "ok", null);
+                    // The UID is the one that was next when the folder was read: the index is complete up to it.
+                    if (newUid == journal.UidNext) index.Advance(indexed.RowId, newUid);
+                    RecordUploaded();
+                });
             }
             else
             {
                 // No UIDPLUS: the server accepted the message but did not say where. Identify it before claiming it.
                 Store.EndAttempt(attempt, "ok-no-uid", null);
-                await ReconcileUploadAsync(op, item, set, mailbox, conn, journal, appendAcknowledged: true, ct);
+                if (await ReconcileUploadAsync(op, item, set, mailbox, conn, journal, appendAcknowledged: true, ct)) RecordUploaded();
             }
-            if (Store.Operation(op.Id)?.State != OperationState.Verified) return;
-            if (carriesTnef && fetched.OriginalBytes)
-                Store.RaiseIssue(IssueSeverity.Warning, "fidelity-tnef", "item",
-                    "A message was uploaded unchanged. It contains a winmail.dat attachment (TNEF): Outlook-specific formatting, and anything Outlook packed with it, is inside that attachment and may not be shown by other mail programs.",
-                    "Nothing was lost in the upload. Open the message in Outlook if the formatting or the packed attachments are needed.", item.Id, op.Id);
-            Store.Activity(account.Name, folder.Path, "upload", "done", sw.ElapsedMilliseconds, size, item.Subject, $"→ {mailbox.MailboxAddress}/{path}");
         }
     }
 
@@ -664,16 +707,17 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
     /// else. Then the candidate must also have exactly the size and internal date that were sent, and the same
     /// decoded content. A candidate that matches on less is recorded as not owned, and is never moved or deleted.
     /// </summary>
-    private async Task ReconcileUploadAsync(OperationRow op, ItemRow item, ReplicationSet set, TargetMailbox mailbox, IDestinationMailbox conn, WriteJournal j, bool appendAcknowledged, CancellationToken ct)
+    /// <returns>True when the message was found and a destination copy is now recorded for the source occurrence.</returns>
+    private async Task<bool> ReconcileUploadAsync(OperationRow op, ItemRow item, ReplicationSet set, TargetMailbox mailbox, IDestinationMailbox conn, WriteJournal j, bool appendAcknowledged, CancellationToken ct)
     {
         var indexed = await index.SyncAsync(conn, mailbox.Id, j.Path, create: false, ct);
-        if (indexed == null) { Retry("destination folder does not exist; nothing was written"); return; }
+        if (indexed == null) { Retry("destination folder does not exist; nothing was written"); return false; }
         var mappingId = Store.Folder(item.FolderId) is { } f ? ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(f))?.Mapping.Id : null;
 
         if (indexed.UidValidity != j.UidValidity)
         {
             Block("destination identifiers changed during the write", new { j.Path });
-            return;
+            return false;
         }
         var candidates = index.UnclaimedDetails(mailbox.Id, j.Path, indexed.RowId, indexed.UidValidity, j.HeaderFp, j.UidNext);
         var uids = candidates.Select(c => c.Uid).ToList();
@@ -682,7 +726,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         {
             CommitUpload(op, item, set, mappingId, mailbox, j, indexed.RowId, uids[0], Ownership.Created, VerificationLevel.Reconciled, "created",
                 $"the server accepted the APPEND without returning a UID; exactly one new unclaimed message with matching headers was found at UID {uids[0]} (UIDs ≥ {j.UidNext} inspected)");
-            return;
+            return true;
         }
 
         var proven = new List<uint>();
@@ -706,10 +750,10 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         {
             CommitUpload(op, item, set, mappingId, mailbox, j, indexed.RowId, proven[0], Ownership.Created, VerificationLevel.Reconciled, "created",
                 $"outcome of APPEND was not reported; exactly one new unclaimed message with the journalled headers, size, internal date{(j.ContentFp != null ? " and content" : "")} was found at UID {proven[0]} (UIDs ≥ {j.UidNext} inspected)");
-            return;
+            return true;
         }
-        if (proven.Count > 1) { Block($"{proven.Count} new messages match what was sent in every respect; cannot tell which one this upload created", new { j.Path, candidateUids = proven }); return; }
-        if (appendAcknowledged && candidates.Count > 1) { Block($"the server accepted the upload, but {candidates.Count} new messages have its headers and none can be told apart as the one it created", new { j.Path, candidateUids = uids }); return; }
+        if (proven.Count > 1) { Block($"{proven.Count} new messages match what was sent in every respect; cannot tell which one this upload created", new { j.Path, candidateUids = proven }); return false; }
+        if (appendAcknowledged && candidates.Count > 1) { Block($"the server accepted the upload, but {candidates.Count} new messages have its headers and none can be told apart as the one it created", new { j.Path, candidateUids = uids }); return false; }
 
         if (sameMail.Count > 0)
         {
@@ -721,7 +765,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             Store.RaiseIssue(IssueSeverity.Warning, "upload-unconfirmed", "item",
                 $"An upload to '{j.Path}' ended without an answer from the server. A message with the same headers is in the folder, but it cannot be proven that MailBridge put it there, so MailBridge treats it as mail it does not own.",
                 "Nothing needs doing for the mail itself. MailBridge will not move or delete this copy; if the source message is filed elsewhere later, the copy stays where it is.", item.Id, op.Id);
-            return;
+            return true;
         }
 
         // No usable header match. Was anything else added that could be our message in altered form?
@@ -741,6 +785,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
                     : "a new message of similar size and date appeared but its headers do not match", new { j.Path, suspiciousUids = suspicious });
         else
             Retry("destination inspected: the message is not there, so the upload did not happen");
+        return false;
 
         void Retry(string why) => Store.SetOpState(op.Id, OperationState.Retryable, why, nextAttempt: ctx.Now);
         void Block(string why, object detail)
@@ -850,7 +895,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         var current = proof.Value.Current;
         var to = await index.SyncAsync(conn, mailbox.Id, toPath, autoCreate, ct);
         if (to == null) { BlockForMissingFolder(op, mailbox, toPath); return; }
-        Store.ResolveIssues("target-folder-missing", FolderIssueScope(mailbox, toPath));
+        if (op.ErrorClass == ErrorClass.FolderMissing) Store.ResolveIssues("target-folder-missing", FolderIssueScope(mailbox, toPath));
 
         // Size and internal date as the server reports them now: a move keeps both, so they identify the message
         // in its new folder when the server does not return its new UID.
@@ -878,7 +923,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         await ReconcileMoveAsync(op, item, mailbox, conn, journal, moveAcknowledged: true, ct, result.DestUid is { } u && result.DestUidValidity == to.UidValidity ? u : null);
         var done = Store.Operation(op.Id);
         if (done?.State != OperationState.Verified) return;
-        Store.ResolveIssues("move-unsupported", "dst:" + mailbox.Id);
+        if (op.ErrorClass == ErrorClass.MoveUnsupported) Store.ResolveIssues("move-unsupported", "dst:" + mailbox.Id);   // it waited for MOVE, and the server has it now
         Store.Activity(null, journal.FromPath, softDelete ? "soft-delete" : "move", "done", sw.ElapsedMilliseconds, journal.Size, item.Subject, $"{mailbox.MailboxAddress}: '{journal.FromPath}' → '{toPath}'");
     }
 

@@ -101,6 +101,7 @@ public sealed class StatusBuilder(EngineContext ctx)
         }).ToList();
 
         var mappings = new List<MappingProgress>();
+        long declined = 0, afterSnapshot = 0;   // left out on purpose, counted in the same pass over the inventory
         var accName = accounts.ToDictionary(a => a.Id, a => a.Name);
         var mbName = mailboxes.ToDictionary(m => m.Id, m => m.MailboxAddress);
         foreach (var m in Store.Mappings())
@@ -116,10 +117,13 @@ public sealed class StatusBuilder(EngineContext ctx)
                       SUM(CASE WHEN i.state=0 AND i.disposition=0 THEN 1 ELSE 0 END),
                       SUM(CASE WHEN i.state=0 AND i.disposition=0 AND b.id IS NOT NULL THEN 1 ELSE 0 END),
                       SUM(CASE WHEN i.state=0 AND i.disposition<>0 THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN i.state=0 AND i.disposition={(int)Disposition.Declined} THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN i.state=0 AND i.disposition={(int)Disposition.AfterSnapshot} THEN 1 ELSE 0 END),
                       SUM(CASE WHEN i.state=0 AND i.disposition=0 AND b.id IS NOT NULL THEN IFNULL(b.size,i.size) ELSE 0 END)
                     FROM tracked_item i LEFT JOIN binding b ON b.tracked_item_id=i.id WHERE i.set_id=? AND i.folder_id IN ({ids})
-                    """, r => new[] { r.LN(0) ?? 0, r.LN(1) ?? 0, r.LN(2) ?? 0, r.LN(3) ?? 0 }, set.Id)!;
+                    """, r => new[] { r.LN(0) ?? 0, r.LN(1) ?? 0, r.LN(2) ?? 0, r.LN(5) ?? 0, r.LN(3) ?? 0, r.LN(4) ?? 0 }, set.Id)!;
                 inScope += row[0]; done += row[1]; excluded += row[2]; bytes += row[3];
+                declined += row[4]; afterSnapshot += row[5];
                 failed += Db.Scalar<long>($"SELECT COUNT(*) FROM operation o JOIN tracked_item i ON i.id=o.tracked_item_id WHERE o.set_id=? AND o.state=6 AND i.folder_id IN ({ids}) AND NOT EXISTS (SELECT 1 FROM binding b WHERE b.tracked_item_id=i.id)", set.Id);
             }
             pending = Math.Max(0, inScope - done - failed);
@@ -180,7 +184,7 @@ public sealed class StatusBuilder(EngineContext ctx)
         else if (withoutCopy > 0) (state, text) = ("reconciling", "Reconciling changes");
         else (state, text) = ("monitoring", "Up to date — Monitoring");
 
-        var (readiness, reasons) = CutoverReadiness(sources, targets, mappedFolders, queued, qUncertain, qBlocked, failedOps, awaiting + pendingMoves, lastVerify, fresh, waitingForRoom, withoutCopy);
+        var (readiness, reasons) = CutoverReadiness(sources, targets, mappedFolders, queued, qUncertain, qBlocked, failedOps, awaiting + pendingMoves, lastVerify, fresh, waitingForRoom, withoutCopy, declined, afterSnapshot);
         var gap = Store.GetMeta("monitoringGap")?.Split('|');
 
         return new EngineStatus
@@ -221,7 +225,7 @@ public sealed class StatusBuilder(EngineContext ctx)
         Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item i WHERE i.state=0 AND i.disposition=? AND EXISTS (SELECT 1 FROM replication_set s WHERE s.id=i.set_id)", Disposition.AfterSnapshot);
 
     private (string, List<string>) CutoverReadiness(List<AccountHealth> sources, List<AccountHealth> targets, List<FolderRow> mapped,
-        long queued, long uncertain, long blocked, long failed, long awaiting, LastVerification? lastVerify, bool fresh, long waitingForRoom, long withoutCopy)
+        long queued, long uncertain, long blocked, long failed, long awaiting, LastVerification? lastVerify, bool fresh, long waitingForRoom, long withoutCopy, long declined, long afterSnapshot)
     {
         var reasons = new List<string>();
         var exceptions = new List<string>();
@@ -260,9 +264,7 @@ public sealed class StatusBuilder(EngineContext ctx)
         if (staleOpen > 0) reasons.Add($"{staleOpen} folder(s) have migrated copies in a destination folder other than the one now mapped; review them and acknowledge, or let the moves complete.");
 
         // Left out on purpose is not the same as migrated: both are named whenever the result is otherwise ready.
-        var declined = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item i WHERE i.state=0 AND i.disposition=? AND EXISTS (SELECT 1 FROM replication_set s WHERE s.id=i.set_id)", Disposition.Declined);
         if (declined > 0) exceptions.Add($"{declined} message(s) were left out by an engineer's decision (upload cancelled or dismissed).");
-        var afterSnapshot = ArrivedAfterSnapshot();
         if (afterSnapshot > 0) exceptions.Add($"{afterSnapshot} message(s) arrived after the snapshot of a mapping that does not monitor; they are in the source and were not migrated.");
 
         if (lastVerify == null || !lastVerify.AllScopes) reasons.Add("No verification of all mappings has been run.");

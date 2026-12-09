@@ -72,7 +72,33 @@ public sealed class Store : IDisposable
     public T GetMeta<T>(string key) where T : new() => GetMeta(key) is { } s ? JsonSerializer.Deserialize<T>(s, Json) ?? new T() : new T();
     public void SetMeta<T>(string key, T value) => SetMeta(key, JsonSerializer.Serialize(value, Json));
 
-    public EngineSettings Settings { get => GetMeta<EngineSettings>("settings"); set => SetMeta("settings", value); }
+    // Settings and replication sets are read for every operation. They are immutable records, so the parsed value
+    // is kept and reused for as long as the stored text is the same; a change by anyone is seen at once.
+    private sealed record Parsed<T>(string Raw, T Value);
+    private Parsed<EngineSettings>? _settings;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ReplicationSet> _sets = new();
+
+    public EngineSettings Settings
+    {
+        get
+        {
+            var raw = GetMeta("settings");
+            if (raw == null) return new EngineSettings();
+            var kept = _settings;
+            if (kept != null && kept.Raw == raw) return kept.Value;
+            var value = JsonSerializer.Deserialize<EngineSettings>(raw, Json) ?? new EngineSettings();
+            _settings = new Parsed<EngineSettings>(raw, value);
+            return value;
+        }
+        set => SetMeta("settings", value);
+    }
+
+    private ReplicationSet ParseSet(string raw)
+    {
+        if (_sets.TryGetValue(raw, out var kept)) return kept;
+        if (_sets.Count > 512) _sets.Clear();   // every saved revision is a new text; old ones are of no further use
+        return _sets[raw] = JsonSerializer.Deserialize<ReplicationSet>(raw, Json)!;
+    }
     public JobDetails Job { get => GetMeta<JobDetails>("job"); set => SetMeta("job", value); }
     public bool GlobalPause { get => GetMeta("paused") == "1"; set => SetMeta("paused", value ? "1" : "0"); }
 
@@ -86,8 +112,8 @@ public sealed class Store : IDisposable
     public TargetMailbox? TargetMailbox(string id) => Db.QueryOne("SELECT json FROM target_mailbox WHERE id=?", r => JsonSerializer.Deserialize<TargetMailbox>(r.S(0), Json)!, id);
     public void Save(TargetMailbox m) => Db.Exec("INSERT INTO target_mailbox(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json", m.Id, JsonSerializer.Serialize(m, Json));
 
-    public List<ReplicationSet> Sets() => Db.Query("SELECT json FROM replication_set ORDER BY id", r => JsonSerializer.Deserialize<ReplicationSet>(r.S(0), Json)!);
-    public ReplicationSet? Set(string id) => Db.QueryOne("SELECT json FROM replication_set WHERE id=?", r => JsonSerializer.Deserialize<ReplicationSet>(r.S(0), Json)!, id);
+    public List<ReplicationSet> Sets() => Db.Query("SELECT json FROM replication_set ORDER BY id", r => ParseSet(r.S(0)));
+    public ReplicationSet? Set(string id) => Db.QueryOne("SELECT json FROM replication_set WHERE id=?", r => ParseSet(r.S(0)), id);
     public void Save(ReplicationSet s) => Db.Exec("INSERT INTO replication_set(id,json) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET json=excluded.json", s.Id, JsonSerializer.Serialize(s, Json));
 
     public List<Mapping> Mappings() => Db.Query("SELECT json FROM mapping ORDER BY id", r => JsonSerializer.Deserialize<Mapping>(r.S(0), Json)!);

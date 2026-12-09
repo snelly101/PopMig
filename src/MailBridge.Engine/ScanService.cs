@@ -32,7 +32,8 @@ public sealed class ScanService(EngineContext ctx)
             var (added, renamed, missing) = Store.UpsertFolders(account.Id, folders);
             var listed = folders.Select(f => f.FolderId).ToHashSet();
             var returned = known.Where(f => !f.Present && listed.Contains(f.ProviderId)).ToList();
-            var selectableChanged = known.Any(k => folders.FirstOrDefault(f => f.FolderId == k.ProviderId) is { } now && now.Selectable != k.Selectable);
+            var selectableNow = folders.GroupBy(f => f.FolderId).ToDictionary(g => g.Key, g => g.Last().Selectable);
+            var selectableChanged = known.Any(k => selectableNow.TryGetValue(k.ProviderId, out var selectable) && selectable != k.Selectable);
             if (added.Count + renamed.Count + missing.Count + returned.Count > 0 || selectableChanged) ctx.InvalidateMapping();
 
             foreach (var (was, newPath) in renamed)

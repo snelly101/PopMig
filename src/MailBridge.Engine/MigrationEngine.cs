@@ -168,47 +168,54 @@ public sealed class MigrationEngine : IAsyncDisposable
             if (forceAll || discovered == null || Store.GetMeta("rediscover:" + account.Id) == "1" || now - discovered.Value >= TimeSpan.FromSeconds(s.FolderDiscoverySeconds))
                 await Scanner.DiscoverAsync(account, ct);
 
-            // Each folder gets one turn per cycle: folders with a change notification first, then by staleness. The
-            // order is worked out again before every turn, so a notification that arrives while another folder is
+            // Each folder gets one turn per cycle: folders with a change notification first, then by staleness.
+            // Before every turn the notifications are looked at again, so one that arrives while another folder is
             // being read is served next instead of after the whole inventory. Between two ordinary turns at most one
             // folder that already had its turn is read again, so notifications cannot starve the remaining folders.
+            var waiting = Store.Folders(account.Id).Where(f => f.Present && f.Selectable)
+                .OrderByDescending(f => f.Hint).ThenBy(f => f.LastScanStarted ?? DateTimeOffset.MinValue).Select(f => f.Id).ToList();
             var served = new HashSet<long>();
+            var nothingDue = new Dictionary<long, bool>();   // looked at in this cycle and found to have nothing due; the value says whether it was notified then
             var extraTurn = false;
+            List<long> Notified() => Store.Db.Query("SELECT id FROM source_folder WHERE account_id=? AND hint=1 AND present=1 AND selectable=1 ORDER BY IFNULL(last_scan_started,0), id", r => r.L(0), account.Id);
+            bool Settled(long id) => nothingDue.TryGetValue(id, out var wasNotified) && wasNotified;
+
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                now = Context.Now;
-                var due = Store.Folders(account.Id).Where(f => f.Present && f.Selectable)
-                    .Select(f => (Folder: f, Kind: DueScan(f, forceAll && !served.Contains(f.Id), now)))
-                    .Where(x => x.Kind != null).ToList();
-                var next = due.Where(x => !served.Contains(x.Folder.Id)).OrderByDescending(x => x.Folder.Hint).ThenBy(x => x.Folder.LastScanStarted ?? DateTimeOffset.MinValue).FirstOrDefault();
-                if (next.Folder == null) break;   // every folder had its turn; later notifications start the next cycle
-                if (!next.Folder.Hint && !extraTurn && due.Where(x => served.Contains(x.Folder.Id) && x.Folder.Hint).OrderBy(x => x.Folder.LastScanStarted).FirstOrDefault() is { Folder: not null } again)
+                var notified = Notified();
+                var again = false;
+                var pick = notified.FirstOrDefault(id => !served.Contains(id) && !Settled(id), -1);
+                if (pick < 0)
                 {
-                    next = again;
-                    extraTurn = true;
+                    var ordinary = waiting.FirstOrDefault(id => !served.Contains(id) && !nothingDue.ContainsKey(id), -1);
+                    if (ordinary < 0) break;   // every folder had its turn; later notifications start the next cycle
+                    var repeat = extraTurn ? -1 : notified.FirstOrDefault(id => served.Contains(id) && !Settled(id), -1);
+                    (pick, again) = repeat >= 0 ? (repeat, true) : (ordinary, false);
                 }
-                else extraTurn = false;
-                served.Add(next.Folder.Id);
+                var folder = Store.Folder(pick);
+                var kind = folder is { Present: true, Selectable: true } ? DueScan(folder, forceAll && !served.Contains(pick), Context.Now) : null;
+                if (folder == null || kind == null) { nothingDue[pick] = folder?.Hint ?? true; continue; }
+                extraTurn = again;
+                served.Add(pick);
 
-                var current = next.Folder.Id;
                 // A long first inventory is read a page at a time. Between pages, folders that have been inventoried
                 // before and now have a notification are served: reading what is new in them is quick. Folders that
                 // still need their own first inventory wait for their turn.
                 async Task ServeNotifiedAsync(CancellationToken token)
                 {
-                    foreach (var f in Store.Folders(account.Id).Where(f => f.Present && f.Selectable && f.Hint && f.Id != current && f.LastCompleteStarted != null))
+                    foreach (var id in Notified())
                     {
-                        if (DueScan(f, false, Context.Now) is not { } kind) continue;
-                        served.Add(f.Id);
-                        var o = await Scanner.ScanFolderAsync(account, f, kind, token);
+                        if (id == pick || Store.Folder(id) is not { LastCompleteStarted: not null } f || DueScan(f, false, Context.Now) is not { } due) continue;
+                        served.Add(id);
+                        var o = await Scanner.ScanFolderAsync(account, f, due, token);
                         progressed |= o.Added + o.Vanished > 0;
                         if (o.Added + o.Vanished > 0) Wake();
                     }
                 }
-                var outcome = next.Kind == "poll"
-                    ? await Scanner.PollFolderAsync(account, next.Folder, ct, ServeNotifiedAsync)
-                    : await Scanner.ScanFolderAsync(account, next.Folder, next.Kind!, ct, ServeNotifiedAsync);
+                var outcome = kind == "poll"
+                    ? await Scanner.PollFolderAsync(account, folder, ct, ServeNotifiedAsync)
+                    : await Scanner.ScanFolderAsync(account, folder, kind, ct, ServeNotifiedAsync);
                 progressed |= outcome.Added + outcome.Vanished > 0;
             }
             breaker.Success();
@@ -509,13 +516,13 @@ public sealed class MigrationEngine : IAsyncDisposable
                 }
                 await Task.WhenAny(Task.WhenAll(_accountTasks.Values), Task.Delay(2000, ct));
                 // The look through the whole inventory runs when something may have left an item without a plan
-                // (a cancellation, a configuration change, a restart) and otherwise a few times a minute.
-                var sweep = Context.TakeReplanRequest() || sinceSweep.Elapsed >= TimeSpan.FromSeconds(15);
+                // (a cancellation, a configuration change, a restart) and otherwise once per poll interval.
+                var sweep = Context.TakeReplanRequest() || sinceSweep.Elapsed >= TimeSpan.FromSeconds(Math.Max(15, Context.Settings.IncrementalPollSeconds));
                 if (sweep) sinceSweep.Restart();
                 var summary = await CorrelateAsync(ct, sweep);
                 await Executor.FulfilContentRequestsAsync(ct);
                 CloseMonitoringGapIfReconciled();
-                StartDueFullReconcile(ct);
+                _ = StartDueFullReconcile(ct);
                 Changed?.Invoke();
                 await _wake.WaitAsync(summary.Progress ? 100 : 1000, ct);
             }
