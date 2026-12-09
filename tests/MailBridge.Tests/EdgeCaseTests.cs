@@ -107,7 +107,9 @@ public class EdgeCaseTests
         await rig.SyncAsync();
         Assert.Equal(0, dst.Total);
         Assert.Equal(0, rig.Ops(OperationKind.Upload, OperationState.Failed));
-        Assert.True(rig.Count("SELECT COUNT(*) FROM issue WHERE resolved=0") > 0);
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM issue WHERE resolved=0 AND code='disk' AND scope='local'"));
+        Assert.Equal(1, rig.Ops(OperationKind.Upload, OperationState.Retryable));
+        Assert.Equal(MailBridge.Engine.BreakerState.Closed, rig.Engine.Context.TargetBreaker("d@new.example").State);   // this computer's disk is not the mailbox's fault
         Assert.NotEqual("Ready", rig.Engine.Status().CutoverReadiness);
 
         rig.Store.Settings = rig.Store.Settings with { MinFreeDiskBytes = 1 };

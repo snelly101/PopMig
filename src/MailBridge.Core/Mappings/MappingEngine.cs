@@ -21,6 +21,7 @@ public sealed class MappingEngine
     private readonly IReadOnlyList<Mapping> _mappings;
     private readonly ILookup<string, Mapping> _bySet;
     private readonly Dictionary<(string Account, string FolderId), string> _pathById;
+    private readonly Dictionary<Mapping, HashSet<string>> _knownChildren = new(ReferenceEqualityComparer.Instance);
 
     /// <param name="mappings">All mappings (any set).</param>
     /// <param name="folders">Current folder catalogue of every source account.</param>
@@ -54,7 +55,7 @@ public sealed class MappingEngine
             if (!exact && !child) continue;
             if (child && IsExcluded(m, folder, path)) continue;
             // Automatic discovery off: only the subfolders that existed when the mapping was saved are in scope.
-            if (child && !m.DiscoverNewChildren && !m.KnownChildFolderIds.Contains(folder.FolderId)) continue;
+            if (child && !m.DiscoverNewChildren && !KnownChildren(m).Contains(folder.FolderId)) continue;
             // An exact mapping always beats an inherited one; otherwise the deepest root wins.
             var rank = exact ? int.MaxValue : root.Length;
             if (rank > bestLen) { best = m; bestLen = rank; }
@@ -81,6 +82,12 @@ public sealed class MappingEngine
     /// </summary>
     public Mapping WithKnownChildren(Mapping m) =>
         m with { KnownChildFolderIds = m.IncludeChildren && !m.DiscoverNewChildren ? ChildFolderIds(m) : [] };
+
+    private HashSet<string> KnownChildren(Mapping m)
+    {
+        lock (_knownChildren)
+            return _knownChildren.TryGetValue(m, out var set) ? set : _knownChildren[m] = m.KnownChildFolderIds.ToHashSet(StringComparer.Ordinal);
+    }
 
     private bool IsExcluded(Mapping m, SourceFolderRef folder, string path)
     {

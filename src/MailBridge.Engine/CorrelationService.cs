@@ -85,6 +85,7 @@ public sealed class CorrelationService(EngineContext ctx)
         foreach (var key in keys) Db.Tx(() => DecideGroup(pass, key));
 
         PlanPendingMoves(pass);
+        DeclineCancelledUploads(set);
         if (sweep) Sweep(pass);
         DrainWanted(pass);
         var departed = ResolveVanished(set);
@@ -397,17 +398,34 @@ public sealed class CorrelationService(EngineContext ctx)
               AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.tracked_item_id=i.id AND o.kind=0 AND o.state IN (0,1,2,4,5,6))
             """, Store.MapItem, set.Id);
         if (strays.Count == 0) return;
+        var accounts = Store.SourceAccounts().Select(a => a.Id).ToHashSet();
         Db.Tx(() =>
         {
             foreach (var item in strays)
             {
                 var f = pass.Folder(item.FolderId);
-                if (f is not { Present: true } || ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(f)) == null) continue;   // not in scope
+                // Not in scope: the folder is gone or unmapped, or its account was removed (an upload could only be cancelled again).
+                if (f is not { Present: true } || !accounts.Contains(f.AccountId) || ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(f)) == null) continue;
                 var last = Db.QueryOne("SELECT id,state,reason FROM operation WHERE tracked_item_id=? AND kind=? ORDER BY id DESC LIMIT 1", r => new OpBrief(r.L(0), r.E<OperationState>(1), r.SN(2)), item.Id, OperationKind.Upload);
                 if (last?.State == OperationState.Cancelled && Store.IsEngineerDecision(last.Reason)) Decline(item.Id, last.Reason!);
                 else Db.Exec("UPDATE tracked_item SET upload_wanted=1 WHERE id=?", item.Id);
             }
         });
+    }
+
+    /// <summary>
+    /// An upload a person cancelled through the control channel: its source occurrence is recorded as declined on
+    /// the next pass, unless an upload for it was queued again afterwards.
+    /// </summary>
+    private void DeclineCancelledUploads(ReplicationSet set)
+    {
+        var cancelled = Db.Query("""
+            SELECT o.tracked_item_id, o.reason FROM operation o JOIN tracked_item i ON i.id=o.tracked_item_id AND i.state=0 AND i.disposition=0
+            WHERE o.set_id=? AND o.kind=0 AND o.state=7 AND o.reason IN (?,?)
+              AND NOT EXISTS (SELECT 1 FROM operation n WHERE n.tracked_item_id=o.tracked_item_id AND n.kind=0 AND n.id>o.id)
+              AND NOT EXISTS (SELECT 1 FROM binding b WHERE b.tracked_item_id=o.tracked_item_id)
+            """, r => (ItemId: r.L(0), Reason: r.S(1)), set.Id, Store.CancelledByEngineer, Store.KeptByEngineer);
+        foreach (var c in cancelled) Decline(c.ItemId, c.Reason);
     }
 
     private void Decline(long itemId, string decision) =>

@@ -35,6 +35,8 @@ public class ScanAndScheduleTests
         await Task.Delay(300);
         Assert.False(second.IsCompleted);                        // it waits its turn instead of listing alongside
         Assert.Equal(1, src.Folder("Inbox").Listings - 1);       // one listing since the first sync: the slow one
+        // A scan made between the pages of another folder's scan does not wait for a busy folder at all: it steps aside.
+        Assert.False((await rig.Engine.Scanner.ScanFolderIfFreeAsync(account, folder, "hint", default)).Ran);
 
         hold.SetResult();
         Assert.Equal(0, (await slow).Added);                     // the older listing did not contain the new mail

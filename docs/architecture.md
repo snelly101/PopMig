@@ -77,11 +77,35 @@ appears, the pure function `Correlator.Decide` compares it with occurrences that
 4. If there are fewer new occurrences than vanished ones and those sit in different destination folders,
    the case is **ambiguous**: both copies are kept and a conflict is raised for a person.
 
+5. If an earlier occurrence has vanished while its upload is still unsettled (in flight, uncertain or frozen
+   for review), nobody knows yet whether a destination copy exists. The decision is **deferred** until the
+   upload has an outcome: deciding sooner would either upload a second copy or miss the move.
+
 Freshness is decided by a global sequence number, not by clocks, so tied or frozen timestamps cannot
 produce a wrong answer. Keys are strong when the provider gives an identity that survives moves (MAPI
 search key, IMAP EMAILID) or a Message-ID; a weak key (header fingerprint and size) additionally needs a
 matching content fingerprint before a move is accepted. A vanished occurrence that stays unmatched for the
 settlement window (default 120 s) has left the monitored scope; its destination copy is retained.
+
+What still has to be done is **derived from the database on every pass**, never from what an earlier pass
+remembered:
+
+- A recognised move is recorded on the lineage (`tracked_item.move_pending`) in the transaction that
+  relocates it. Each pass queues a move operation for every such lineage whose owned copy is not yet in the
+  folder its location resolves to and that has no live move operation. A crash between the decision and the
+  operation, or a second source move while the first destination move is being written, loses nothing.
+- An item that is in scope, present and classified, with no destination copy and no operation, is planned
+  again (its upload was put aside when it dropped out of one listing, its folder was unmapped and mapped
+  again, planning was interrupted). The one exception is an upload a person cancelled or dismissed: that
+  occurrence is recorded as *declined*, left out on purpose and reported as an exception at cutover.
+- Reading a correlation group and acting on the decision happen in one transaction, and so do the last
+  check of the ledger and the journal entry before a write (ADR-7). An upload that correlation has
+  cancelled or superseded therefore never reaches the server.
+
+More moves than a set's `BulkChangeThreshold` within its `BulkChangeWindowSeconds` (default 500 in 15
+minutes) are held for approval. The count runs over the window because a rule or a mass filing action is
+seen folder by folder, over several passes; moves of the same change that have not run yet are held with
+the new ones. A decision on a batch starts the count again.
 
 ### ADR-5 Default policy is Mirror Moves with deletion propagation off
 
@@ -91,14 +115,29 @@ settlement window (default 120 s) has left the monitored scope; its destination 
 | Mirror Moves (default) | copied | the migrated copy is moved server-side | ignored; destination copy retained |
 | Full Mirror | copied | moved | after a grace period (default 72 h) a soft-delete batch is *proposed*; only an approved batch moves owned copies to Deleted Items. Nothing is purged. |
 
+How an occurrence was found to be gone is recorded (`tracked_item.departure_cause`). A soft-delete batch
+only ever contains items that were absent from a complete listing of their folder, on a source where
+absence means something, and whose folder is still visible. Mail that a POP3 server merely stopped
+offering, and mail in a folder that is no longer listed (deleted, hidden, permission lost), never
+qualifies, whatever the policy. A folder that disappears is reported as an error until it returns or the
+engineer acknowledges it.
+
 ### ADR-6 Ownership: only what MailBridge created is ever moved or soft-deleted
 
 Every destination copy has a `binding` with an ownership: `Created` (uploaded by MailBridge),
 `MatchedExisting` (already there, matched by the duplicate policy), `Unknown` (identity lost, for example
 after a UIDVALIDITY change) or `UserModified` (the user moved or changed it in Microsoft 365). Only
-`Created` and active bindings are eligible for a move or a soft delete, and the message at that UID is
-re-read and compared with the stored fingerprint immediately before the write. Pre-existing and
-user-touched mail is never moved, changed or deleted.
+`Created` and active bindings are eligible for a move, a soft delete or a flag update, and for each of
+these the folder's identifiers are checked and the message at that UID is re-read and compared with the
+stored fingerprint under the folder lock immediately before the write. Pre-existing and user-touched mail
+is never moved, changed or deleted.
+
+A copy that is not in the folder its mapping now names (the mapping was edited, a move is waiting or was
+rejected, the copy is not owned) is a *stale location*. It is never repaired silently. It makes a
+verification unclean and blocks cutover until the engineer acknowledges the notice raised for that folder.
+
+Read and flagged state are copied only when their switches are on. Categories are not synchronised: IMAP
+has no representation for them, and validation says so when the switch is on.
 
 ### ADR-7 The ledger is journalled; an uncertain write is inspected before any retry
 
@@ -110,6 +149,27 @@ not already claimed) before anything is sent again. The same path handles server
 `APPENDUID`. There is one active operation per item and kind (unique index), and one destination-folder
 lock per write. A move is never emulated with copy-and-delete: without `UID MOVE` the operation is
 blocked and reported.
+
+Ownership after an inspection is claimed only on proof:
+
+| Situation | Candidate found by inspection | Result |
+|---|---|---|
+| The server acknowledged the APPEND but returned no UID | exactly one new unclaimed message with the journalled headers | owned (`Created`, *Reconciled*) |
+| The outcome of the APPEND is unknown | journalled headers **and** exact size **and** internal date **and** decoded content | owned (`Created`, *Reconciled*) |
+| The outcome is unknown | journalled headers, but size or internal date differ | recorded as `Unknown`: counted as a copy that exists, never moved or deleted; issue `upload-unconfirmed` |
+| The outcome is unknown, no Message-ID | same date, participants and subject, different content | not this message: frozen for review |
+| Nothing matches and nothing similar was added | | the write did not happen: retried |
+
+The same mail can reach the mailbox by another route while both systems run (forwarding, dual delivery),
+which is why headers alone prove nothing after an uncertain write. If the inspection itself fails (the
+mailbox cannot be reached), the operation stays *Uncertain* and is inspected again later; it is never
+turned into a plain retry. After a move the new message is identified by the returned UID or, failing
+that, by the size and internal date read just before the move.
+
+An operation that is *Blocked* by something outside MailBridge (destination folder missing with automatic
+creation off, no `UID MOVE`, no Deleted Items folder) is released by **Retry** and by saving the mapping,
+and blocks again if the cause is still there. Operations waiting for an approval or a review decision are
+not released that way.
 
 ### ADR-8 Read-only sources
 
@@ -124,8 +184,12 @@ are opened read-only.
 Outlook automation and the Windows account broker both need the user's interactive session, and DPAPI
 secrets belong to the user. So the engine runs as the signed-in user and only while that user is signed
 in. A sleeping, switched-off or signed-out computer does not migrate; on return the engine detects the
-heartbeat gap, records it, forces a full reconciliation and catches up. RMM tools read a health snapshot
-file; they are never given credentials or message content.
+heartbeat gap, records it, forces a full reconciliation and catches up. The heartbeat has its own timer,
+so slow work elsewhere in the engine is never mistaken for a gap. The gap stays in status, and blocks
+cutover, until every monitored folder has completed a listing that started after it ended; the activity
+log keeps it (`gap-detected`, `gap-closed`). The daily full reconciliation is due by a time kept in the
+database, so restarts do not postpone it, and its verification runs beside scanning, not in its place.
+RMM tools read a health snapshot file; they are never given credentials or message content.
 
 ### ADR-10 Local state only
 
@@ -134,13 +198,42 @@ dates, folder paths and the ledger. Message bodies are never stored in it; messa
 spooled to delete-on-close temporary files that are also cleared at start-up. Subjects are stored only if
 subject logging is switched on. See [privacy.md](privacy.md).
 
-### ADR-11 Work lanes and fairness
+### ADR-11 Work lanes, fairness and limits
 
 Operations are queued in lanes: Live, Move, Historical, Verification. Live mail and moves go first, but
-after a burst (default four) one historical operation is taken so a backfill is never starved. Each
-account has its own circuit breaker; authentication, quota, throttling and outage on one account do not
-stop the others. Backfill (never live mail) can be held by a working-hours window, battery or a metered
-connection.
+after a burst (default four) one historical operation is taken so a backfill is never starved. Within a
+group of lanes the next operation is chosen in this order:
+
+1. the lane (live, move, verification; or historical);
+2. the mapping's `Priority`, higher first. Every eighth turn goes to the longest-waiting operation of a
+   lower-priority mapping, so a low priority is slower but never starved;
+3. source accounts that share the mailbox take turns, so one account's backlog cannot hold up another's;
+4. newest mail first.
+
+Operations of paused or disabled sets are left out of the selection itself, so they cannot crowd out
+another set's work in the same mailbox. The selection reads the first rows per account from an index in
+the wanted order; its cost does not grow with the queue.
+
+| Limit | Setting | Default |
+|---|---|---|
+| Write connections per destination mailbox | `PerMailboxConcurrency` (1–8) | 2 |
+| Concurrent destination writes across all mailboxes of one tenant | `PerTenantConcurrency` (1–16) | 4 |
+| Concurrent message fetches per source account | `PerSourceConcurrency` (1–8) | 2 |
+| Planned uploads waiting per replication set | `MaxQueuedUploadsPerSet` | 20,000 |
+| Largest message uploaded | mailbox setting `maxMessageBytes`, or the server's `APPENDLIMIT`, the lower when both exist | 35 MiB |
+
+The concurrency limits are read each time work asks to start, so a changed setting takes effect without a
+restart. When a set's upload queue is at its bound, historical items stay classified in the inventory
+(nothing is dropped) and are queued, newest first, as the queue drains; new mail is never held back by it.
+
+Each account has its own circuit breaker; authentication, quota, throttling and outage on one account do
+not stop the others. A message the destination cannot take, a capability the server lacks and a full
+local disk say nothing about the health of an account and do not count towards its breaker. Backfill
+(never live mail) can be held by a working-hours window, battery or a metered connection.
+
+The **safety stop** halts every write to Microsoft 365: uploads, folder creation, moves, soft deletions
+and flag changes. Operations wait without failing and without using their retry budget. Scanning,
+correlation and the read-only inspection of uncertain writes continue, so status stays current.
 
 ### ADR-12 Technology
 
@@ -149,3 +242,22 @@ MSAL.NET, WiX 7 for the MSI, self-contained win-x64 publish with x86 and x64 Out
 versions are pinned centrally (`Directory.Packages.props`) with lock files. Versions, licences and the
 sources checked are in [compatibility.md](compatibility.md) and
 [third-party-licences.md](third-party-licences.md).
+
+### ADR-13 Scanning
+
+- **One scan of a folder at a time.** A second caller waits and then takes its own listing, so an older
+  listing is never applied as absence over a newer one.
+- **A long inventory is committed a page at a time** (500 items). Its progress is durable, its items can
+  be planned while it continues, and between pages folders that have a change notification are served.
+  Within a cycle the notifications are looked at again before every turn.
+- **Incomplete listings prove nothing about absence.** What was listed is migrated; the folder is listed
+  again at the reconciliation interval (with a change notification, not more often than the poll
+  interval), and issue `listing-incomplete` stays open until a complete listing succeeds.
+- **The reconciliation listing is due by the last listing that was really fetched.** A poll answered by an
+  unchanged change token confirms presence but does not postpone it.
+- **A folder that cannot hold mail** (a calendar folder, an IMAP container that cannot be selected) is
+  never in scope itself; its subfolders are.
+- **Subfolders.** With `DiscoverNewChildren` off, only the subfolders listed in the mapping's
+  `KnownChildFolderIds` (those that existed when it was saved) are in scope.
+- The same source folder arriving in the same destination folder through two replication sets is a
+  blocking validation error: each set would upload its own copy of every message.

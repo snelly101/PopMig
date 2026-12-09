@@ -119,7 +119,8 @@ public sealed class MigrationEngine : IAsyncDisposable
             if (f.LastCompleteStarted == null) return false;
             if (endSeq != null ? f.StartSeq <= endSeq : f.LastCompleteStarted < endedAt) return false;
         }
-        Store.Db.Exec("DELETE FROM meta WHERE key='monitoringGap'");
+        // Only the caller that removes this very record reports it: the heartbeat and the scheduler both look.
+        if (Store.Db.Exec("DELETE FROM meta WHERE key='monitoringGap' AND value=?", string.Join('|', gap)) == 0) return false;
         Store.Activity(null, null, "gap-closed", "observed", detail: $"the gap in monitoring from {beganAt:u} to {endedAt:u} is closed: every monitored folder has been listed completely since it ended");
         return true;
     }
@@ -207,8 +208,9 @@ public sealed class MigrationEngine : IAsyncDisposable
                     foreach (var id in Notified())
                     {
                         if (id == pick || Store.Folder(id) is not { LastCompleteStarted: not null } f || DueScan(f, false, Context.Now) is not { } due) continue;
+                        // Never wait here for a folder another pass is reading: that pass may be waiting for this one.
+                        if (await Scanner.ScanFolderIfFreeAsync(account, f, due, token) is not { Ran: true } o) continue;
                         served.Add(id);
-                        var o = await Scanner.ScanFolderAsync(account, f, due, token);
                         progressed |= o.Added + o.Vanished > 0;
                         if (o.Added + o.Vanished > 0) Wake();
                     }

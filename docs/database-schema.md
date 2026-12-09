@@ -14,10 +14,10 @@ make writes to Microsoft 365 safe to interrupt. Source: `src/MailBridge.Storage/
 | --- | --- |
 | File | `%LocalAppData%\SnelsonServer\MailBridge\state.db` (plus `-wal` and `-shm` files) |
 | Engine | SQLite, write-ahead log, `synchronous=FULL`, foreign keys on |
-| Schema version | 1. Recorded in `schema_version(version, name, applied_at)`. |
+| Schema version | 2. Recorded in `schema_version(version, name, applied_at)`. Migrations are forward-only and applied in place at start: 1 initial schema; 2 pending moves, departure causes, listing schedule, operation ordering (new columns and indexes only; existing rows are kept, and `operation.account_id` is filled in from each item's folder). |
 | Newer database, older program | Refused at start: "The migration database is at schema version N, but this build only understands up to M…". There is no downgrade. |
 | Timestamps | Integer, Unix milliseconds, UTC |
-| Structured values | Configuration objects are stored as JSON in a `json` column (camel-case names) |
+| Structured values | Configuration objects are stored as JSON in a `json` column, with the property names of the code (`SafetyStop`). The control channel and exported configuration use the camel-case form (`safetyStop`), which is how settings are named in this documentation. |
 | Message content | Never stored. Subjects are stored (`tracked_item.subject`, `activity.subject`) only when subject logging (`logSubjects`) is switched on. See [privacy.md](privacy.md). |
 
 Only two relationships are declared as SQL foreign keys: `mapping.set_id → replication_set(id)`
@@ -86,7 +86,10 @@ erDiagram
         text corr_key
         int state
         int classified
-        int disposition }
+        int disposition
+        int move_pending
+        int upload_wanted
+        int departure_cause }
     binding { int id PK
         int tracked_item_id
         text mailbox_id
@@ -101,7 +104,9 @@ erDiagram
         int tracked_item_id
         int binding_id
         text mailbox_id
+        text account_id
         int lane
+        int mapping_priority
         int state
         int attempts
         text journal
@@ -137,18 +142,18 @@ erDiagram
 
 | Table | Key columns | Purpose |
 | --- | --- | --- |
-| `meta` | `key`, `value` | Single values: `settings` (engine settings JSON), `job`, `paused` (global pause), `seq` (observation sequence), `heartbeat`, `monitoringGap`, `lastVerification`, `discovered:<account>`, `rediscover:<account>`, `entraClientId`. |
+| `meta` | `key`, `value` | Single values: `settings` (engine settings JSON), `job`, `paused` (global pause), `seq` (observation sequence), `heartbeat`, `monitoringGap` (`from\|to\|sequence` of a gap that is not reconciled yet; removed once every monitored folder has completed a listing that started after it), `lastFullReconcile` (when the daily full reconciliation last started), `lastVerification`, `lastScopedVerification`, `discovered:<account>`, `rediscover:<account>`, `entraClientId`. |
 | `source_account` | `id`, `json`, `state`, `last_success`, `last_error` | One source (Outlook store, IMAP, POP3, PST). No secrets: passwords are DPAPI files outside the database. |
 | `target_mailbox` | `id`, `json`, `state`, `last_success`, `last_error`, `caps` | One Exchange Online mailbox; `caps` holds the capabilities last seen (UIDPLUS, MOVE, append limit). No tokens. |
 | `replication_set` | `id`, `json` | Policy, change switches, thresholds, revision. |
-| `mapping` | `id`, `set_id`, `json`, `baseline_at`, `snapshot_at`, `completed_at` | One source folder (optionally with children) → one target path. Deleted with its set. |
+| `mapping` | `id`, `set_id`, `json`, `baseline_at`, `snapshot_at`, `completed_at` | One source folder (optionally with children) → one target path. Deleted with its set. `baseline_at`: when the first scan of the mapping started (the line between old and new mail for *New mail only*). `snapshot_at`: for a mapping that does not monitor, when every folder it covers had been inventoried. `completed_at`: when every in-scope item of that snapshot had a destination copy. |
 | `mapping_revision` | `set_id`, `revision`, `at`, `json`, `reason` | Every saved version of a set's mappings. `UNIQUE(set_id, revision)`. |
 
 ### Source side
 
 | Table | Key columns | Purpose |
 | --- | --- | --- |
-| `source_folder` | `id`, `account_id`, `provider_id`, `path`, `special`, `selectable`, `present`, `epoch`, `status_token`, `hint`, `last_scan_started`, `last_complete_started`, `last_complete_finished`, `start_seq`, `finish_seq`, `item_count`, `last_error` | Every folder discovered. `provider_id` is the connector's stable identifier (Outlook EntryID, IMAP folder name, PST node id); `epoch` is the folder's identifier generation (IMAP UIDVALIDITY). `UNIQUE(account_id, provider_id)`. |
+| `source_folder` | `id`, `account_id`, `provider_id`, `path`, `special`, `selectable`, `present`, `epoch`, `status_token`, `hint`, `last_scan_started`, `last_complete_started`, `last_complete_finished`, `last_listed`, `incomplete_since`, `start_seq`, `finish_seq`, `item_count`, `last_error` | Every folder discovered. `provider_id` is the connector's stable identifier (Outlook EntryID, IMAP folder name, PST node id); `epoch` is the folder's identifier generation (IMAP UIDVALIDITY). `last_complete_started` is the newest moment at which the folder's contents were confirmed (a complete listing, or a poll answered by an unchanged change token); `last_listed` only moves with a listing that was really fetched and is what the periodic reconciliation listing is due by. `incomplete_since` is set while the newest listing was incomplete. A folder with `selectable = 0` holds no mail and is never in scope. `UNIQUE(account_id, provider_id)`. |
 | `scan` | `id` (the scan generation), `folder_id`, `kind`, `started`, `finished`, `complete`, `items`, `added`, `vanished`, `error` | One row per scan. Only a scan with `complete = 1` is evidence that an item is absent. |
 | `set_folder` | `set_id`, `folder_id`, `inventoried_at` | Marks the first complete inventory of a folder for a set (baseline for history modes). |
 | `tracked_item` | See below | One row per occurrence of a source message in a folder, per replication set. |
@@ -164,10 +169,13 @@ erDiagram
 | `body_available` | 0 for headers-only items in an Outlook IMAP cache. |
 | `state` | 0 Present, 1 Vanished, 2 Departed (section 5). |
 | `classified`, `decision`, `reason` | Whether correlation has decided what the occurrence is (`New`, `Copy`, `Move`, …) and why. |
-| `disposition` | Why an item is deliberately not uploaded: none, `Baseline`, `OutsideDateRange`, `AfterSnapshot`, `Held`. |
+| `disposition` | Why an item is deliberately not uploaded: none, `Baseline`, `OutsideDateRange`, `AfterSnapshot`, `Held`, `Declined` (an engineer cancelled or dismissed its upload). |
 | `lane` | Live or historical, fixed when first seen. |
 | `observed_at`, `observed_seq`, `first_gen`, `last_gen` | When and in which scan generations it was seen. |
 | `vanished_at`, `departed_at` | Timestamps of the state changes. |
+| `departure_cause` | How the occurrence was found to be gone: 0 not recorded, 1 absent from a complete listing on a source where absence is meaningful, 2 no longer offered by the source (POP3), 3 its folder is no longer visible. **Only cause 1 can ever lead to a soft-delete proposal.** |
+| `move_pending` | Non-zero while a proven source move still has to be mirrored at the destination. Written in the transaction that relocates the lineage; the move operation is derived from it on every pass. The value is the lowest operation id that can belong to this move. |
+| `upload_wanted` | 1 while the occurrence needs an upload operation that has not been queued: the set's queue was at its bound, or an earlier plan fell away and it is to be planned again. |
 
 ### Destination side
 
@@ -194,7 +202,7 @@ erDiagram
 
 | Table | Key columns | Purpose |
 | --- | --- | --- |
-| `operation` | `id`, `kind`, `set_id`, `tracked_item_id`, `binding_id`, `mailbox_id`, `lane`, `priority`, `state`, `attempts`, `next_attempt`, `revision`, `from_path`, `to_path`, `journal`, `error_class`, `error`, `reason`, `approval_id`, `size` | The work queue and its history. Kinds: Upload, Move, SoftDelete, SyncFlags. Lanes: 0 Live, 1 Move, 2 Historical, 3 Verification. `priority` is the negated received time, so newest mail goes first. |
+| `operation` | `id`, `kind`, `set_id`, `tracked_item_id`, `binding_id`, `mailbox_id`, `account_id`, `lane`, `mapping_priority`, `priority`, `state`, `attempts`, `next_attempt`, `revision`, `from_path`, `to_path`, `journal`, `error_class`, `error`, `reason`, `approval_id`, `size` | The work queue and its history. Kinds: Upload, Move, SoftDelete, SyncFlags. Lanes: 0 Live, 1 Move, 2 Historical, 3 Verification. `mapping_priority` is the priority of the mapping the operation was planned under (refreshed when configuration is saved); `priority` is the negated received time, so newest mail goes first; `account_id` is the source account, used for fair turns. For a *Blocked* operation `error_class` says whether the cause is one that can be fixed outside MailBridge (`folder-missing`, `move-unsupported`, `trash-missing`): only those are released by Retry. |
 | `attempt` | `operation_id`, `started`, `finished`, `outcome`, `detail` | One row per execution attempt. |
 | `approval` | `id`, `kind`, `set_id`, `status`, `created`, `decided`, `decided_by`, `summary`, `items` | Engineer approvals: kinds `bulk-move`, `folder-restructure`, `soft-delete`; status `pending`, `approved`, `rejected`. |
 | `conflict` | `id`, `kind`, `set_id`, `tracked_item_id`, `binding_id`, `operation_id`, `status`, `summary`, `detail`, `resolution`, `reason` | Decisions for a person. Status 0 Open, 1 Resolved, 2 Acknowledged. For approval-type conflicts `operation_id` holds the **approval** id. |
@@ -218,12 +226,20 @@ Enforced by unique indexes, so they hold even after a crash or a programming err
 | `UNIQUE(mailbox_id, path)` on `target_folder` (path case-insensitive) | One row per destination folder. | Matches Exchange's case-insensitive folder names. |
 | `UNIQUE(set_id, revision)` on `mapping_revision` | Revisions are never overwritten. | Audit of mapping changes. |
 
+Indexes that exist for speed, not for rules: `ix_operation_turn (mailbox_id, state, lane, account_id,
+mapping_priority DESC, priority)` lets the next operation be read in the order it is wanted without
+sorting the queue; `ix_operation_item`, `ix_operation_set`; `ix_item_move_pending` and
+`ix_item_upload_wanted` (partial) make the per-pass derivation of pending work proportional to the work
+that is pending.
+
 Rules kept by the code rather than the schema:
 
-- A journal is written to the operation, in the same transaction that marks it *InFlight*, **before** any APPEND or MOVE is sent.
-- A binding is created only from proof: a UID returned by the server, or exactly one unclaimed match found on inspection.
+- A journal is written to the operation, in the same transaction that marks it *InFlight*, **before** any APPEND, MOVE or flag update is sent. That transaction first checks the ledger once more: an operation that was cancelled meanwhile, or whose source occurrence correlation has superseded, is not started.
+- A binding with ownership *Created* is made only from proof: a UID returned by the server; after an acknowledged APPEND without UID, exactly one new unclaimed message with the journalled headers; after an APPEND with unknown outcome, one that also has exactly the size, internal date and content that were sent. A match on less is recorded as *Unknown* and is never moved or deleted.
 - A destination UIDVALIDITY change downgrades the folder's bindings to *Unknown*; a copy found changed becomes *UserModified* or *Missing*.
-- Nothing is inferred from an incomplete scan or an unreachable source.
+- Nothing is inferred from an incomplete scan or an unreachable source. One scan of a folder runs at a time.
+- A finished operation (*Verified*, *Cancelled*) is never brought back by a late state change.
+- What is pending (moves owed, uploads wanted) is read from `tracked_item` on every pass, not remembered in memory.
 
 ## 5. Source item lifecycle
 
@@ -235,6 +251,7 @@ stateDiagram-v2
     Vanished --> Present : seen again at the same location (reappeared)
     Vanished --> [*] : matched to a new occurrence elsewhere = move; rows merged into the origin
     Vanished --> Departed : unmatched for the set's settlement time
+    Present --> Vanished : its folder is no longer visible (cause recorded - never a deletion)
     Present --> Departed : POP3 only - no longer offered by the server
     Departed --> [*]
 ```
@@ -243,13 +260,21 @@ stateDiagram-v2
 | --- | --- | --- |
 | Present, unclassified | Seen; correlation has not yet decided whether it is new, a copy or the arrival side of a move. | None yet. |
 | Present, classified | Decision recorded in `decision`/`reason`. With disposition *none* an upload (or a move of the existing copy) is planned. | Upload or move. |
-| Present with a disposition | Deliberately out of scope: `Baseline` (existed before a *New mail only* mapping started), `OutsideDateRange`, `AfterSnapshot` (arrived after a *Historical only* snapshot), `Held` (awaiting a decision). | None. |
+| Present with a disposition | Deliberately out of scope: `Baseline` (existed before a *New mail only* mapping started), `OutsideDateRange`, `AfterSnapshot` (arrived after the snapshot of a mapping that does not monitor; reported at cutover), `Held` (awaiting a decision), `Declined` (an engineer cancelled or dismissed the upload; reported as an exception at cutover). | None. |
 | Vanished | Missing from a complete listing; might be the departure side of a move. Waits for `settlementSeconds`. | None. |
-| Departed | Gone from every monitored folder. | Copy is **retained**. Only under Full Mirror with deletion handling, after the grace period and an approval, is it moved to Deleted Items. |
+| Departed | Gone from every monitored folder. | Copy is **retained**. Only under Full Mirror with deletion handling, after the grace period and an approval, is it moved to Deleted Items, and only when `departure_cause` says it was absent from a complete listing on a source where absence is meaningful. |
 
 When a move is recognised the new occurrence is merged into the original row, so the row keeps
-its binding and history. A change of the source folder's `epoch` re-identifies rows by
-correlation key (`epoch-reset` observation) instead of treating everything as new.
+its binding and history, and `move_pending` is set in the same transaction. A new occurrence whose
+earlier location has vanished while that location's upload is still in flight, uncertain or frozen
+stays unclassified until the upload has an outcome. A change of the source folder's `epoch`
+re-identifies rows by correlation key (`epoch-reset` observation) instead of treating everything
+as new.
+
+An item that is present, classified and in scope always has one of: a binding, a live or failed
+upload operation, `upload_wanted = 1`, or a disposition. Each pass restores that for any item
+that has none (its upload is wanted again), and status never reports "Up to date" while an
+in-scope item has no destination copy.
 
 ## 6. Operation state machine
 
@@ -267,11 +292,12 @@ stateDiagram-v2
     InFlight --> Retryable : definite temporary failure (sign-in, quota, throttling, disk, unavailable)
     InFlight --> Failed : message rejected, or retries exhausted
     InFlight --> Blocked : UID MOVE unsupported, destination folder missing
+    Uncertain --> Uncertain : the inspection itself failed - inspected again later
     InFlight --> Cancelled : no longer applicable on re-validation
     Uncertain --> Verified : inspection finds exactly one new unclaimed match
     Uncertain --> Retryable : inspection proves nothing was written
     Uncertain --> Blocked : inspection is ambiguous (UncertainWrite conflict)
-    Blocked --> Planned : approval granted
+    Blocked --> Planned : approval granted, or released (Retry, mapping saved) when blocked by a fixable cause
     Blocked --> Cancelled : approval rejected, or cancelled by the engineer
     Failed --> Planned : retry requested
     Retryable --> Planned : retry requested
@@ -284,13 +310,15 @@ stateDiagram-v2
 | --- | --- |
 | Write journal | Before APPEND or MOVE the operation stores the target path, UIDVALIDITY and next UID of the folder, the message's fingerprints, size and internal date (for moves also the origin path and UID). This is what makes the result identifiable afterwards. |
 | Re-validation | Every attempt first checks that the operation still makes sense: source item still present and classified, mapping still resolves to the same mailbox, policy still allows it, binding still owned and where it should be. If not, the operation is cancelled or re-planned and nothing is written. |
-| Reconcile before retry | An *Uncertain* operation is never simply retried. The executor always picks uncertain operations first and inspects the destination folder: one new unclaimed message matching the journal → record it (*Reconciled*); none → safe to retry; more than one, or a suspicious near-match → freeze (*Blocked*) and raise an `UncertainWrite` conflict. |
+| Reconcile before retry | An *Uncertain* operation is never simply retried. The executor always picks uncertain operations first and inspects the destination folder: one new unclaimed message that matches the journal in headers, size, internal date and content → record it as owned (*Reconciled*); a match on headers only → record it as *Unknown* (not owned) and raise `upload-unconfirmed`; none → safe to retry; more than one full match, or a suspicious near-match → freeze (*Blocked*) and raise an `UncertainWrite` conflict. If the mailbox cannot be inspected the operation stays *Uncertain*. |
 | Crash recovery | At agent start every operation left *InFlight* becomes *Uncertain*. |
 | Uploads without UIDPLUS | When the server returns no UID the same inspection is used straight after the APPEND. |
 | Moves | Only `UID MOVE`; never copy-and-delete. Afterwards the old UID must be gone and the new one identified, otherwise the operation is frozen for review. |
-| Retry budget | Temporary failures back off up to `maxAttempts`, then *Failed* with issue `retries-exhausted`. Waiting for a headers-only source item (`body-not-downloaded`) does not use the budget. Deferrals (paused mapping, safety stop) do not either. |
-| Manual actions | Retry is allowed from *Retryable* and *Failed*. Cancel is allowed from *Planned*, *Retryable*, *Blocked* and *Failed*; never from *InFlight* or *Uncertain*. |
-| Order | Uncertain first; then live and move lanes; one historical operation is let through after every `liveBurst` live ones; newest received first within a lane. Operations of paused or disabled sets are skipped. |
+| Retry budget | Temporary failures back off up to `maxAttempts`, then *Failed* with issue `retries-exhausted`. Waiting for a headers-only source item (`body-not-downloaded`) does not use the budget. Deferrals (paused mapping, safety stop, a source occurrence that is missing from one listing) do not either. |
+| Safety stop | While it is engaged nothing but uncertain operations is picked (their inspection only reads), so no upload, folder creation, move, soft deletion or flag change is sent. Waiting operations keep their state and their retry budget. |
+| Manual actions | Retry is allowed from *Retryable* and *Failed*, and releases *Blocked* operations whose `error_class` is a fixable cause; saving the set's mappings releases those too. Cancel is allowed from *Planned*, *Retryable*, *Blocked* and *Failed*; never from *InFlight* or *Uncertain*. A cancelled upload (reason `cancelled by the engineer`) marks its source occurrence `Declined`; Retry on that cancelled operation asks for the upload again. A cancelled or rejected move clears `move_pending`: the copy stays where it is and the stale location is reported by verification. |
+| Order | Uncertain first; then live and move lanes; one historical operation is let through after every `liveBurst` live ones. Within those: higher `mapping_priority` first (every eighth turn goes to the longest-waiting operation of a lower priority), source accounts that share the mailbox in turn, newest received first. Operations of paused or disabled sets are left out of the selection. |
+| Bounds | At most `maxQueuedUploadsPerSet` planned uploads per set are queued; further historical items wait with `upload_wanted = 1` and are queued as the queue drains. Live mail is not bounded. Destination writes are also limited per tenant (`perTenantConcurrency`) and source fetches per account (`perSourceConcurrency`). |
 
 How these states appear to the engineer is described in
 [troubleshooting.md](troubleshooting.md) and [cutover-checklist.md](cutover-checklist.md).

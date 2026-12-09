@@ -152,13 +152,22 @@ public sealed class ScanService(EngineContext ctx)
         OneAtATimeAsync(folder, ct, current => ScanLockedAsync(account, current, kind, betweenPages, ct));
 
     /// <summary>
+    /// As <see cref="ScanFolderAsync"/>, but when the folder is already being scanned it does not wait: nothing is
+    /// done and the outcome says the scan did not run. Used for scans that run between the pages of another scan,
+    /// where holding one folder while waiting for another could leave two passes waiting for each other.
+    /// </summary>
+    public Task<ScanOutcome> ScanFolderIfFreeAsync(SourceAccount account, FolderRow folder, string kind, CancellationToken ct) =>
+        OneAtATimeAsync(folder, ct, current => ScanLockedAsync(account, current, kind, null, ct), onlyIfFree: true);
+
+    /// <summary>
     /// At most one scan of a folder runs at a time. A second caller waits and then takes its own listing, which
     /// is therefore newer than the one applied before it: an older listing can never overwrite a newer one.
     /// </summary>
-    private async Task<ScanOutcome> OneAtATimeAsync(FolderRow folder, CancellationToken ct, Func<FolderRow, Task<ScanOutcome>> scan)
+    private async Task<ScanOutcome> OneAtATimeAsync(FolderRow folder, CancellationToken ct, Func<FolderRow, Task<ScanOutcome>> scan, bool onlyIfFree = false)
     {
         var gate = ctx.LockFor("scan:" + folder.Id);
-        await gate.WaitAsync(ct);
+        if (onlyIfFree) { if (!gate.Wait(0, CancellationToken.None)) return new ScanOutcome(false, false, 0, 0, null); }
+        else await gate.WaitAsync(ct);
         ctx.ScansInProgress[folder.Id] = 1;
         try { return await scan(Store.Folder(folder.Id) ?? folder); }   // the row may have moved on while waiting
         finally

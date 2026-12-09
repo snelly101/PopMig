@@ -147,7 +147,12 @@ public sealed class StatusBuilder(EngineContext ctx)
         var warnings = Db.Scalar<long>("SELECT COUNT(*) FROM issue WHERE resolved=0 AND acknowledged=0 AND severity=1");
 
         var waitingForRoom = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE upload_wanted=1 AND state=0");
-        var pendingMoves = Db.Scalar<long>("SELECT COUNT(*) FROM tracked_item WHERE move_pending<>0 AND state=0");
+        // Moves that are owed and have no operation yet (the next pass queues them). Those with an operation are
+        // counted where that operation is: queued, uncertain, blocked or failed.
+        var pendingMoves = Db.Scalar<long>("""
+            SELECT COUNT(*) FROM tracked_item i WHERE i.move_pending<>0 AND i.state=0
+              AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.tracked_item_id=i.id AND o.kind=1 AND o.state IN (0,1,2,4,5,6))
+            """);
         var withoutCopy = mappings.Sum(m => m.Pending);
 
         var mappedFolders = folders.Where(f => f.Present && ctx.TargetsFor(f).Count > 0).ToList();

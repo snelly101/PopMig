@@ -407,7 +407,11 @@ public class AcceptanceTests
         Assert.Equal(1, dst.Total);
         Assert.Equal(1, dst.AppendCalls);
         Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Blocked));
-        Assert.True(rig.Count("SELECT COUNT(*) FROM issue WHERE resolved=0") > 0);
+        Assert.Equal(1, rig.OpenIssues("move-unsupported"));
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM issue WHERE resolved=0"));   // that one cause, reported once
+        Assert.Equal("attention", rig.Engine.Status().State);
+        Assert.NotEqual("Ready", rig.Engine.Status().CutoverReadiness);
+        Assert.False((await rig.Engine.VerifyAsync(VerifyLevel.Standard, default)).Clean);   // the copy is not where the source is
     }
 
     [Fact]
