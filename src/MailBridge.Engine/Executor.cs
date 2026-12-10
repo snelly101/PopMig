@@ -970,6 +970,9 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
 
     // ---- flags -----------------------------------------------------------------------------------
 
+    /// <summary>The flags a replication set copies to owned destination copies when they change at the source: none unless its switches say so.</summary>
+    public static MailFlags MirroredFlags(ReplicationSet set) => (set.Switches.ReadState ? MailFlags.Seen : 0) | (set.Switches.Flags ? MailFlags.Flagged : 0);
+
     /// <summary>
     /// Copy read and flagged state to the destination copy. It is a write to an existing message, so it passes
     /// the same checks as a move: owned, identifiers unchanged, fingerprint re-read under the folder lock,
@@ -982,7 +985,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         var binding = Store.BindingForItem(op.ItemId);
         if (item == null || set == null || binding is not { Ownership: Ownership.Created, State: BindingState.Active }) { Cancel(op, "no owned destination copy"); return; }
         if (binding.MailboxId != mailbox.Id) { Cancel(op, "destination copy is in another mailbox"); return; }
-        var mask = (set.Switches.ReadState ? MailFlags.Seen : 0) | (set.Switches.Flags ? MailFlags.Flagged : 0);
+        var mask = MirroredFlags(set);
         if (mask == 0) { Cancel(op, "metadata synchronisation is switched off"); return; }
 
         using var folderLock = await LockAsync(ct, $"dst:{mailbox.Id}|{binding.Path}");

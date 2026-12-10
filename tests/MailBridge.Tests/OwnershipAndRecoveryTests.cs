@@ -485,6 +485,60 @@ public class OwnershipAndRecoveryTests
         Assert.Equal(MailFlags.Seen | MailFlags.Flagged, owned.Flags);    // and the source is only ever read
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]   // the switch is off: the copy is moved and its read state is left alone
+    public async Task Message_read_and_filed_between_two_scans_is_moved_and_marked_read_when_the_switch_is_on(bool readState)
+    {
+        var (rig, src, dst) = Rigs.Abc(set: s => s with { Switches = s.Switches with { ReadState = readState } });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("read, then filed"));
+        await rig.SyncAsync();
+        m.Flags = MailFlags.Seen | MailFlags.Flagged;            // the user reads and flags it, and files it, before the next scan
+        src.Move("Inbox", m, "A");
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        Assert.Equal(["read, then filed"], dst.Subjects("A"));
+        Assert.Equal(1, dst.Total);
+        Assert.Equal(readState ? MailFlags.Seen : MailFlags.None, dst.Folders["A"].Messages.Single().Flags);   // the flag switch is off in both cases
+        Assert.Equal(readState ? 1 : 0, dst.FlagCalls);
+        Assert.Equal(readState ? 1 : 0, rig.Count("SELECT COUNT(*) FROM operation WHERE kind=?", OperationKind.SyncFlags));
+        Assert.True(rig.Engine.Status().UpToDate);
+    }
+
+    [Theory]
+    [InlineData(false)]   // missing from one listing and back, read meanwhile
+    [InlineData(true)]    // the source folder's identifiers were reset, read meanwhile
+    public async Task Message_read_while_it_was_out_of_sight_or_re_identified_is_marked_read(bool identifiersReset)
+    {
+        var (rig, src, dst) = Rigs.Single(set: s => s with { Switches = s.Switches with { ReadState = true } });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("read meanwhile"));
+        src.Deliver("Inbox", Mime.Build("untouched"));
+        await rig.SyncAsync();
+        if (identifiersReset)
+        {
+            m.Flags = MailFlags.Seen;
+            src.ResetEpoch("Inbox");
+        }
+        else
+        {
+            src.Folder("Inbox").Items.Remove(m);                 // one listing does not show it
+            await rig.SyncAsync();
+            m.Flags = MailFlags.Seen;
+            src.Folder("Inbox").Items.Add(m);
+        }
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        var copies = dst.Folders["INBOX"].Messages.ToDictionary(Rigs.Subject, x => x.Flags);
+        Assert.Equal(MailFlags.Seen, copies["read meanwhile"]);
+        Assert.Equal(MailFlags.None, copies["untouched"]);
+        Assert.Equal(1, dst.FlagCalls);
+        Assert.Equal(2, dst.AppendCalls);
+    }
+
     [Fact]
     public async Task Read_state_is_left_alone_unless_its_switch_is_on_and_categories_are_never_written()
     {

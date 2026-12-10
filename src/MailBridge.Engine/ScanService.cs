@@ -448,6 +448,8 @@ public sealed class ScanService(EngineContext ctx)
         var existing = db.Query("SELECT id,item_id,state,flags,corr_key FROM tracked_item WHERE set_id=? AND folder_id=? AND state IN (0,1)",
             r => (Id: r.L(0), ItemId: r.S(1), State: r.E<ItemState>(2), Flags: (MailFlags)r.I(3), Key: r.S(4)), set.Id, folder.Id);
         var seen = new HashSet<long>();
+        // Read and flagged state are copied only when the set's switches say so; a change in any other flag plans nothing.
+        var mirrored = Executor.MirroredFlags(set);
 
         if (epochChanged)
         {
@@ -463,6 +465,7 @@ public sealed class ScanService(EngineContext ctx)
                     var e = q.Dequeue();
                     seen.Add(e.Id);
                     db.Exec("UPDATE tracked_item SET item_id=?, state=?, vanished_at=NULL, departure_cause=0, flags=?, last_gen=? WHERE id=?", itemId, ItemState.Present, flags, gen, e.Id);
+                    if (((e.Flags ^ flags) & mirrored) != 0) PlanFlagSync(set, e.Id, p.Target);
                 }
                 else if (Insert(p, folder, meta, flags, gen, finished, finishSeq, logSubjects)) p.Added++;
             }
@@ -478,11 +481,13 @@ public sealed class ScanService(EngineContext ctx)
                 {
                     db.Exec("UPDATE tracked_item SET state=?, vanished_at=NULL, departure_cause=0, flags=?, last_gen=?, reason='reappeared at the same location' WHERE id=?", ItemState.Present, flags, gen, e.Id);
                     db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id) VALUES(?,?,?,?,?,'reappeared',?)", finished, gen, set.Id, folder.Id, e.ItemId, e.Id);
+                    // It may have been read or flagged while it was out of sight; the row has the new state now.
+                    if (((e.Flags ^ flags) & mirrored) != 0) PlanFlagSync(set, e.Id, p.Target);
                 }
                 else if (e.Flags != flags)
                 {
                     db.Exec("UPDATE tracked_item SET flags=? WHERE id=?", flags, e.Id);
-                    if (set.Switches.ReadState || set.Switches.Flags) PlanFlagSync(set, e.Id, p.Target);
+                    if (((e.Flags ^ flags) & mirrored) != 0) PlanFlagSync(set, e.Id, p.Target);
                 }
             }
         }

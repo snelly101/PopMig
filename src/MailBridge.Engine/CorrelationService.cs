@@ -277,6 +277,11 @@ public sealed class CorrelationService(EngineContext ctx)
         var target = toFolder == null ? null : ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(toFolder));
         if (binding == null || target == null) return;
 
+        // Read or flagged between the same two scans as it was filed: the lineage has taken over the new state,
+        // so no later scan will see a difference. The update is planned here, whether or not the copy has to move.
+        if (binding is { Ownership: Ownership.Created, State: BindingState.Active } && ((origin.Flags ^ moved.Flags) & Executor.MirroredFlags(set)) != 0)
+            Store.Enqueue(OperationKind.SyncFlags, moved, binding.MailboxId, Lane.Live, set.Revision, binding.Path, binding.Path, "source read/flag state changed while the message was filed", binding.Id, mappingPriority: target.Mapping.Priority);
+
         if (binding.Ownership == Ownership.UserModified || binding.State == BindingState.Missing)
         {
             // The user reorganised the destination independently. Do not move, do not re-create; show both paths.
