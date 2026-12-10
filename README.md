@@ -5,16 +5,18 @@ accounts and standalone PST files into Microsoft 365 Exchange Online, many folde
 keeps watching the source and mirrors the user's filing (moves) until cutover. Everything runs on the
 user's computer; there is no backend, no telemetry and no inbound listener. Sources are read-only.
 
-> **Status: not production ready.** The code builds and its tests pass on Linux, including end-to-end runs
-> against a real IMAP/POP3 server. **Nothing has yet been run on Windows, with Outlook, with a real PST,
-> through a real Microsoft sign-in or against Exchange Online, and the MSI has never been built.**
-> Simulated tests are not live proof. See [docs/test-matrix.md](docs/test-matrix.md) for what is proven at
-> which level and the live steps that remain, and [docs/known-limitations.md](docs/known-limitations.md).
+> **Status: not production ready.** The code builds and its tests pass on Linux (including end-to-end runs
+> against a real IMAP/POP3 server) and on a real Windows machine (including rendering every screen of the desktop
+> application and a smoke test of the published executables). **It has not yet been run with Classic Outlook, a
+> real PST, a real Microsoft sign-in or Exchange Online, and the MSI has not been built.** Simulated tests are
+> not live proof. See [docs/test-matrix.md](docs/test-matrix.md) for what is proven at which level and the live
+> steps that remain, and [docs/known-limitations.md](docs/known-limitations.md).
 
 ## Current state
 
-Results of 2026-12-07 (Ubuntu 24.04, .NET SDK 10.0.404, Dovecot 2.3.21): see the table in
-[TASKS.md](TASKS.md#test-totals). Whole solution builds with no errors.
+Results of 2026-12-10: see the table in [TASKS.md](TASKS.md#test-totals). The whole solution builds with no
+errors and no warnings. Every push is built and exercised on Windows by
+[.github/workflows/windows-validation.yml](.github/workflows/windows-validation.yml).
 
 ## Layout
 
@@ -30,7 +32,7 @@ Results of 2026-12-07 (Ubuntu 24.04, .NET SDK 10.0.404, Dovecot 2.3.21): see the
 | `src/MailBridge.Reporting` | PDF/CSV/JSON reports |
 | `tests/` | Unit, synthetic, fault-injection and real-protocol integration tests; `MailBridge.Testing` holds the synthetic fixtures |
 | `installer/` | WiX MSI project |
-| `scripts/` | `build.ps1` (Windows, full release build), `build.sh` (Linux/macOS, no MSI) |
+| `scripts/` | `build.ps1` (Windows, full release build), `build.sh` (Linux/macOS, no MSI), `ci/` (Windows validation) |
 | `deploy/` | PowerShell and NinjaOne kit, sample health snapshot |
 | `samples/` | Redacted sample configuration |
 | `Directory.Packages.props`, `packages.lock.json` | Pinned dependencies and lock files |

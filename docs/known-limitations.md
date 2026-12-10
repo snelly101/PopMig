@@ -1,61 +1,73 @@
 # Known limitations and outstanding risks
 
-Status at 2026-12-07. Read with [test-matrix.md](test-matrix.md).
+Status at 2026-12-10. Read with [test-matrix.md](test-matrix.md) and [../TASKS.md](../TASKS.md).
 
 ## Not yet validated
 
-- **Nothing has run on Windows.** The WPF application, the Outlook helper, DPAPI storage, the named-pipe
-  access control, the Windows broker sign-in, metered-connection and battery detection compile but have
-  never been executed.
-- **Exchange Online has never been contacted.** OAuth over IMAP, `APPENDUID`, `UID MOVE`, throttling
-  responses, message-size limits and shared-mailbox access with a delegate token follow Microsoft's
-  documentation ([compatibility.md](compatibility.md)) but are unproven. The destination code is proven
-  only against Dovecot.
-- **The MSI has never been built** (WiX needs Windows) and **the PowerShell scripts have never been parsed
-  or run** (no PowerShell here). Expect first-run corrections.
+- **Exchange Online has never been contacted.** OAuth over IMAP, `APPENDUID`, `UID MOVE`, throttling responses,
+  message-size limits, shared-mailbox access with a delegate token and the write test follow Microsoft's
+  documentation ([compatibility.md](compatibility.md)) but are unproven. The destination code is proven against
+  Dovecot only.
+- **Outlook has never been automated.** The connector is tested against a fake helper process; the real helper
+  executables (x64 and x86) have been started on Windows without Outlook and answer correctly, nothing more.
 - **No real PST has been read.** The PST connector is tested against a fake of the reader library.
-- **Outlook has never been automated.** The connector is tested against a fake helper process.
-- Binaries are unsigned unless the build is given signing configuration; unsigned builds may be blocked by
-  SmartScreen or application control.
+- **No real Microsoft sign-in has been performed**, for a destination or for a Microsoft-hosted IMAP/POP3 source.
+- **The MSI has never been built**, so installation, upgrade and removal through it are untested. The scripts
+  themselves parse and their decision logic passes its tests under Windows PowerShell 5.1.
+- **Deleting user data with `Uninstall-MailBridge.ps1 -RemoveUserData`** has only been exercised by its
+  link-safety tests, never as part of a real uninstall.
+- The desktop application has been rendered and smoke-tested on Windows automatically; nobody has yet used it by
+  hand (keyboard-only use, drag and drop, display scaling above 100 %, the sign-in window).
+- Binaries are unsigned unless the build is given signing configuration.
 
 ## Design limits
 
-- The computer must be on with the user signed in. Asleep, switched off or signed out means no migration
-  until the user returns; MailBridge then catches up and records the gap.
+- The computer must be on with the user signed in. Asleep, switched off or signed out means no migration until
+  the user returns; MailBridge then catches up and records the gap.
 - Outlook must be running for an Outlook source. MailBridge never starts or closes Outlook.
 - IMAP must be enabled on each destination mailbox. If the tenant blocks IMAP, MailBridge cannot upload.
 - Only mail items are migrated. Calendar, contacts, tasks, notes and rules are not.
-- A move is mirrored only inside one replication set and one destination mailbox. A source move between
-  folders mapped to different mailboxes produces a new copy; the first is kept.
+- Categories are not carried to Microsoft 365 (IMAP has no reliable equivalent on Exchange Online); the
+  application says so and offers no switch for it.
+- A move is mirrored only inside one replication set and one destination mailbox. A source move between folders
+  mapped to different mailboxes produces a new copy; the first is kept.
 - Without `UID MOVE` on the server, moves are blocked and reported, never emulated.
-- Deletions are not propagated unless Full Mirror is chosen and each batch is approved; nothing is ever
-  purged.
-- POP3 gives one folder and no moves. Without UIDL, identical messages are told apart only by order;
-  this path is untested.
+- Deletions are not propagated unless Full Mirror is chosen and each batch is approved; nothing is ever purged.
+  A deletion is only proposed after every folder and account of the set has been read completely since the
+  message disappeared and it was found nowhere, including outside the selection; a message in the source's own
+  Deleted Items is not proposed until it is purged there. POP3 never leads to a proposal.
+- POP3 gives one folder and no moves. Without UIDL, messages are identified by their headers and size.
 - Destination changes made by the user are detected at the next verification or write attempt, not instantly.
+- A message whose possible twin lies in a folder that is no longer read (mapping removed or paused) is uploaded
+  as its own copy after the settlement window; if it had in fact been moved from there, two copies result.
+- After an interrupted upload MailBridge claims the uploaded copy as its own only when headers, size, date and
+  content all match what it sent. Otherwise the copy is left alone and later source moves do not move it.
+- An upload cancelled by an engineer stays cancelled and is listed as an exception at cutover until retried.
+- Microsoft sign-in for sources covers Microsoft-hosted mailboxes only; other providers' OAuth (Google and
+  others) is not supported. National clouds are not usable yet.
 
 ## Fidelity exceptions
 
-- IMAP and POP3 sources: the original bytes are uploaded unchanged.
-- Outlook and PST sources: Outlook does not keep the original MIME for most items, so the message is
-  rebuilt from MAPI properties. The original transport headers are kept where Outlook stored them; MIME
-  boundaries, part order and encodings differ from the original; digital signatures (S/MIME, DKIM) will not
-  verify afterwards. Outlook's own converter (`IConverterSession`) is preferred but is probably unreachable
-  from a separate process, in which case the built-in builder is used. See
-  [outlook-connector.md](outlook-connector.md) and [pst-connector.md](pst-connector.md) for per-property
-  detail (categories, Reply-To and RTF-only bodies from PST are limited).
+- IMAP and POP3 sources: the original bytes are uploaded unchanged. A message containing `winmail.dat` (TNEF) is
+  uploaded unchanged and reported, because its Outlook-specific formatting stays inside that attachment.
+- Outlook and PST sources: Outlook does not keep the original MIME for most items, so the message is rebuilt from
+  MAPI properties. Transport headers are kept where Outlook stored them; MIME boundaries, part order and encodings
+  differ from the original; a DKIM signature will not verify afterwards. Signed and encrypted (S/MIME) items are
+  carried as the stored signed or encrypted entity, unchanged. Outlook's own converter is preferred but is
+  probably unreachable from a separate process, in which case the built-in builder is used. See
+  [outlook-connector.md](outlook-connector.md) and [pst-connector.md](pst-connector.md).
 - Items Outlook holds as headers only are held back until the body is downloaded, with a warning.
-- Categories and follow-up flags map to IMAP keywords only where the server accepts them.
+- Messages larger than the destination accepts (35 MiB unless the server or the mailbox setting says otherwise)
+  are reported as permanent item failures.
 
 ## Operational risks
 
-- Outlook's object-model security guard may prompt when antivirus status is not reported as healthy; a
-  denied prompt is reported as a permission problem.
-- The health snapshot folder under `%ProgramData%` is writable by users so each can write their own file;
-  one user could create a file under another's name. Snapshots contain no credentials or message content.
-- When `msiexec` runs as SYSTEM it cannot ask users' agents to shut down gracefully; files in use are
-  handled by Restart Manager and a restart of the agent at next sign-in.
-- Exchange Online limits (concurrent IMAP connections, upload rate, message size) are per mailbox and set
-  by Microsoft; defaults here are conservative guesses to be tuned after live testing.
+- Outlook's object-model security guard may prompt when antivirus status is not reported as healthy; a denied
+  prompt is reported as a permission problem.
+- The health snapshot folder under `%ProgramData%` is writable by users so each can write their own file; one
+  user could create a file under another's name. Snapshots contain no credentials or message content.
+- Exchange Online limits (concurrent IMAP connections, upload rate, message size) are set by Microsoft; the
+  defaults here are conservative guesses to be tuned after live testing.
+- On a slow disk the ledger's durable commits limit bookkeeping speed (see the benchmark in test-matrix.md).
 - Third-party licences must be reviewed before commercial distribution; see
   [third-party-licences.md](third-party-licences.md).
