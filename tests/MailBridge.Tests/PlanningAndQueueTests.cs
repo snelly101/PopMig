@@ -445,6 +445,23 @@ public class PlanningAndQueueTests
     }
 
     [Fact]
+    public async Task Operations_recorded_without_a_source_account_are_still_executed_beside_other_work()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        for (var i = 0; i < 5; i++) src.Deliver("A", Mime.Build($"old {i}"));
+        await rig.ScanAndCorrelateAsync();
+        // As an older version queued them: no source account and no mapping priority on the operation.
+        rig.Store.Db.Exec("UPDATE operation SET account_id=NULL, mapping_priority=0");
+        for (var i = 0; i < 5; i++) src.Deliver("B", Mime.Build($"new {i}"));
+        await rig.ScanAndCorrelateAsync();
+        await rig.ExecuteAsync(D);
+        Assert.Equal(5, dst.Count("A"));                         // not left behind by the turns the accounts take
+        Assert.Equal(5, dst.Count("B"));
+        Assert.Equal(10, dst.AppendCalls);
+    }
+
+    [Fact]
     public async Task Continuous_live_mail_does_not_starve_the_backfill()
     {
         var (rig, src, dst) = Rigs.Abc();
