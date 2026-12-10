@@ -101,6 +101,8 @@ public sealed class ScanService(EngineContext ctx)
         }
         var outside = ctx.FoldersOutside(set.Id);
         bool everythingRead = true, asked = true;
+        (SourceAccount Account, string Class, string Message)? refused = null;
+        var unreadable = new List<string>();
         var read = 0;
         foreach (var folder in outside)
         {
@@ -125,14 +127,19 @@ public sealed class ScanService(EngineContext ctx)
             {
                 var cls = ErrorClass.Classify(ex);
                 ctx.Log.Write("warn", $"folder {folder.Id} outside the selection could not be read [{cls}]: {ex.GetType().Name}");
-                if (cls is ErrorClass.Auth or ErrorClass.Unavailable or ErrorClass.Throttled)
+                if (cls is ErrorClass.Auth or ErrorClass.Throttled)
                 {
-                    // The account itself does not answer. What was found stands; nothing else is concluded now.
-                    ctx.SourceBreaker(account.Id).Fail(cls, ex.Message, ctx.Now, ctx.Settings, (ex as ThrottledException)?.RetryAfter);
+                    // The account itself refuses. What was found stands; nothing else is concluded now, and the look
+                    // waits (see below). The account's own breaker is left to the account cycle: an optional look
+                    // outside the selection must never stop the mapped folders from being read.
                     asked = false;
+                    refused = (account, cls, ex.Message);
                     break;
                 }
-                everythingRead = false;                          // this folder cannot be read: what it holds is not known
+                // Anything else (a time-out, a protocol error, a folder that has gone) concerns this folder only:
+                // what it holds is not known, and the other folders are still read.
+                everythingRead = false;
+                unreadable.Add(folder.Path);
             }
             finally { gate.Release(); }
         }
@@ -154,7 +161,30 @@ public sealed class ScanService(EngineContext ctx)
                     recorded += Store.Db.Exec("UPDATE tracked_item SET elsewhere=? WHERE id=? AND state=? AND elsewhere=?",
                         everythingRead ? SeenElsewhere.InNoOtherFolder : SeenElsewhere.NotKnown, item.Id, ItemState.Departed, SeenElsewhere.NotLookedFor);
             }
-            if (asked) Store.SetMeta(EngineContext.LookedElsewhereKey(set.Id), Store.Now.ToString());
+            var deferredKey = EngineContext.LookElsewhereDeferredKey(set.Id);
+            var scope = "set:" + set.Id + ":look-elsewhere";
+            if (asked)
+            {
+                // Told once per set, and withdrawn when a later look reads everything: a deletion proposed meanwhile says
+                // that it is not known whether the message still exists outside the selection.
+                if (unreadable.Count > 0)
+                    Store.RaiseIssue(IssueSeverity.Warning, "look-elsewhere-incomplete", scope,
+                        $"Before a deletion is proposed for replication set '{set.Name}', MailBridge checks that the message was not filed outside the selection. {unreadable.Count} folder(s) outside the selection could not be read ({string.Join(", ", unreadable.Take(5).Select(p => "'" + p + "'"))}{(unreadable.Count > 5 ? ", …" : "")}), so for the messages concerned it is not known whether they still exist there.",
+                        "Nothing is deleted without approval, and the approval request says what is not known. The check is repeated at the next full reconciliation.");
+                else Store.ResolveIssues("look-elsewhere-incomplete", scope);
+                Store.SetMeta(EngineContext.LookedElsewhereKey(set.Id), Store.Now.ToString());
+                if (Store.GetMeta(deferredKey) is { Length: > 0 }) { Store.SetMeta(deferredKey, ""); Store.ResolveIssues("look-elsewhere-deferred", scope); }
+            }
+            else if (refused is { } r)
+            {
+                // Wait longer each time, up to the full-reconciliation interval, and tell the engineer why proposals wait.
+                var failures = Store.GetMeta(deferredKey)?.Split('|') is { Length: 2 } previous && int.TryParse(previous[1], out var n) ? n + 1 : 1;
+                var wait = TimeSpan.FromSeconds(Math.Min(ctx.Settings.FullReconcileSeconds, 60 * Math.Pow(2, Math.Min(failures - 1, 16))));
+                Store.SetMeta(deferredKey, $"{(ctx.Now + wait).ToUnixTimeMilliseconds()}|{failures}");
+                Store.RaiseIssue(IssueSeverity.Warning, "look-elsewhere-deferred", scope,
+                    $"Before a deletion is proposed for replication set '{set.Name}', MailBridge checks that the message was not filed outside the selection. Source account '{r.Account.Name}' refused that check ({(r.Class == ErrorClass.Auth ? "sign-in required" : "the server asked to slow down")}), so no deletion is proposed for now.",
+                    "Nothing is deleted. Sign in to the account again if it asks for it; the check is repeated automatically.");
+            }
             if (read > 0 || found.Count > 0)
                 Store.Activity(null, null, "looked-elsewhere", "observed",
                     detail: $"replication set '{set.Name}': {read} folder(s) outside the selection read for {departed.Count} message(s) that left the mapped folders; {found.Count} found there (moved, not deleted)");

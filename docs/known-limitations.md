@@ -34,8 +34,10 @@ Status at 2026-12-10. Read with [test-matrix.md](test-matrix.md) and [../TASKS.m
 - Without `UID MOVE` on the server, moves are blocked and reported, never emulated.
 - Deletions are not propagated unless Full Mirror is chosen and each batch is approved; nothing is ever purged.
   A deletion is only proposed after every folder and account of the set has been read completely since the
-  message disappeared and it was found nowhere, including outside the selection; a message in the source's own
-  Deleted Items is not proposed until it is purged there. POP3 never leads to a proposal.
+  message disappeared and it was found nowhere, including outside the selection. A message found outside the
+  selection (the source's own Deleted Items included) is recorded as moved, not deleted, and is not proposed
+  later either, even after it is purged there: its Microsoft 365 copy is kept. Where a folder outside the
+  selection could not be read, the proposal says that this is not known. POP3 never leads to a proposal.
 - POP3 gives one folder and no moves. Without UIDL, messages are identified by their headers and size.
 - Destination changes made by the user are detected at the next verification or write attempt, not instantly.
 - A message whose possible twin lies in a folder that is no longer read (mapping removed or paused) is uploaded

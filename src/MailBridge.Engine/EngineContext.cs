@@ -291,6 +291,8 @@ public sealed class EngineContext : IAsyncDisposable
 
     /// <summary>Where the time of a set's last look for departed messages outside its selection is kept.</summary>
     public static string LookedElsewhereKey(string setId) => "lookedElsewhere:" + setId;
+    /// <summary>"notBeforeMs|failures": when the look outside the selection may next be tried after an account refused it, and how often in a row it has.</summary>
+    public static string LookElsewhereDeferredKey(string setId) => "lookElsewhereDeferred:" + setId;
 
     /// <summary>The source accounts a replication set has a mapping for.</summary>
     public IReadOnlyList<string> AccountsOf(string setId) => Mappings.Where(m => m.SetId == setId).Select(m => m.SourceAccountId).Distinct().ToList();

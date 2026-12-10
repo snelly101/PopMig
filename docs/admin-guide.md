@@ -479,7 +479,7 @@ a record of the job, not a restore format.
 See [installation.md](installation.md#upgrading) for the installer side. In the application:
 
 * Schema migrations are forward-only and are applied by the agent when it opens `state.db`, each
-  in its own transaction. The current schema version is 5 (see [database-schema.md](database-schema.md)).
+  in its own transaction. The current schema version is 6 (see [database-schema.md](database-schema.md)).
 * A database written by a newer version is refused, unchanged, with "The migration database is
   at schema version N, but this build only understands up to M".
 * A clean shutdown leaves no write in flight. If the agent is stopped mid-write, the next start

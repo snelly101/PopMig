@@ -14,6 +14,7 @@ public static class Migrations
         (3, "upload queue bounded per set and mailbox", V3),
         (4, "evidence for deletion proposals", V4),
         (5, "cause recorded on operations blocked by earlier versions", V5),
+        (6, "deletions proposed under earlier rules withdrawn", V6),
     ];
 
     public static int Apply(Database db)
@@ -308,5 +309,23 @@ public static class Migrations
          WHERE state = 5 AND error_class IS NULL AND reason = 'Deleted Items folder could not be identified';
         UPDATE operation SET error_class = 'move-unsupported'
          WHERE state = 5 AND error_class IS NULL AND reason = 'server-side MOVE unavailable';
+        """;
+
+    private const string V6 = """
+        -- Before version 4 a deletion could be proposed on less evidence than is required now (folders never
+        -- listed completely, another account of the set unreachable, a message merely filed outside the selection).
+        -- A batch proposed then, approved or not, must not be carried out on that evidence. Every deletion that has
+        -- not started is withdrawn; its batch and the request for a decision are closed. The copies stay where they
+        -- are and each message is assessed again under the current rules (operation kind 2 = soft delete; states
+        -- 0 planned, 4 waiting to retry, 5 blocked; conflict kind 6 = soft-delete approval, status 1 = resolved).
+        UPDATE conflict SET status = 1, resolved = CAST(strftime('%s','now') AS INTEGER) * 1000, resolution = 'withdrawn',
+               reason = 'withdrawn: the evidence is assessed again under the current rules'
+         WHERE kind = 6 AND status = 0
+           AND operation_id IN (SELECT approval_id FROM operation WHERE kind = 2 AND state IN (0, 4, 5) AND approval_id IS NOT NULL);
+        UPDATE approval SET status = 'withdrawn', decided = CAST(strftime('%s','now') AS INTEGER) * 1000, decided_by = 'upgrade'
+         WHERE id IN (SELECT approval_id FROM operation WHERE kind = 2 AND state IN (0, 4, 5) AND approval_id IS NOT NULL);
+        UPDATE operation SET state = 7, updated = CAST(strftime('%s','now') AS INTEGER) * 1000,
+               reason = 'withdrawn: the evidence is assessed again under the current rules'
+         WHERE kind = 2 AND state IN (0, 4, 5);
         """;
 }

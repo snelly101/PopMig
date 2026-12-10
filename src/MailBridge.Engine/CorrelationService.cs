@@ -730,10 +730,11 @@ public sealed class CorrelationService(EngineContext ctx)
             JOIN binding b ON b.tracked_item_id=i.id AND b.ownership=? AND b.state=?
             JOIN source_folder f ON f.id=i.folder_id AND f.present=1
             WHERE i.set_id=? AND i.state=2 AND i.departed_at<=? AND i.departure_cause=?
-              AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.tracked_item_id=i.id AND o.kind=?)
+              AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.tracked_item_id=i.id AND o.kind=? AND NOT (o.state=? AND o.reason=?))
               AND NOT EXISTS (SELECT 1 FROM tracked_item o WHERE o.set_id=i.set_id AND o.corr_key=i.corr_key AND o.id<>i.id AND o.state IN (0,1))
             """, r => (Item: Store.MapItem(r), DepartedSeq: r.L(ItemColumns), Elsewhere: r.E<SeenElsewhere>(ItemColumns + 1)),
-            Ownership.Created, BindingState.Active, set.Id, cutoff, DepartureCause.AbsentFromCompleteListing, OperationKind.SoftDelete);
+            Ownership.Created, BindingState.Active, set.Id, cutoff, DepartureCause.AbsentFromCompleteListing, OperationKind.SoftDelete,
+            OperationState.Cancelled, Store.WithdrawnForReassessment);   // a deletion withdrawn for reassessment does not stand in the way of a new proposal
         if (rows.Count == 0) return [];
         if (SeenCompletelyThrough(set) is not { } through) return [];
         // Second guard, independent of what was recorded: the account as it is configured now must be one
@@ -758,6 +759,9 @@ public sealed class CorrelationService(EngineContext ctx)
             if (open.Count == 0) continue;
             var looked = long.TryParse(Store.GetMeta(EngineContext.LookedElsewhereKey(set.Id)), out var ms) ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : (DateTimeOffset?)null;
             if (looked != null && ctx.Now - looked.Value < TimeSpan.FromSeconds(ctx.Settings.FullReconcileSeconds) && ctx.FoldersOutside(set.Id).Count > 0) continue;
+            // An account refused the last look (sign-in or throttling): it is not asked again before the recorded time.
+            var deferred = Store.GetMeta(EngineContext.LookElsewhereDeferredKey(set.Id))?.Split('|');
+            if (deferred is { Length: 2 } && long.TryParse(deferred[0], out var notBefore) && ctx.Now.ToUnixTimeMilliseconds() < notBefore) continue;
             result.Add((set, open));
         }
         return result;

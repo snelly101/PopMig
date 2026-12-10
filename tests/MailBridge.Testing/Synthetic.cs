@@ -108,6 +108,8 @@ public sealed class SynFolder
     public bool IncompleteListing { get; set; }
     /// <summary>Listing this one folder fails (no permission any more, a damaged folder) while the account itself is fine.</summary>
     public bool FailListing { get; set; }
+    /// <summary>Listing this one folder throws the exception made here (a protocol error or time-out that concerns this folder only).</summary>
+    public Func<Exception>? ListError { get; set; }
     /// <summary>How many times listing the folder was attempted and failed because of <see cref="FailListing"/>.</summary>
     public int FailedListings { get; internal set; }
     /// <summary>Hidden from folder discovery (permission loss).</summary>
@@ -285,6 +287,7 @@ public sealed class SyntheticSource(SyntheticStore store, SourceKind kind = Sour
         lock (store.Gate)
         {
             folder = Find(folderId);
+            if (folder.ListError is { } make) { folder.FailedListings++; throw make(); }
             if (folder.FailListing)
             {
                 folder.FailedListings++;

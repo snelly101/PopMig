@@ -877,6 +877,10 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             if (set.Policy != ReplicationPolicy.FullMirror || !set.Switches.DeletionHandling) { Cancel(op, "deletion handling is not enabled for this replication set"); return; }
             if (item.State != ItemState.Departed) { Cancel(op, "source message is present again; deletion withdrawn"); return; }
             if (item.DepartureCause != DepartureCause.AbsentFromCompleteListing) { Cancel(op, "the source message was not seen to be gone by a complete listing; deletion withdrawn"); return; }
+            // Second guard, independent of how the operation came to exist: a deletion is never carried out for a message
+            // that was not looked for outside the selection at all. It is withdrawn and assessed again. (Where the look was
+            // made but could not read every folder, the batch said so and the engineer approved it knowing that.)
+            if (Db.Scalar<long>("SELECT elsewhere FROM tracked_item WHERE id=?", item.Id) == (long)SeenElsewhere.NotLookedFor) { Cancel(op, Store.WithdrawnForReassessment); return; }
             var origin = Store.Folder(item.FolderId);
             var originTarget = origin == null ? null : ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(origin));
             if (originTarget?.Mapping.Paused == true) throw new Deferred("mapping is paused", TimeSpan.FromSeconds(60));
@@ -1005,6 +1009,10 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         if (binding.MailboxId != mailbox.Id) { Cancel(op, "destination copy is in another mailbox"); return; }
         var mask = MirroredFlags(set);
         if (mask == 0) { Cancel(op, "metadata synchronisation is switched off"); return; }
+        // A paused mapping writes nothing, flag updates included; the update waits like an upload or a move would.
+        var origin = Store.Folder(item.FolderId);
+        var originTarget = origin == null ? null : ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(origin));
+        if (originTarget?.Mapping.Paused == true) throw new Deferred("mapping is paused", TimeSpan.FromSeconds(60));
 
         using var folderLock = await LockAsync(ct, $"dst:{mailbox.Id}|{binding.Path}");
         using var tenantSlot = await ctx.EnterTenantWriteAsync(mailbox, ct);

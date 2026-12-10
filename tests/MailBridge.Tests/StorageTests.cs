@@ -48,7 +48,11 @@ public class StorageTests
         Assert.Equal(ErrorClass.FolderMissing, store.Operation(7)!.ErrorClass);
         Assert.Equal(ErrorClass.TrashMissing, store.Operation(8)!.ErrorClass);
         Assert.Null(store.Operation(9)!.ErrorClass);             // ...and what waits for a person's decision still does
-        Assert.Equal(3, store.ReleaseFixableBlocks());
+        // A deletion that had not started is withdrawn by the upgrade (it rested on the earlier, weaker evidence), so it is
+        // not among the operations released: its message is assessed again under the current rules.
+        Assert.Equal(OperationState.Cancelled, store.Operation(8)!.State);
+        Assert.Equal(Store.WithdrawnForReassessment, store.Operation(8)!.Reason);
+        Assert.Equal(2, store.ReleaseFixableBlocks());
         Assert.Equal(OperationState.Blocked, store.Operation(9)!.State);
         // An occurrence that had departed counts as departed at the upgrade: everything is listed again before it could be proposed.
         Assert.Equal(41, store.Db.Scalar<long>("SELECT departed_seq FROM tracked_item WHERE id=3"));

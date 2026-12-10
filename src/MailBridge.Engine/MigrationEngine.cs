@@ -19,6 +19,7 @@ public sealed class MigrationEngine : IAsyncDisposable
     private CancellationTokenSource? _cts;
     private readonly List<Task> _loops = [];
     private Task? _fullReconcile;
+    private Task? _lookElsewhere;
 
     public EngineContext Context { get; }
     public ScanService Scanner { get; }
@@ -607,6 +608,22 @@ public sealed class MigrationEngine : IAsyncDisposable
         }, CancellationToken.None);
     }
 
+    /// <summary>
+    /// The look outside the selection reads whole folders at the source and may take long. It runs beside the
+    /// scheduler, never inside it: scanning, correlation and uploads of mapped folders carry on meanwhile.
+    /// </summary>
+    private void StartLookElsewhereIfDue(CancellationToken ct)
+    {
+        if (_lookElsewhere is { IsCompleted: false } || Store.GlobalPause) return;
+        if (Correlation.DeparturesToLookForElsewhere().Count == 0) return;
+        _lookElsewhere = Task.Run(async () =>
+        {
+            try { if (await LookForDeparturesElsewhereAsync(ct) > 0) Wake(); }   // the next pass proposes what is left
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Context.Log.Write("error", $"look outside the selection failed: {ex.GetType().Name}: {ex.Message}"); }
+        }, CancellationToken.None);
+    }
+
     private async Task SchedulerLoopAsync(CancellationToken ct)
     {
         var sinceSweep = Stopwatch.StartNew();
@@ -630,7 +647,7 @@ public sealed class MigrationEngine : IAsyncDisposable
                 var sweep = Context.TakeReplanRequest() || sinceSweep.Elapsed >= TimeSpan.FromSeconds(Math.Max(15, Context.Settings.IncrementalPollSeconds));
                 if (sweep) sinceSweep.Restart();
                 var summary = await CorrelateAsync(ct, sweep);
-                if (await LookForDeparturesElsewhereAsync(ct) > 0) Wake();   // the next pass proposes what is left
+                StartLookElsewhereIfDue(ct);
                 await Executor.FulfilContentRequestsAsync(ct);
                 CloseMonitoringGapIfReconciled();
                 _ = StartDueFullReconcile(ct);
@@ -695,6 +712,7 @@ public sealed class MigrationEngine : IAsyncDisposable
         _cts.Cancel();
         var running = _loops.Concat(_accountTasks.Values).ToList();
         if (_fullReconcile != null) running.Add(_fullReconcile);
+        if (_lookElsewhere != null) running.Add(_lookElsewhere);
         try { await Task.WhenAll(running).WaitAsync(TimeSpan.FromSeconds(20)); } catch { /* cancelled or timed out */ }
         _loops.Clear();
         _accountTasks.Clear();

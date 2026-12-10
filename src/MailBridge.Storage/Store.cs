@@ -248,6 +248,13 @@ public sealed class Store : IDisposable
     /// <summary>Reason recorded when a person rejects an approval batch.</summary>
     public const string RejectedByEngineer = "rejected by engineer";
 
+    /// <summary>
+    /// Reason recorded when a proposed deletion is withdrawn because the evidence it rested on is no longer enough
+    /// (an upgrade to stricter rules, or the look outside the selection was never made). The item may be proposed
+    /// again once the current rules are met. The same text is written by schema migration 6.
+    /// </summary>
+    public const string WithdrawnForReassessment = "withdrawn: the evidence is assessed again under the current rules";
+
     /// <summary>True when the reason of a cancelled operation records a person's decision rather than an engine re-plan.</summary>
     public static bool IsEngineerDecision(string? reason) => reason is CancelledByEngineer or KeptByEngineer or RejectedByEngineer;
 
