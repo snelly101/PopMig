@@ -124,10 +124,10 @@ try {
         Save-Desktop 'guide-skipped'
     }
     foreach ($page in @('Dashboard', 'Source Accounts', 'Microsoft 365 Accounts', 'Folder Mappings', 'Migration Queue', 'Live Activity', 'Errors and Warnings', 'Verification and Reports', 'Settings and About')) {
-        $condition = New-Object System.Windows.Automation.AndCondition(
-            (New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
-            (New-Object System.Windows.Automation.PropertyCondition($ae::NameProperty, $page)))
-        $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        # The accessible name is the page title, followed by ", current" for the page on screen or by a count that needs attention.
+        $all = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+            (New-Object System.Windows.Automation.PropertyCondition($ae::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)))
+        $button = $all | Where-Object { $_.Current.Name -eq $page -or $_.Current.Name -like "$page,*" } | Select-Object -First 1
         if (-not $button) { Add-Problem "Sidebar button '$page' was not found through UI Automation"; continue }
         $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
         Start-Sleep -Seconds 2
