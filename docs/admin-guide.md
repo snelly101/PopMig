@@ -191,9 +191,9 @@ Nothing in this list happens without an explicit decision, which needs a reason 
 
 | Approval kind | Raised when | Approve | Reject |
 | --- | --- | --- | --- |
-| `bulk-move` | One correlation pass plans **more than** `bulkChangeThreshold` moves in a set (default 500) | The blocked moves are queued | The moves are cancelled; copies stay where they are |
+| `bulk-move` | **More than** `bulkChangeThreshold` moves (default 500) are recognised in a set within `bulkChangeWindowSeconds` (default 900, a sliding window, so a mass move seen over several passes is still caught) | The blocked moves are queued | The moves are cancelled; copies stay where they are |
 | `folder-restructure` | A source folder was renamed, the destination path changes, `folderRenames` is on and owned copies exist | Owned copies are moved one by one to the new path | Copies stay in the old destination folder |
-| `soft-delete` | Full Mirror + `deletionHandling`: owned copies whose source left every monitored folder at least `softDeleteGraceHours` ago (default 72), once every folder of that source account in the set has been completely scanned since | Copies are moved to Deleted Items (recoverable) | Nothing is removed |
+| `soft-delete` | Full Mirror + `deletionHandling`: owned copies whose source left every mapped folder at least `softDeleteGraceHours` ago (default 72). Proposed only when, since the message left, every account of the set has been reachable and every folder the set covers has been listed completely, the message was found in none of them, and it was not found in the account's folders outside the selection either (a message moved out of the selection, including into the source's own Deleted Items, is not a deletion). POP3 sources and folders that can no longer be read never lead to a proposal | Copies are moved to Deleted Items (recoverable) | Nothing is removed |
 
 A soft deletion is withdrawn automatically if the source message is present again when the
 operation runs, and is not performed while the safety stop is engaged.
@@ -479,7 +479,7 @@ a record of the job, not a restore format.
 See [installation.md](installation.md#upgrading) for the installer side. In the application:
 
 * Schema migrations are forward-only and are applied by the agent when it opens `state.db`, each
-  in its own transaction. The current schema version is 1.
+  in its own transaction. The current schema version is 5 (see [database-schema.md](database-schema.md)).
 * A database written by a newer version is refused, unchanged, with "The migration database is
   at schema version N, but this build only understands up to M".
 * A clean shutdown leaves no write in flight. If the agent is stopped mid-write, the next start

@@ -8,6 +8,8 @@ name: Windows validation
 on:
   push:
     branches: ['main', 'claude/**']
+    # A change to documents alone needs no Windows run (and must not cancel one that is in progress).
+    paths-ignore: ['**.md']
   workflow_dispatch:
 
 permissions:

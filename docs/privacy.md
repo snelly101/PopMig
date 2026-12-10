@@ -22,6 +22,13 @@ See also: [admin-guide.md](admin-guide.md) · [permissions-matrix.md](permission
 * Message bodies, attachments and raw MIME are never written to the database, the log, the
   control channel, the health snapshot or a report.
 
+> **Folders outside the selection.** MailBridge reads only the folders that are mapped, with one exception:
+> for a replication set in *Full Mirror* with deletion handling on, before a deletion is proposed MailBridge
+> lists the source account's other folders and reads message headers there to check that the message was not
+> simply filed outside the selection. Those headers are compared in memory and never stored; the check runs at
+> most once per full-reconciliation interval per set. With the default policy (*Mirror Moves*) and with
+> *Copy Only*, unmapped folders are never read.
+
 ## 1. What is stored locally
 
 ### State database: `%LocalAppData%\SnelsonServer\MailBridge\state.db` (SQLite, not encrypted)
