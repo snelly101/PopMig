@@ -26,6 +26,8 @@ public sealed class ScanService(EngineContext ctx)
         try
         {
             var connector = ctx.Source(account);
+            // Taken before the folders are asked for: whatever is discovered was there after this position.
+            var discoverySeq = Store.NextSeq();
             var folders = await connector.ListFoldersAsync(ct);
             var before = ctx.Mapping;
             var known = Store.Folders(account.Id);
@@ -68,9 +70,94 @@ public sealed class ScanService(EngineContext ctx)
             var subscribe = Store.Folders(account.Id).Where(f => f.Present && ctx.TargetsFor(f, includePaused: true).Count > 0).Select(f => f.ProviderId).ToList();
             if (connector.Capabilities.PushHints && subscribe.Count > 0) await connector.SubscribeAsync(subscribe, ct);
             Store.SetMeta("discovered:" + account.Id, Store.Now.ToString());
+            Store.SetMeta(EngineContext.DiscoveredSeqKey(account.Id), discoverySeq.ToString());
             Store.Db.Exec("DELETE FROM meta WHERE key=?", "rediscover:" + account.Id);
         }
         finally { gate.Release(); }
+    }
+
+    /// <summary>
+    /// Look for departed messages in the folders outside a replication set's selection (<see cref="EngineContext.FoldersOutside"/>),
+    /// by correlation key. A message that left the mapped folders and is found there was moved out of the
+    /// selection: it is recorded as such and is never proposed for deletion. For the others the result says
+    /// whether every one of those folders could be read completely, because only then is "in no other folder"
+    /// known. The folders are read like any other (listing and metadata, never content); nothing about the
+    /// mail in them is stored. When an account cannot be asked at all, nothing is concluded and the look is
+    /// made again later. Returns the number of messages a conclusion was recorded for.
+    /// </summary>
+    public async Task<int> LookElsewhereAsync(ReplicationSet set, IReadOnlyList<ItemRow> departed, CancellationToken ct)
+    {
+        if (departed.Count == 0) return 0;
+        var keys = departed.Select(i => i.CorrKey).ToHashSet();
+        var found = new Dictionary<string, FolderRow>();
+        var accounts = new Dictionary<string, SourceAccount>();
+        foreach (var id in ctx.AccountsOf(set.Id))
+        {
+            // An account that cannot be asked now leaves the question open for all of them.
+            if (Store.SourceAccount(id) is not { Enabled: true } account || ctx.SourceBreaker(id).Blocks(ctx.Now)) return 0;
+            accounts[id] = account;
+        }
+        var outside = ctx.FoldersOutside(set.Id);
+        bool everythingRead = true, asked = true;
+        var read = 0;
+        foreach (var folder in outside)
+        {
+            if (found.Count == keys.Count) break;                // each of them has been found somewhere: no need to read on
+            var account = accounts[folder.AccountId];
+            var gate = ctx.LockFor("scan:" + folder.Id);
+            await gate.WaitAsync(ct);
+            try
+            {
+                var connector = ctx.Source(account);
+                var listing = await connector.ListItemsAsync(folder.ProviderId, ct);
+                if (!listing.Complete) everythingRead = false;
+                foreach (var page in listing.Items.Keys.Chunk(MetadataPage))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    foreach (var meta in await connector.FetchMetadataAsync(folder.ProviderId, page, ct))
+                        if (keys.Contains(meta.CorrelationKey)) found.TryAdd(meta.CorrelationKey, folder);
+                }
+                read++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var cls = ErrorClass.Classify(ex);
+                ctx.Log.Write("warn", $"folder {folder.Id} outside the selection could not be read [{cls}]: {ex.GetType().Name}");
+                if (cls is ErrorClass.Auth or ErrorClass.Unavailable or ErrorClass.Throttled)
+                {
+                    // The account itself does not answer. What was found stands; nothing else is concluded now.
+                    ctx.SourceBreaker(account.Id).Fail(cls, ex.Message, ctx.Now, ctx.Settings, (ex as ThrottledException)?.RetryAfter);
+                    asked = false;
+                    break;
+                }
+                everythingRead = false;                          // this folder cannot be read: what it holds is not known
+            }
+            finally { gate.Release(); }
+        }
+
+        return Store.Db.Tx(() =>
+        {
+            var recorded = 0;
+            foreach (var item in departed)
+            {
+                if (found.TryGetValue(item.CorrKey, out var where))
+                {
+                    if (Store.Db.Exec("UPDATE tracked_item SET departure_cause=?, reason=? WHERE id=? AND state=?", DepartureCause.MovedOutsideSelection,
+                            $"Found in '{where.Path}', a folder that is not mapped: moved out of the selection, not deleted. Destination copy retained.", item.Id, ItemState.Departed) == 0) continue;
+                    if (Store.BindingForItem(item.Id) is { } binding)
+                        Store.AddEvidence(binding.Id, "source-moved-out", $"the source message is in '{where.Path}', a folder outside the selection; this is not a deletion and the destination copy is retained");
+                    recorded++;
+                }
+                else if (asked)
+                    recorded += Store.Db.Exec("UPDATE tracked_item SET elsewhere=? WHERE id=? AND state=? AND elsewhere=?",
+                        everythingRead ? SeenElsewhere.InNoOtherFolder : SeenElsewhere.NotKnown, item.Id, ItemState.Departed, SeenElsewhere.NotLookedFor);
+            }
+            if (asked) Store.SetMeta(EngineContext.LookedElsewhereKey(set.Id), Store.Now.ToString());
+            if (read > 0 || found.Count > 0)
+                Store.Activity(null, null, "looked-elsewhere", "observed",
+                    detail: $"replication set '{set.Name}': {read} folder(s) outside the selection read for {departed.Count} message(s) that left the mapped folders; {found.Count} found there (moved, not deleted)");
+            return recorded;
+        });
     }
 
     private static string FolderScope(FolderRow f) => $"src:{f.AccountId}:folder:{f.Id}";

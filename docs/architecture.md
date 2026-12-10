@@ -122,6 +122,33 @@ offering, and mail in a folder that is no longer listed (deleted, hidden, permis
 qualifies, whatever the policy. A folder that disappears is reported as an error until it returns or the
 engineer acknowledges it.
 
+Being gone from its own folder is not enough. An item is put into a batch only when all of this holds:
+
+1. **Everything the set covers has been seen completely since the item departed.** Every source account
+   the set maps is configured, enabled and reachable and has had a successful folder discovery, every
+   mapping's folder is visible, and every folder the set covers has completed a listing — each of them
+   begun after the item was recorded as departed. Folders of paused mappings and folders that were never
+   inventoried count like any other, so while one of them has not been listed, nothing is proposed. "After"
+   is decided by the global sequence number (`tracked_item.departed_seq` against `source_folder.start_seq`
+   and the position of the discovery), not by clocks. An account that cannot be read is *unknown*, and
+   unknown is never taken for absence.
+2. **Its correlation key is nowhere in the set**: no occurrence with that key is present, or still being
+   decided, in any covered folder. (Found again in a covered folder, it is a move and the lineage continues.)
+3. **It has been looked for outside the selection.** A message moved out of the selection is not a
+   deletion. The other folders of the set's source accounts — the ones no mapping of the set covers,
+   Deleted Items included — are listed and their message headers read, in memory, to compare correlation
+   keys; nothing about the mail in them is stored. A message found there is recorded as *moved outside the
+   selection* (`departure_cause` 4), its copy is retained, and it is never proposed. Because this reads
+   folders nobody mapped, it is done at most once per full-reconciliation interval per set, and only when
+   there is something to decide.
+
+The text of a batch says exactly what is known. "No longer in any mapped source folder" is always true of
+its items. "Looked for in every other folder of the set's source accounts and not found there either" is
+said only of items for which every one of those folders could be read completely; for the rest the batch
+says that it is not known whether they still exist in a folder that is not mapped. It never says that a
+message no longer exists: another account, or a store that is not configured at all, is beyond what
+MailBridge can see.
+
 ### ADR-6 Ownership: only what MailBridge created is ever moved or soft-deleted
 
 Every destination copy has a `binding` with an ownership: `Created` (uploaded by MailBridge),

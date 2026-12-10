@@ -142,6 +142,184 @@ public class ScanAndScheduleTests
         Assert.Equal(4, rig.Count("SELECT COUNT(*) FROM tracked_item WHERE departure_cause=?", DepartureCause.FolderLost));
     }
 
+    // ---- deletion proposals need a complete view, and a move out of the selection is not a deletion ---------------
+
+    private static ReplicationSet MirrorDeletions(ReplicationSet s) => s with { Switches = s.Switches with { DeletionHandling = true }, SoftDeleteGraceHours = 24 };
+
+    private static long Proposals(Rig rig) => rig.Count("SELECT COUNT(*) FROM approval WHERE kind='soft-delete'");
+
+    private static async Task GraceAsync(Rig rig, int hours = 25)
+    {
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        rig.Time.Advance(TimeSpan.FromHours(hours));
+        await rig.SyncAsync();
+    }
+
+    [Fact]
+    public async Task Message_filed_into_a_mapped_folder_that_was_never_listed_completely_is_not_proposed_for_deletion()
+    {
+        var (rig, src, dst) = Rigs.Abc(ReplicationPolicy.FullMirror, MirrorDeletions);
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("filed, not deleted"));
+        await rig.SyncAsync();
+        // A folder that is mapped but that the source cannot list completely (partly synchronised).
+        src.Folder("Partly").IncompleteListing = true;
+        rig.Map("s", S, "Partly", D, "Partly");
+        src.Deliver("Partly", Mime.Build("listed"));
+        src.Deliver("Partly", Mime.Build("also there but not listed"));
+        src.Move("Inbox", m, "Partly");                          // the user files the message there: it is in the half that is not listed
+        await GraceAsync(rig);
+
+        Assert.Equal(0, Proposals(rig));                         // a folder the set covers has never been seen whole: unknown, not gone
+        Assert.Equal(["filed, not deleted"], dst.Subjects("INBOX"));
+
+        src.Folder("Partly").IncompleteListing = false;          // repaired at the source: the message is found where it was filed
+        rig.Time.AdvanceSeconds(rig.Store.Settings.LightReconcileSeconds + 1);
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        Assert.Equal(0, Proposals(rig));
+        Assert.Contains("filed, not deleted", dst.Subjects("Partly"));   // and its copy follows it
+        Assert.Empty(dst.Subjects("INBOX"));
+        Assert.Equal(0, dst.Count("Deleted Items"));
+    }
+
+    [Fact]
+    public async Task Message_moved_to_another_account_of_the_set_that_cannot_be_read_is_not_proposed_for_deletion()
+    {
+        await using var rig = new Rig();
+        var live = rig.AddSource("live@old.example");
+        var archive = rig.AddSource("archive@old.example");
+        var dst = rig.AddMailbox(D);
+        live.Folder("Inbox"); archive.Folder("Archive");
+        rig.AddSet("s", ReplicationPolicy.FullMirror, MirrorDeletions);
+        rig.Map("s", "live@old.example", "Inbox", D, "INBOX");
+        rig.Map("s", "archive@old.example", "Archive", D, "Archive");
+        var bytes = Mime.Build("archived, not deleted");
+        var m = live.Deliver("Inbox", bytes);
+        await rig.SyncAsync();
+        // The user drags it to the archive store; that store then cannot be read (a disconnected PST).
+        live.Delete("Inbox", m);
+        archive.Deliver("Archive", bytes);
+        archive.Unavailable = true;
+        await GraceAsync(rig);
+
+        Assert.Equal(0, Proposals(rig));                         // an account of the set is unreachable: unknown, so nothing is proposed
+        Assert.Equal(["archived, not deleted"], dst.Subjects("INBOX"));
+
+        archive.Unavailable = false;                             // connected again: the message is found in the archive
+        rig.Time.Advance(TimeSpan.FromMinutes(10));
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        Assert.Equal(0, Proposals(rig));
+        Assert.Equal(["archived, not deleted"], dst.Subjects("Archive"));
+        Assert.Empty(dst.Subjects("INBOX"));
+        Assert.Equal(1, dst.AppendCalls);
+    }
+
+    [Fact]
+    public async Task Nothing_is_proposed_while_a_mapped_folder_has_not_been_listed_since_the_message_left()
+    {
+        var (rig, src, dst) = Rigs.Abc(ReplicationPolicy.FullMirror, MirrorDeletions);
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("filed into a folder that is not being read"));
+        await rig.SyncAsync();
+        rig.Engine.Pause("engineer", mappingId: $"s:{S}:C");     // C was inventoried before, but is not listed while its mapping is paused
+        src.Move("Inbox", m, "C");
+        await GraceAsync(rig);
+        Assert.Equal(0, Proposals(rig));
+
+        rig.Engine.Resume("engineer", mappingId: $"s:{S}:C");
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        Assert.Equal(0, Proposals(rig));
+        Assert.Equal(["filed into a folder that is not being read"], dst.Subjects("C"));
+        Assert.Equal(1, dst.Total);
+    }
+
+    [Fact]
+    public async Task Message_moved_to_a_folder_outside_the_selection_is_not_proposed_for_deletion_and_one_that_is_nowhere_is()
+    {
+        var (rig, src, dst) = Rigs.Abc(ReplicationPolicy.FullMirror, MirrorDeletions);
+        await using var _ = rig;
+        var kept = src.Deliver("Inbox", Mime.Build("kept in a folder that is not migrated"));
+        var deleted = src.Deliver("Inbox", Mime.Build("deleted for good"));
+        await rig.SyncAsync();
+        src.Move("Inbox", kept, "Personal");                     // 'Personal' is not mapped: a move out of the selection
+        src.Delete("Inbox", deleted);
+        await GraceAsync(rig);
+
+        var (items, summary) = Assert.Single(rig.Store.Db.Query("SELECT items, summary FROM approval WHERE kind='soft-delete' AND status='pending'", r => (r.I(0), r.S(1))));
+        Assert.Equal(1, items);                                  // only the message that is in no folder of the account
+        Assert.Contains("no longer in any mapped source folder", summary);
+        Assert.Contains("were not found there either", summary);
+        Assert.DoesNotContain("exist in any", summary);          // what was looked at, never a claim that a message no longer exists
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM tracked_item WHERE state=? AND departure_cause=?", ItemState.Departed, DepartureCause.MovedOutsideSelection));
+        Assert.Equal(1, src.Folder("Personal").Listings);        // the folder outside the selection was read for this...
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM tracked_item i JOIN source_folder f ON f.id=i.folder_id WHERE f.path='Personal'"));   // ...and nothing about its mail was stored
+
+        rig.Engine.Correlation.DecideApproval(rig.Count("SELECT id FROM approval WHERE kind='soft-delete'"), true, "engineer", "customer confirmed");
+        await rig.SyncAsync();
+        Assert.Equal(["deleted for good"], dst.Subjects("Deleted Items"));
+        Assert.Equal(["kept in a folder that is not migrated"], dst.Subjects("INBOX"));   // retained: its source was moved, not deleted
+        rig.Time.Advance(TimeSpan.FromDays(3));
+        await rig.SyncAsync();
+        Assert.Equal(1, Proposals(rig));                         // and it is not proposed later either
+    }
+
+    [Fact]
+    public async Task When_a_folder_outside_the_selection_cannot_be_read_the_proposal_says_what_is_known_and_no_more()
+    {
+        var (rig, src, dst) = Rigs.Abc(ReplicationPolicy.FullMirror, MirrorDeletions);
+        await using var _ = rig;
+        src.Deliver("Elsewhere", Mime.Build("not mapped one"));
+        src.Deliver("Elsewhere", Mime.Build("not mapped two"));
+        src.Folder("Elsewhere").IncompleteListing = true;        // a folder outside the selection that the source cannot list completely
+        var gone = src.Deliver("Inbox", Mime.Build("gone from the mapped folders"));
+        await rig.SyncAsync();
+        src.Delete("Inbox", gone);
+        await GraceAsync(rig);
+
+        var summary = Assert.Single(rig.Store.Db.Query("SELECT summary FROM approval WHERE kind='soft-delete' AND status='pending'", r => r.S(0)));
+        Assert.Contains("no longer in any mapped source folder", summary);
+        Assert.Contains("is not known", summary);                // whether it still exists outside the selection
+        Assert.DoesNotContain("not found there either", summary);
+        Assert.Contains("other folders could not all be read", rig.Store.Db.Scalar<string>("SELECT reason FROM operation WHERE kind=?", OperationKind.SoftDelete));
+        Assert.Equal(["gone from the mapped folders"], dst.Subjects("INBOX"));   // proposed only: nothing moves without the engineer
+    }
+
+    [Fact]
+    public async Task Folders_outside_the_selection_are_read_for_a_proposal_at_most_once_per_full_reconciliation_interval()
+    {
+        var (rig, src, dst) = Rigs.Abc(ReplicationPolicy.FullMirror, MirrorDeletions);
+        await using var _ = rig;
+        src.Deliver("Personal", Mime.Build("not mapped"));
+        var first = src.Deliver("Inbox", Mime.Build("deleted first"));
+        var second = src.Deliver("Inbox", Mime.Build("deleted half a day later"));
+        await rig.SyncAsync();
+        src.Delete("Inbox", first);
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        rig.Time.Advance(TimeSpan.FromHours(12));
+        src.Delete("Inbox", second);
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        rig.Time.Advance(TimeSpan.FromHours(13));                // the first is past its grace period
+        await rig.SyncAsync();
+        Assert.Equal(1, src.Folder("Personal").Listings);
+        Assert.Equal(1, Proposals(rig));
+        rig.Time.Advance(TimeSpan.FromHours(12));                // so is the second now, half a day after the folder was read
+        await rig.SyncAsync();
+        Assert.Equal(1, src.Folder("Personal").Listings);        // not read again yet
+        Assert.Equal(1, Proposals(rig));
+        rig.Time.Advance(TimeSpan.FromHours(13));
+        await rig.SyncAsync();
+        Assert.Equal(2, src.Folder("Personal").Listings);
+        Assert.Equal(2, Proposals(rig));
+        Assert.Equal(2, dst.Count("INBOX"));
+    }
+
     [Fact]
     public async Task Folder_hidden_by_permission_loss_causes_no_moves_or_deletions_is_reported_and_recovers_without_duplicates()
     {

@@ -12,6 +12,7 @@ public static class Migrations
         (1, "initial schema", V1),
         (2, "pending moves, departure causes, listing schedule, operation ordering", V2),
         (3, "upload queue bounded per set and mailbox", V3),
+        (4, "evidence for deletion proposals", V4),
     ];
 
     public static int Apply(Database db)
@@ -275,5 +276,22 @@ public static class Migrations
         -- for another: the folders of a mailbox that has room are read directly.
         DROP INDEX ix_item_upload_wanted;
         CREATE INDEX ix_item_upload_wanted ON tracked_item(set_id, lane, folder_id, received DESC) WHERE upload_wanted = 1 AND state = 0;
+        """;
+
+    private const string V4 = """
+        -- Position in the global sequence at which the occurrence was recorded as having left the monitored
+        -- scope. A deletion is only ever proposed once every folder its replication set covers has completed a
+        -- listing that began after this position (source_folder.start_seq), so the order never depends on the clock.
+        ALTER TABLE tracked_item ADD COLUMN departed_seq INTEGER NOT NULL DEFAULT 0;
+        -- Occurrences that departed before this column existed count as departed now: everything has to be
+        -- listed again before any of them can be proposed.
+        UPDATE tracked_item SET departed_seq = IFNULL((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq'), 0) WHERE state = 2;
+
+        -- SeenElsewhere: what looking for the departed message in the folders outside the selection established
+        -- (0 not looked for, 1 in no other folder, 2 not known). 0 never leads to a proposal.
+        ALTER TABLE tracked_item ADD COLUMN elsewhere INTEGER NOT NULL DEFAULT 0;
+
+        -- Departed occurrences per set by time: the candidates for a proposal are read without reading the inventory.
+        CREATE INDEX ix_item_departed ON tracked_item(set_id, departed_at) WHERE state = 2;
         """;
 }

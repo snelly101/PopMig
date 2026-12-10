@@ -261,6 +261,25 @@ public sealed class EngineContext : IAsyncDisposable
         RequestReplan();
     }
 
+    /// <summary>Where the position in the global sequence of an account's newest successful folder discovery is kept.</summary>
+    public static string DiscoveredSeqKey(string accountId) => "discoveredSeq:" + accountId;
+
+    /// <summary>Where the time of a set's last look for departed messages outside its selection is kept.</summary>
+    public static string LookedElsewhereKey(string setId) => "lookedElsewhere:" + setId;
+
+    /// <summary>The source accounts a replication set has a mapping for.</summary>
+    public IReadOnlyList<string> AccountsOf(string setId) => Mappings.Where(m => m.SetId == setId).Select(m => m.SourceAccountId).Distinct().ToList();
+
+    /// <summary>
+    /// The folders outside a set's selection: present folders that can hold mail, in the source accounts the
+    /// set maps, that the set does not cover. A message that leaves the mapped folders may have gone there.
+    /// </summary>
+    public IReadOnlyList<FolderRow> FoldersOutside(string setId)
+    {
+        var coverage = Coverage(setId);
+        return AccountsOf(setId).SelectMany(a => Store.Folders(a)).Where(f => f.Present && f.Selectable && !coverage.ContainsKey(f.Id)).ToList();
+    }
+
     public static SourceFolderRef ToRef(FolderRow f) => new(f.AccountId, f.ProviderId, f.Path, f.Special, f.Selectable);
 
     /// <summary>Active (enabled, unpaused) sets with the target a folder resolves to in each.</summary>

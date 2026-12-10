@@ -14,7 +14,7 @@ make writes to Microsoft 365 safe to interrupt. Source: `src/MailBridge.Storage/
 | --- | --- |
 | File | `%LocalAppData%\SnelsonServer\MailBridge\state.db` (plus `-wal` and `-shm` files) |
 | Engine | SQLite, write-ahead log, `synchronous=FULL`, foreign keys on |
-| Schema version | 3. Recorded in `schema_version(version, name, applied_at)`. Migrations are forward-only and applied in place at start: 1 initial schema; 2 pending moves, departure causes, listing schedule, operation ordering (new columns and indexes only; existing rows are kept, and `operation.account_id` is filled in from each item's folder); 3 upload queue bounded per set and mailbox (two indexes are rebuilt with more columns: `ix_operation_set` gains `mailbox_id`, `ix_item_upload_wanted` is ordered by folder; no data changes). |
+| Schema version | 4. Recorded in `schema_version(version, name, applied_at)`. Migrations are forward-only and applied in place at start: 1 initial schema; 2 pending moves, departure causes, listing schedule, operation ordering (new columns and indexes only; existing rows are kept, and `operation.account_id` is filled in from each item's folder); 3 upload queue bounded per set and mailbox (two indexes are rebuilt with more columns: `ix_operation_set` gains `mailbox_id`, `ix_item_upload_wanted` is ordered by folder; no data changes); 4 evidence for deletion proposals (`tracked_item.departed_seq` and `tracked_item.elsewhere`, index `ix_item_departed`; occurrences that had already departed get the current sequence position, so everything is listed again before any of them can be proposed). |
 | Newer database, older program | Refused at start: "The migration database is at schema version N, but this build only understands up to M…". There is no downgrade. |
 | Timestamps | Integer, Unix milliseconds, UTC |
 | Structured values | Configuration objects are stored as JSON in a `json` column, with the property names of the code (`SafetyStop`). The control channel and exported configuration use the camel-case form (`safetyStop`), which is how settings are named in this documentation. |
@@ -89,7 +89,9 @@ erDiagram
         int disposition
         int move_pending
         int upload_wanted
-        int departure_cause }
+        int departure_cause
+        int departed_seq
+        int elsewhere }
     binding { int id PK
         int tracked_item_id
         text mailbox_id
@@ -142,7 +144,7 @@ erDiagram
 
 | Table | Key columns | Purpose |
 | --- | --- | --- |
-| `meta` | `key`, `value` | Single values: `settings` (engine settings JSON), `job`, `paused` (global pause), `seq` (observation sequence), `heartbeat`, `monitoringGap` (`from\|to\|sequence` of a gap that is not reconciled yet; removed once every monitored folder has completed a listing that started after it), `lastFullReconcile` (when the daily full reconciliation last started), `lastVerification`, `lastScopedVerification`, `discovered:<account>`, `rediscover:<account>`, `entraClientId`. |
+| `meta` | `key`, `value` | Single values: `settings` (engine settings JSON), `job`, `paused` (global pause), `seq` (observation sequence), `heartbeat`, `monitoringGap` (`from\|to\|sequence` of a gap that is not reconciled yet; removed once every monitored folder has completed a listing that started after it), `lastFullReconcile` (when the daily full reconciliation last started), `lastVerification`, `lastScopedVerification`, `discovered:<account>` (time of the last successful folder discovery), `discoveredSeq:<account>` (its position in the sequence), `rediscover:<account>`, `lookedElsewhere:<set>` (when departed messages of a Full Mirror set were last looked for in the folders outside its selection), `entraClientId`. |
 | `source_account` | `id`, `json`, `state`, `last_success`, `last_error` | One source (Outlook store, IMAP, POP3, PST). No secrets: passwords are DPAPI files outside the database. |
 | `target_mailbox` | `id`, `json`, `state`, `last_success`, `last_error`, `caps` | One Exchange Online mailbox; `caps` holds the capabilities last seen (UIDPLUS, MOVE, append limit). No tokens. |
 | `replication_set` | `id`, `json` | Policy, change switches, thresholds, revision. |
@@ -173,7 +175,9 @@ erDiagram
 | `lane` | Live or historical, fixed when first seen. |
 | `observed_at`, `observed_seq`, `first_gen`, `last_gen` | When and in which scan generations it was seen. |
 | `vanished_at`, `departed_at` | Timestamps of the state changes. |
-| `departure_cause` | How the occurrence was found to be gone: 0 not recorded, 1 absent from a complete listing on a source where absence is meaningful, 2 no longer offered by the source (POP3), 3 its folder is no longer visible. **Only cause 1 can ever lead to a soft-delete proposal.** |
+| `departure_cause` | How the occurrence was found to be gone: 0 not recorded, 1 absent from a complete listing on a source where absence is meaningful, 2 no longer offered by the source (POP3), 3 its folder is no longer visible, 4 found afterwards in a folder of its account outside the selection (moved, not deleted). **Only cause 1 can ever lead to a soft-delete proposal.** |
+| `departed_seq` | Position in the global sequence (`meta` key `seq`) at which the occurrence was recorded as departed. A soft-delete proposal needs every folder the set covers to have completed a listing that began after it (`source_folder.start_seq`), and a folder discovery of every account of the set after it (`meta` key `discoveredSeq:<account>`). |
+| `elsewhere` | What looking for the departed message in the folders outside the selection established: 0 not looked for (never proposed), 1 in none of them and all could be read, 2 not known because not all could be read (the proposal says so). |
 | `move_pending` | Non-zero while a proven source move still has to be mirrored at the destination. Written in the transaction that relocates the lineage; the move operation is derived from it on every pass. The value is the lowest operation id that can belong to this move. |
 | `upload_wanted` | 1 while the occurrence needs an upload operation that has not been queued: the queue of its set for its destination mailbox was at its bound, its mapping is paused, or an earlier plan fell away and it is to be planned again. |
 
@@ -229,7 +233,8 @@ Enforced by unique indexes, so they hold even after a crash or a programming err
 Indexes that exist for speed, not for rules: `ix_operation_turn (mailbox_id, state, lane, account_id,
 mapping_priority DESC, priority)` lets the next operation be read in the order it is wanted without
 sorting the queue; `ix_operation_item`; `ix_operation_set (set_id, kind, state, mailbox_id)` gives the
-number of uploads waiting per set and mailbox from the index alone; `ix_item_move_pending`,
+number of uploads waiting per set and mailbox from the index alone; `ix_item_departed (set_id, departed_at)
+WHERE state = 2` finds the candidates for a deletion proposal without reading the inventory; `ix_item_move_pending`,
 `ix_item_upload_wanted (set_id, lane, folder_id, received DESC)` and `ix_operation_declined` (partial)
 make the per-pass derivation of pending work proportional to the work that is pending. Items that wait
 for an upload are read per source folder, newest first, so mail that waits for a mailbox whose queue is

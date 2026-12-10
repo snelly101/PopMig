@@ -265,6 +265,21 @@ public sealed class MigrationEngine : IAsyncDisposable
         finally { _correlateGate.Release(); }
     }
 
+    /// <summary>
+    /// Full Mirror only: before a deletion can be proposed, the message is looked for in the folders outside the
+    /// selection, because a message moved out of the selection is not a deletion. This reads the source, so it
+    /// runs outside the correlation pass; the next pass proposes what is left. Returns the number of departed
+    /// messages a conclusion was recorded for.
+    /// </summary>
+    public async Task<int> LookForDeparturesElsewhereAsync(CancellationToken ct)
+    {
+        if (Store.GlobalPause) return 0;
+        var recorded = 0;
+        foreach (var (set, departed) in Correlation.DeparturesToLookForElsewhere())
+            recorded += await Scanner.LookElsewhereAsync(set, departed, ct);
+        return recorded;
+    }
+
     /// <summary>True when a folder with a rescan request could be scanned right now (its account is reachable and no back-off applies).</summary>
     private bool RequestedScanIsDue()
     {
@@ -288,6 +303,7 @@ public sealed class MigrationEngine : IAsyncDisposable
                 progressed |= await AccountCycleAsync(account, forceScan && round == 0, ct);
             var summary = await CorrelateAsync(ct);
             progressed |= summary.Progress;
+            progressed |= await LookForDeparturesElsewhereAsync(ct) > 0;
             progressed |= await Executor.FulfilContentRequestsAsync(ct) > 0;
             foreach (var mailbox in Store.TargetMailboxes())
                 while (await Executor.ExecuteNextAsync(mailbox, ct)) progressed = true;
@@ -524,6 +540,7 @@ public sealed class MigrationEngine : IAsyncDisposable
                 var sweep = Context.TakeReplanRequest() || sinceSweep.Elapsed >= TimeSpan.FromSeconds(Math.Max(15, Context.Settings.IncrementalPollSeconds));
                 if (sweep) sinceSweep.Restart();
                 var summary = await CorrelateAsync(ct, sweep);
+                if (await LookForDeparturesElsewhereAsync(ct) > 0) Wake();   // the next pass proposes what is left
                 await Executor.FulfilContentRequestsAsync(ct);
                 CloseMonitoringGapIfReconciled();
                 _ = StartDueFullReconcile(ct);

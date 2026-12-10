@@ -265,7 +265,7 @@ public sealed class CorrelationService(EngineContext ctx)
         Db.Exec("UPDATE observation SET tracked_item_id=?, detail='merged into moved lineage' WHERE tracked_item_id=?", origin.Id, candidate.Id);
         Db.Exec("DELETE FROM tracked_item WHERE id=?", candidate.Id);
         Db.Exec("""
-            UPDATE tracked_item SET folder_id=?, item_id=?, state=?, vanished_at=NULL, departed_at=NULL, departure_cause=0, flags=?, classified=1, decision='Move', reason=?, last_gen=?
+            UPDATE tracked_item SET folder_id=?, item_id=?, state=?, vanished_at=NULL, departed_at=NULL, departed_seq=0, elsewhere=0, departure_cause=0, flags=?, classified=1, decision='Move', reason=?, last_gen=?
             WHERE id=?
             """, candidate.FolderId, candidate.ItemId, ItemState.Present, candidate.Flags, $"{reason} From '{fromPath}'.", candidate.LastGen, origin.Id);
         Db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id,detail) VALUES(?,?,?,?,?,'moved',?,?)",
@@ -615,9 +615,11 @@ public sealed class CorrelationService(EngineContext ctx)
         if (rows.Count == 0) return 0;
         Db.Tx(() =>
         {
+            // One position in the global sequence for all of them: whatever is listed from now on was listed after they left.
+            var seq = Store.NextSeq();
             foreach (var v in rows)
             {
-                Db.Exec("UPDATE tracked_item SET state=?, departed_at=?, upload_wanted=0, reason=IFNULL(reason,'') || ' Left the monitored scope; destination copy retained.' WHERE id=?", ItemState.Departed, Store.Now, v.Id);
+                Db.Exec("UPDATE tracked_item SET state=?, departed_at=?, departed_seq=?, elsewhere=0, upload_wanted=0, reason=IFNULL(reason,'') || ' Left the monitored scope; destination copy retained.' WHERE id=?", ItemState.Departed, Store.Now, seq, v.Id);
                 CancelPending(v.Id, "source left the monitored scope before upload");
                 var b = Store.BindingForItem(v.Id);
                 if (b != null) Store.AddEvidence(b.Id, "source-departed", "source occurrence no longer in any monitored folder; destination retained");
@@ -647,46 +649,141 @@ public sealed class CorrelationService(EngineContext ctx)
         }
     }
 
+    /// <summary>A departed occurrence that passes every test for a deletion proposal, with what was established outside the selection.</summary>
+    private sealed record Departure(ItemRow Item, SeenElsewhere Elsewhere);
+
+    private static readonly int ItemColumns = Store.ItemCols.Split(',').Length;
+
+    private IEnumerable<ReplicationSet> SetsThatMirrorDeletions() =>
+        Store.Sets().Where(s => s.Enabled && !s.Paused && s.Policy == ReplicationPolicy.FullMirror && s.Switches.DeletionHandling);
+
     /// <summary>
-    /// Full Mirror only: propose (never perform) soft deletion for owned copies whose source message was seen to be
-    /// gone by a complete listing of its folder, on a source where that means something, once the grace period has
-    /// passed and every folder of the source account has been completely scanned since. Mail that merely stopped
-    /// being offered (POP3) and mail in a folder that can no longer be seen never qualifies.
+    /// The position in the global sequence up to which the whole of a replication set has been seen completely:
+    /// every source account of the set is there, enabled and reachable and has had a successful folder discovery,
+    /// every mapping's folder is visible, and every folder the set covers (paused mappings and folders that were
+    /// never inventoried included) has completed a listing. The answer is the oldest of the positions at which
+    /// those discoveries and listings began. Null when any of it is unknown: an account that cannot be read, a
+    /// folder that was never listed completely. Unknown is never taken for absence.
+    /// </summary>
+    private long? SeenCompletelyThrough(ReplicationSet set)
+    {
+        var mappings = ctx.Mappings.Where(m => m.SetId == set.Id).ToList();
+        if (mappings.Count == 0) return null;
+        var coverage = ctx.Coverage(set.Id);
+        var visible = coverage.Values.Select(t => t.Mapping.Id).ToHashSet();
+        if (mappings.Any(m => !visible.Contains(m.Id) && !ctx.Mapping.RootKnown(m))) return null;
+        var through = long.MaxValue;
+        foreach (var accountId in mappings.Select(m => m.SourceAccountId).Distinct())
+        {
+            if (Store.SourceAccount(accountId) is not { Enabled: true }) return null;
+            if (Store.SourceStatus(accountId).State != "connected") return null;
+            if (!long.TryParse(Store.GetMeta(EngineContext.DiscoveredSeqKey(accountId)), out var discovered)) return null;
+            through = Math.Min(through, discovered);
+        }
+        foreach (var folderId in coverage.Keys)
+        {
+            if (Store.Folder(folderId) is not { Present: true, LastCompleteStarted: not null } folder) return null;
+            through = Math.Min(through, folder.StartSeq);
+        }
+        return through == long.MaxValue ? null : through;
+    }
+
+    /// <summary>
+    /// Departed occurrences of a Full Mirror set whose owned destination copy may be proposed for soft deletion,
+    /// as far as the mapped folders are concerned:
+    /// the occurrence was absent from a complete listing of its folder, on a source where that means something,
+    /// and the folder is still visible; the grace period has passed; after it departed, everything the set covers
+    /// on every account of the set has been seen completely (<see cref="SeenCompletelyThrough"/>); and no
+    /// occurrence with its correlation key is present, or still undecided, anywhere in the set. A proposal also
+    /// needs the look outside the selection, which is not made here.
+    /// </summary>
+    private List<Departure> DeparturesThatMayBeProposed(ReplicationSet set)
+    {
+        var cutoff = ctx.Now.AddHours(-set.SoftDeleteGraceHours);
+        var rows = Db.Query($"""
+            SELECT {Store.ItemColsOf("i")}, i.departed_seq, i.elsewhere FROM tracked_item i INDEXED BY ix_item_departed
+            JOIN binding b ON b.tracked_item_id=i.id AND b.ownership=? AND b.state=?
+            JOIN source_folder f ON f.id=i.folder_id AND f.present=1
+            WHERE i.set_id=? AND i.state=2 AND i.departed_at<=? AND i.departure_cause=?
+              AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.tracked_item_id=i.id AND o.kind=?)
+              AND NOT EXISTS (SELECT 1 FROM tracked_item o WHERE o.set_id=i.set_id AND o.corr_key=i.corr_key AND o.id<>i.id AND o.state IN (0,1))
+            """, r => (Item: Store.MapItem(r), DepartedSeq: r.L(ItemColumns), Elsewhere: r.E<SeenElsewhere>(ItemColumns + 1)),
+            Ownership.Created, BindingState.Active, set.Id, cutoff, DepartureCause.AbsentFromCompleteListing, OperationKind.SoftDelete);
+        if (rows.Count == 0) return [];
+        if (SeenCompletelyThrough(set) is not { } through) return [];
+        // Second guard, independent of what was recorded: the account as it is configured now must be one
+        // whose listings prove absence.
+        var meaningful = new Dictionary<long, bool>();
+        return rows.Where(r => r.DepartedSeq < through)
+            .Where(r => meaningful.TryGetValue(r.Item.FolderId, out var ok) ? ok : meaningful[r.Item.FolderId] = AbsenceIsMeaningful(Store.Folder(r.Item.FolderId)?.AccountId))
+            .Select(r => new Departure(r.Item, r.Elsewhere)).ToList();
+    }
+
+    /// <summary>
+    /// The departed messages that still have to be looked for in the folders outside the selection, per set.
+    /// The look reads those folders at the source, so it is made at most once per full-reconciliation interval
+    /// per set; when a set has no folder outside its selection there is nothing to read and nothing to wait for.
+    /// </summary>
+    public IReadOnlyList<(ReplicationSet Set, IReadOnlyList<ItemRow> Items)> DeparturesToLookForElsewhere()
+    {
+        var result = new List<(ReplicationSet, IReadOnlyList<ItemRow>)>();
+        foreach (var set in SetsThatMirrorDeletions())
+        {
+            var open = DeparturesThatMayBeProposed(set).Where(d => d.Elsewhere == SeenElsewhere.NotLookedFor).Select(d => d.Item).ToList();
+            if (open.Count == 0) continue;
+            var looked = long.TryParse(Store.GetMeta(EngineContext.LookedElsewhereKey(set.Id)), out var ms) ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : (DateTimeOffset?)null;
+            if (looked != null && ctx.Now - looked.Value < TimeSpan.FromSeconds(ctx.Settings.FullReconcileSeconds) && ctx.FoldersOutside(set.Id).Count > 0) continue;
+            result.Add((set, open));
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Full Mirror only: propose (never perform) soft deletion for owned copies whose source message has left every
+    /// mapped folder for good, as far as that can be known (<see cref="DeparturesThatMayBeProposed"/>), and that
+    /// has been looked for in the folders outside the selection. A message found there was moved out of the
+    /// selection and is never proposed. The batch says exactly what is known and never claims that a message
+    /// no longer exists. Mail that merely stopped being offered (POP3) and mail in a folder that can no longer be
+    /// seen never qualifies.
     /// </summary>
     public int ProposeSoftDeletes()
     {
         var total = 0;
-        foreach (var set in Store.Sets().Where(s => s.Enabled && !s.Paused && s.Policy == ReplicationPolicy.FullMirror && s.Switches.DeletionHandling))
+        foreach (var set in SetsThatMirrorDeletions())
         {
-            var cutoff = ctx.Now.AddHours(-set.SoftDeleteGraceHours);
-            var rows = Db.Query($"""
-                SELECT {Store.ItemColsOf("i")} FROM tracked_item i
-                JOIN binding b ON b.tracked_item_id=i.id AND b.ownership=? AND b.state=?
-                JOIN source_folder f ON f.id=i.folder_id AND f.present=1
-                WHERE i.set_id=? AND i.state=2 AND i.departed_at<=? AND i.departure_cause=?
-                  AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.tracked_item_id=i.id AND o.kind=?)
-                  AND NOT EXISTS (SELECT 1 FROM source_folder g WHERE g.account_id=f.account_id AND g.present=1 AND (g.last_complete_started IS NULL OR g.last_complete_started < i.departed_at)
-                                  AND EXISTS (SELECT 1 FROM set_folder sf WHERE sf.folder_id=g.id AND sf.set_id=i.set_id))
-                """, Store.MapItem, Ownership.Created, BindingState.Active, set.Id, cutoff, DepartureCause.AbsentFromCompleteListing, OperationKind.SoftDelete);
-            // Second guard, independent of what was recorded: the account as it is configured now must be one
-            // whose listings prove absence.
-            var meaningful = new Dictionary<long, bool>();
-            var items = rows.Where(i => meaningful.TryGetValue(i.FolderId, out var ok) ? ok : meaningful[i.FolderId] = AbsenceIsMeaningful(Store.Folder(i.FolderId)?.AccountId)).ToList();
+            var items = DeparturesThatMayBeProposed(set).Where(d => d.Elsewhere != SeenElsewhere.NotLookedFor).ToList();
             if (items.Count == 0) continue;
             Db.Tx(() =>
             {
-                var summary = $"{items.Count} migrated message(s) in replication set '{set.Name}' no longer exist in any monitored source folder and the {set.SoftDeleteGraceHours}-hour grace period has passed. Approve to move their Microsoft 365 copies to Deleted Items (recoverable). Nothing is purged.";
+                var summary = SoftDeleteSummary(set, items.Count, items.Count(d => d.Elsewhere == SeenElsewhere.InNoOtherFolder));
                 var approval = Db.Insert("INSERT INTO approval(kind,set_id,created,summary,items) VALUES('soft-delete',?,?,?,?)", set.Id, Store.Now, summary, items.Count);
-                foreach (var item in items)
+                foreach (var d in items)
                 {
-                    var b = Store.BindingForItem(item.Id)!;
-                    Store.Enqueue(OperationKind.SoftDelete, item, b.MailboxId, Lane.Move, set.Revision, b.Path, null, "source deleted; awaiting approval", b.Id, OperationState.Blocked, approval);
+                    var b = Store.BindingForItem(d.Item.Id)!;
+                    Store.Enqueue(OperationKind.SoftDelete, d.Item, b.MailboxId, Lane.Move, set.Revision, b.Path, null,
+                        d.Elsewhere == SeenElsewhere.InNoOtherFolder
+                            ? "source message is in no folder of its account any more; awaiting approval"
+                            : "source message is in no mapped folder any more (other folders could not all be read); awaiting approval",
+                        b.Id, OperationState.Blocked, approval);
                 }
                 Store.AddConflict(ConflictKind.SoftDeleteApproval, set.Id, null, null, approval, summary, new { approvalId = approval, items = items.Count });
             });
             total += items.Count;
         }
         return total;
+    }
+
+    /// <summary>The text of a soft-delete batch: what is known about the source messages, and nothing more.</summary>
+    public static string SoftDeleteSummary(ReplicationSet set, int items, int inNoOtherFolder)
+    {
+        var notKnown = items - inNoOtherFolder;
+        var known = $"{items} migrated message(s) in replication set '{set.Name}' are no longer in any mapped source folder, and the {set.SoftDeleteGraceHours}-hour grace period has passed. ";
+        var elsewhere = notKnown == 0
+            ? "They were looked for in every other folder of the set's source accounts and were not found there either. "
+            : inNoOtherFolder == 0
+                ? "Whether they still exist in a folder that is not mapped is not known: not every other folder of the set's source accounts could be read. "
+                : $"{inNoOtherFolder} of them were looked for in every other folder of the set's source accounts and were not found there either. For the other {notKnown} it is not known whether they still exist in a folder that is not mapped: not every other folder could be read. ";
+        return known + elsewhere + "Approve to move their Microsoft 365 copies to Deleted Items (recoverable). Nothing is purged.";
     }
 
     private bool AbsenceIsMeaningful(string? accountId)
