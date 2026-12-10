@@ -136,6 +136,15 @@ A copy that is not in the folder its mapping now names (the mapping was edited, 
 rejected, the copy is not owned) is a *stale location*. It is never repaired silently. It makes a
 verification unclean and blocks cutover until the engineer acknowledges the notice raised for that folder.
 
+Verification runs beside the workers, so the list of a destination folder that it takes once per run can
+be older than a copy MailBridge has uploaded or moved since. A copy that is not in that list is therefore
+never concluded to be gone. Verification takes the lock a write to the folder would hold, reads the
+binding again and looks the message up on the server at the identity recorded then; a binding that moved
+meanwhile is followed to its new folder. Only the server's own answer downgrades a copy to *changed by
+someone else* and raises the conflict. A copy whose move is in flight or uncertain is reported as
+unverified in that run, one whose move was frozen for review as awaiting a decision; neither is blamed on
+anyone.
+
 Read and flagged state are copied only when their switches are on. Categories are not synchronised: IMAP
 has no representation for them, and validation says so when the switch is on.
 

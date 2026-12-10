@@ -135,10 +135,15 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
                             if (uids == null) { v.Unverified++; continue; }
                             if (!uids.Contains(b.Uid))
                             {
-                                // Not where we put it. Record; do not repair, do not re-create.
-                                MarkDestinationChanged(set, item, b);
-                                v.DestinationChanged++;
-                                continue;
+                                // The folder was listed once, earlier in this run, and the ledger was read just now:
+                                // a copy MailBridge uploaded or moved in between is not in that list. Nothing is
+                                // concluded from it. The message is looked up on the server, under the lock a write
+                                // to its folder would hold, against the binding as it is then.
+                                var (found, current) = await LookUpAsync(set, item, b);
+                                if (found == Lookup.Changed) { v.DestinationChanged++; continue; }   // recorded; not repaired, not re-created
+                                if (found == Lookup.AwaitingDecision) { v.AwaitingDecision++; continue; }
+                                if (found != Lookup.Present) { v.Unverified++; continue; }
+                                b = current!;
                             }
                             confirmed = true;
                             if (level == VerifyLevel.Deep && deepLeft != 0)
@@ -242,6 +247,54 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
             return uidCache[key] = uids;
         }
 
+        // A copy that is not in the folder's list. The list may simply be older than the copy, so the answer comes
+        // from the server, read while no write to the folder can be under way, and from the binding as it is then.
+        async Task<(Lookup Found, BindingRow? Current)> LookUpAsync(ReplicationSet set, ItemRow item, BindingRow binding)
+        {
+            for (var attempt = 0; attempt < 4; attempt++)
+            {
+                var conn = await ConnAsync(binding.MailboxId);
+                if (conn == null) return (Lookup.Unknown, null);
+                var l = ctx.LockFor($"dst:{binding.MailboxId}|{binding.Path}".ToLowerInvariant());
+                await l.WaitAsync(ct);
+                try
+                {
+                    var now = Store.BindingForItem(item.Id);
+                    if (now == null) return (Lookup.Unknown, null);                         // detached meanwhile; the next run sees what replaced it
+                    if (!SameIdentity(now, binding)) { binding = now; continue; }           // MailBridge moved it during the run: look where it is now
+                    if (now.Ownership == Ownership.UserModified || now.State == BindingState.Missing) return (Lookup.Changed, now);
+                    // A write to this copy whose outcome is not settled: where the copy is, is exactly what is being worked out.
+                    if (Db.Scalar<long>("SELECT COUNT(*) FROM operation WHERE tracked_item_id=? AND kind IN (?,?) AND state IN (?,?)",
+                            item.Id, OperationKind.Move, OperationKind.SoftDelete, OperationState.InFlight, OperationState.Uncertain) > 0) return (Lookup.Unknown, now);
+                    if (Db.Scalar<long>("SELECT COUNT(*) FROM conflict WHERE tracked_item_id=? AND kind=? AND status=?", item.Id, ConflictKind.UncertainWrite, ConflictStatus.Open) > 0)
+                        return (Lookup.AwaitingDecision, now);
+
+                    var folder = await index.SyncAsync(conn, binding.MailboxId, binding.Path, create: false, ct);
+                    now = Store.BindingForItem(item.Id);                                    // an identifier reset found by the sync re-locates or downgrades it
+                    if (now == null) return (Lookup.Unknown, null);
+                    if (!SameIdentity(now, binding)) { binding = now; continue; }
+                    var message = folder == null || folder.UidValidity != now.UidValidity ? null : await conn.FetchOneAsync(now.Path, now.Uid, ct);
+                    if (message != null && (now.HeaderFp == null || message.HeaderFingerprint == now.HeaderFp))
+                    {
+                        if (uidCache.TryGetValue(now.MailboxId + "|" + now.Path, out var listed)) listed?.Add(now.Uid);
+                        return (Lookup.Present, now);
+                    }
+                    // Not where we put it, by the server's own answer. Record; do not repair, do not re-create.
+                    return (MarkDestinationChanged(set, item, now) ? Lookup.Changed : Lookup.Unknown, now);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    ctx.Log.Write("warn", $"verification could not look up a message in '{binding.Path}': {ex.GetType().Name}");
+                    return (Lookup.Unknown, null);
+                }
+                finally { l.Release(); }
+            }
+            return (Lookup.Unknown, null);   // it kept moving: nothing is concluded in this run
+
+            static bool SameIdentity(BindingRow a, BindingRow b) =>
+                a.Id == b.Id && a.MailboxId == b.MailboxId && PathUtil.Equal(a.Path, b.Path) && a.UidValidity == b.UidValidity && a.Uid == b.Uid;
+        }
+
         async Task<IReadOnlyList<string>?> DeepCompareAsync(FolderRow folder, ItemRow item, BindingRow b, CancellationToken token)
         {
             try
@@ -266,15 +319,34 @@ public sealed class Verifier(EngineContext ctx, TargetIndex index, Func<TargetMa
 
     private bool WantsUpload(long itemId) => Db.Scalar<long>("SELECT upload_wanted FROM tracked_item WHERE id=?", itemId) != 0;
 
-    private void MarkDestinationChanged(ReplicationSet set, ItemRow item, BindingRow b)
+    /// <summary>What looking a copy up on the server, under its folder's lock, established.</summary>
+    private enum Lookup
     {
-        Db.Tx(() =>
+        /// <summary>The message is at the identity the binding records now.</summary>
+        Present,
+        /// <summary>The server no longer has it there, or has something else there: someone changed the destination.</summary>
+        Changed,
+        /// <summary>A write to the copy was frozen for review; its place is the engineer's question.</summary>
+        AwaitingDecision,
+        /// <summary>Nothing could be established in this run (unreachable, a write still unsettled, the copy kept moving).</summary>
+        Unknown,
+    }
+
+    /// <summary>
+    /// Record that a copy is no longer where MailBridge put it. Only for the binding exactly as the caller read
+    /// it: one that has moved on since is left alone. Returns false when nothing was recorded.
+    /// </summary>
+    private bool MarkDestinationChanged(ReplicationSet set, ItemRow item, BindingRow b)
+    {
+        return Db.Tx(() =>
         {
-            Db.Exec("UPDATE binding SET state=?, ownership=CASE WHEN ownership=? THEN ? ELSE ownership END WHERE id=?", BindingState.Missing, Ownership.Created, Ownership.UserModified, b.Id);
-            Store.AddEvidence(b.Id, "destination-changed", $"verification: UID {b.Uid} is no longer in '{b.Path}'");
+            if (Db.Exec("UPDATE binding SET state=?, ownership=CASE WHEN ownership=? THEN ? ELSE ownership END WHERE id=? AND tracked_item_id=? AND mailbox_id=? AND path=? AND uidvalidity=? AND uid=?",
+                    BindingState.Missing, Ownership.Created, Ownership.UserModified, b.Id, item.Id, b.MailboxId, b.Path, (long)b.UidValidity, (long)b.Uid) == 0) return false;
+            Store.AddEvidence(b.Id, "destination-changed", $"verification: UID {b.Uid} is no longer in '{b.Path}' (looked up on the server)");
             Store.AddConflict(ConflictKind.DestinationChanged, set.Id, item.Id, b.Id, null,
                 $"A migrated message is no longer in '{b.Path}' in Microsoft 365. It was moved or deleted there by someone else. MailBridge keeps that change and will not re-create or move it.",
                 new { lastKnownDestination = b.Path, uid = b.Uid });
+            return true;
         });
     }
 

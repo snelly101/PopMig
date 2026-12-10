@@ -355,6 +355,110 @@ public class OwnershipAndRecoveryTests
         Assert.False((await rig.Engine.VerifyAsync(VerifyLevel.Standard, default)).Clean);   // the copy is not where the source now is: reported
     }
 
+    // ---- verification beside running work -------------------------------------------------------------------
+
+    /// <summary>
+    /// Folders 'Earlier' and 'Later' of the source both arrive in the destination folder 'Filed'. A verification
+    /// lists 'Filed' when it starts on 'Earlier' (five messages, each slow to compare) and reaches 'Later' afterwards.
+    /// </summary>
+    private static async Task<(Rig Rig, SyntheticStore Src, SyntheticMailbox Dst)> TwoFoldersIntoOneAsync()
+    {
+        var rig = new Rig();
+        var src = rig.AddSource(S);
+        var dst = rig.AddMailbox(D);
+        rig.AddSet("s");
+        foreach (var f in new[] { "Inbox", "Earlier", "Later" }) src.Folder(f);
+        rig.Map("s", S, "Inbox", D, "INBOX");
+        rig.Map("s", S, "Earlier", D, "Filed");
+        rig.Map("s", S, "Later", D, "Filed");
+        for (var i = 0; i < 5; i++) src.Deliver("Earlier", Mime.Build($"filed long ago {i}"));
+        await rig.SyncAsync();
+        return (rig, src, dst);
+    }
+
+    [Fact]
+    public async Task Copy_uploaded_while_a_verification_runs_is_not_taken_for_one_that_someone_removed()
+    {
+        var (rig, src, dst) = await TwoFoldersIntoOneAsync();
+        await using var _ = rig;
+        src.Deliver("Later", Mime.Build("arrives during the verification"), received: rig.Time.GetUtcNow());
+        await rig.ScanAndCorrelateAsync();                       // planned, not uploaded yet
+        Assert.Equal(1, rig.Ops(OperationKind.Upload, OperationState.Planned));
+
+        src.FetchDelay = TimeSpan.FromMilliseconds(300);         // a deep comparison takes a while per message
+        var verify = Task.Run(() => rig.Engine.VerifyAsync(VerifyLevel.Deep, default));
+        await Rigs.UntilAsync(() => src.Fetches.Now >= 1);       // 'Filed' has been listed; the first message is being compared
+        await rig.ExecuteAsync(D);                               // a worker uploads the new message into 'Filed' meanwhile
+        var report = await verify;
+
+        Assert.Equal(6, dst.Count("Filed"));
+        Assert.Equal(0, rig.OpenConflicts(ConflictKind.DestinationChanged));
+        Assert.Equal(6, rig.Bindings(Ownership.Created));        // nothing was downgraded on the strength of an old list
+        Assert.Equal(0, report.Folders.Sum(f => f.DestinationChanged));
+        Assert.Equal(6, report.Folders.Sum(f => f.Migrated));    // the new copy was looked up on the server and found
+        Assert.True(report.Clean);
+    }
+
+    [Fact]
+    public async Task Copy_moved_by_mailbridge_while_a_verification_runs_is_not_taken_for_one_that_someone_moved()
+    {
+        var (rig, src, dst) = await TwoFoldersIntoOneAsync();
+        await using var _ = rig;
+        var filed = src.Deliver("Inbox", Mime.Build("filed during the verification"));
+        await rig.SyncAsync();
+        src.Move("Inbox", filed, "Later");
+        await rig.ScanAndCorrelateAsync();                       // the move of its copy from INBOX to 'Filed' is planned
+        Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Planned));
+
+        src.FetchDelay = TimeSpan.FromMilliseconds(300);
+        var verify = Task.Run(() => rig.Engine.VerifyAsync(VerifyLevel.Deep, default));
+        await Rigs.UntilAsync(() => src.Fetches.Now >= 1);       // 'Filed' has been listed without the copy
+        await rig.ExecuteAsync(D);                               // the move runs: the copy gets a new identity in 'Filed'
+        Assert.Equal(1, dst.MoveCalls);
+        var report = await verify;
+
+        Assert.Equal(6, dst.Count("Filed"));
+        Assert.Equal(0, dst.Count("INBOX"));
+        Assert.Equal(0, rig.OpenConflicts(ConflictKind.DestinationChanged));
+        Assert.Equal(6, rig.Bindings(Ownership.Created));
+        Assert.Equal(0, rig.Bindings(Ownership.UserModified));
+        Assert.Equal(0, report.Folders.Sum(f => f.DestinationChanged));
+        Assert.True(report.Clean);
+    }
+
+    [Fact]
+    public async Task Copy_that_really_is_gone_is_still_reported_and_one_whose_move_is_unsettled_is_left_for_the_next_run()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        src.Deliver("Inbox", Mime.Build("removed in Microsoft 365"));
+        var moves = src.Deliver("Inbox", Mime.Build("move without an answer"));
+        await rig.SyncAsync();
+        var removed = dst.Folders["INBOX"].Messages.Single(m => Rigs.Subject(m) == "removed in Microsoft 365").Uid;
+
+        // 1. MailBridge moves a copy and never hears back: the operation is uncertain, the binding still names the old place.
+        dst.NextMove = Fault.FailAfter;
+        src.Move("Inbox", moves, "A");
+        await rig.ScanAndCorrelateAsync();
+        await rig.ExecuteAsync(D, 1);
+        Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Uncertain));
+        // 2. Someone deletes the other copy in Microsoft 365.
+        dst.UserDelete("INBOX", removed);
+
+        var report = await rig.Engine.VerifyAsync(VerifyLevel.Standard, default);
+        Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));     // the one someone removed: reported, as before
+        Assert.Equal(1, rig.Bindings(Ownership.UserModified));
+        Assert.Equal(1, rig.Bindings(Ownership.Created));                        // MailBridge's own unsettled move is not blamed on anyone
+        Assert.Equal(1, report.Folders.Sum(f => f.DestinationChanged));
+        Assert.Equal(1, report.Folders.Sum(f => f.Unverified));
+        Assert.False(report.Clean);
+
+        rig.Time.Advance(TimeSpan.FromMinutes(40));
+        await rig.SyncAsync();                                                   // the move is inspected and settled
+        Assert.Equal(["move without an answer"], dst.Subjects("A"));
+        Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Verified));
+    }
+
     // ---- read and flagged state --------------------------------------------------------------------------
 
     [Fact]
