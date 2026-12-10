@@ -28,10 +28,21 @@ public sealed class Database : IDisposable
         Path = path;
         var cs = new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false, ForeignKeys = true }.ToString();
         _conn = new SqliteConnection(cs);
-        _conn.Open();
-        // FULL: the operation journal must survive power loss, since it is what prevents blind retries.
-        foreach (var pragma in new[] { "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL", "PRAGMA busy_timeout=15000", "PRAGMA temp_store=MEMORY" })
-            Exec(pragma);
+        try
+        {
+            _conn.Open();
+            // FULL: the operation journal must survive power loss, since it is what prevents blind retries.
+            foreach (var pragma in new[] { "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL", "PRAGMA busy_timeout=15000", "PRAGMA temp_store=MEMORY" })
+                Exec(pragma);
+        }
+        catch
+        {
+            // A file that is not a database fails at the first statement, after the file was opened. Let go of it:
+            // on Windows an open handle would stop anyone (including "remove local state") from deleting the file.
+            _conn.Dispose();
+            SqliteConnection.ClearAllPools();
+            throw;
+        }
     }
 
     public static long Now(TimeProvider time) => time.GetUtcNow().ToUnixTimeMilliseconds();
