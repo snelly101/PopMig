@@ -23,23 +23,59 @@ public sealed class CorrelationService(EngineContext ctx)
     private Database Db => ctx.Store.Db;
 
     /// <summary>State of one pass over one replication set.</summary>
-    private sealed class Pass(Store store, ReplicationSet set, long room)
+    private sealed class Pass(Store store, ReplicationSet set, long bound, Func<Dictionary<string, long>> countQueued)
     {
         private readonly Dictionary<long, FolderRow?> _folders = new();
+        private Dictionary<string, long>? _queued;
         public ReplicationSet Set { get; } = set;
-        /// <summary>Free places in the set's upload queue for historical work. Live mail never consults it.</summary>
-        public long Room = room;
         public int News, Copies, Moves, Ambiguous, Deferred, Planned;
         /// <summary>Folder rows are read when first needed, so a folder discovered while the pass runs is simply found.</summary>
         public FolderRow? Folder(long id) => _folders.TryGetValue(id, out var f) ? f : _folders[id] = store.Folder(id);
+
+        /// <summary>
+        /// Free places for historical uploads to one destination mailbox. The bound is kept per replication set
+        /// and mailbox, and only uploads that can run are counted (see <see cref="QueuedUploads"/>). Live mail
+        /// never consults it. The count is read when a pass first needs it.
+        /// </summary>
+        public long Room(string mailboxId) => bound - (_queued ??= countQueued()).GetValueOrDefault(mailboxId);
+
+        public void Took(string mailboxId) => (_queued ??= countQueued())[mailboxId] = _queued.GetValueOrDefault(mailboxId) + 1;
     }
 
     private sealed record OpBrief(long Id, OperationState State, string? Reason);
 
-    private Pass NewPass(ReplicationSet set)
+    /// <summary>What became of an occurrence that was to be planned.</summary>
+    private enum Planning
     {
-        var queued = Db.Scalar<long>("SELECT COUNT(*) FROM operation WHERE set_id=? AND kind=? AND state IN (0,4)", set.Id, OperationKind.Upload);
-        return new Pass(Store, set, Math.Max(1, ctx.Settings.MaxQueuedUploadsPerSet) - queued);
+        /// <summary>An upload operation was queued.</summary>
+        Queued,
+        /// <summary>History that has to wait: its mapping is paused, or the queue for its mailbox is at its bound. It is marked as wanting an upload.</summary>
+        Waiting,
+        /// <summary>Nothing to queue: left out on purpose, no longer in scope, or an operation for it exists already.</summary>
+        NotNeeded,
+    }
+
+    private Pass NewPass(ReplicationSet set) => new(Store, set, Math.Max(1, ctx.Settings.MaxQueuedUploadsPerSet), () => QueuedUploads(set));
+
+    /// <summary>
+    /// Uploads of a set that wait in the queue, per destination mailbox, counting only those that can run. An
+    /// upload of a paused mapping cannot: it is left out, so that it never takes the place of work that can.
+    /// Uploads to a mailbox that cannot be written to (sign-in needed, over quota, unreachable) only ever fill
+    /// that mailbox's own share, because the bound is kept per mailbox.
+    /// </summary>
+    private Dictionary<string, long> QueuedUploads(ReplicationSet set)
+    {
+        var queued = Db.Query("SELECT mailbox_id, COUNT(*) FROM operation WHERE set_id=? AND kind=0 AND state IN (0,4) GROUP BY mailbox_id", r => (Mailbox: r.S(0), Count: r.L(1)), set.Id)
+            .ToDictionary(x => x.Mailbox, x => x.Count);
+        if (queued.Count == 0) return queued;
+        var paused = ctx.Coverage(set.Id).Where(c => c.Value.Mapping.Paused).Select(c => c.Key).ToList();
+        foreach (var chunk in paused.Chunk(300))
+            foreach (var (mailbox, count) in Db.Query($"""
+                SELECT o.mailbox_id, COUNT(*) FROM operation o JOIN tracked_item i ON i.id=o.tracked_item_id
+                WHERE o.set_id=? AND o.kind=0 AND o.state IN (0,4) AND i.folder_id IN ({string.Join(",", chunk)}) GROUP BY o.mailbox_id
+                """, r => (r.S(0), r.L(1)), set.Id))
+                queued[mailbox] = queued.GetValueOrDefault(mailbox) - count;
+        return queued;
     }
 
     /// <param name="sweep">
@@ -101,6 +137,10 @@ public sealed class CorrelationService(EngineContext ctx)
         if (candidates.Count == 0) return;
         var newestCandidate = candidates.Max(i => i.ObservedSeq);
         var mapping = ctx.Mapping;
+        // Once every candidate has been known for the settlement window, a peer in a folder that is not read any
+        // more is no longer waited for: its state is unknown and will stay unknown.
+        var settled = ctx.Now - candidates.Max(i => i.ObservedAt) >= TimeSpan.FromSeconds(set.SettlementSeconds);
+        var notRead = new HashSet<long>();
 
         var corr = group.Select(i =>
         {
@@ -115,9 +155,13 @@ public sealed class CorrelationService(EngineContext ctx)
                 var sameFolder = candidates.All(cand => cand.FolderId == i.FolderId);
                 fresh = sameFolder ? f.FinishSeq >= newestCandidate : f.StartSeq > newestCandidate;
             }
+            // The fresh scan that would confirm this peer will not come: nothing lists its folder any more.
+            var cannotBeConfirmed = i.Classified && i.State == ItemState.Present && !fresh && !WillBeReadAgain(f, target);
+            if (cannotBeConfirmed) notRead.Add(i.FolderId);
             return new CorrItem
             {
                 Id = i.Id, FolderId = i.FolderId, State = i.State, Classified = i.Classified,
+                LocationUnknown = settled && cannotBeConfirmed,
                 TargetKey = target == null ? null : $"{target.TargetMailboxId}|{target.TargetPath.ToLowerInvariant()}",
                 // A message the user has since moved at the destination still continues its lineage, so it is never re-created.
                 OwnedBinding = b is { Ownership: Ownership.Created or Ownership.UserModified } && b.State != BindingState.SoftDeleted,
@@ -130,7 +174,9 @@ public sealed class CorrelationService(EngineContext ctx)
         }).ToList();
 
         var result = Correlator.Decide(corr, candidates.All(i => i.CorrStrong));
-        foreach (var folderId in result.FoldersNeedingScan) Db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folderId);
+        foreach (var folderId in result.FoldersNeedingScan.Where(id => !notRead.Contains(id))) Db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folderId);
+        // Held only by folders that are not read any more: what the candidate waits for is the settlement window, not a scan.
+        var waitsForSettlement = result.FoldersNeedingScan.Count > 0 && result.FoldersNeedingScan.All(notRead.Contains);
         foreach (var id in result.NeedContentFingerprint) ctx.ContentRequests.TryAdd(id, 0);
 
         foreach (var id in result.Superseded)
@@ -175,12 +221,22 @@ public sealed class CorrelationService(EngineContext ctx)
                     pass.Ambiguous++;
                     break;
                 case Decision.Deferred:
-                    Db.Exec("UPDATE tracked_item SET decision='Deferred', reason=? WHERE id=?", o.Reason, item.Id);
+                    Db.Exec("UPDATE tracked_item SET decision='Deferred', reason=? WHERE id=?", waitsForSettlement
+                        ? "The folder that held the same message is not read any more (its mapping was removed or is paused, or its account is disabled). Once the settlement window has passed, this occurrence is migrated on its own."
+                        : o.Reason, item.Id);
                     pass.Deferred++;
                     break;
             }
         }
     }
+
+    /// <summary>
+    /// Whether a scan can still be expected to list a folder for this set: the folder is there, a mapping of the
+    /// set that is not paused covers it, and its account is configured and enabled. An account that is merely
+    /// unreachable at the moment is read again when it returns, so its folders are waited for.
+    /// </summary>
+    private bool WillBeReadAgain(FolderRow? folder, ResolvedTarget? target) =>
+        folder is { Present: true, Selectable: true } && target is { Mapping.Paused: false } && Store.SourceAccount(folder.AccountId) is { Enabled: true };
 
     private void Classify(ItemRow item, string decision, string reason) =>
         Db.Exec("UPDATE tracked_item SET classified=1, decision=?, reason=? WHERE id=?", decision, reason, item.Id);
@@ -193,24 +249,26 @@ public sealed class CorrelationService(EngineContext ctx)
 
     /// <summary>
     /// Queue the upload of a classified occurrence to the folder its location resolves to now. Historical work
-    /// respects the bound on the set's queue: when it is full the occurrence is marked as wanting an upload and
-    /// is queued as the queue drains. Returns true when an operation was queued.
+    /// respects the bound on the queue for its destination mailbox, and is not queued at all while its mapping
+    /// is paused: the occurrence is then marked as wanting an upload and is queued when there is room, or when
+    /// the mapping runs again. Nothing is dropped, and work that cannot run never takes the place of work that can.
     /// </summary>
-    private bool PlanUpload(Pass pass, ItemRow item, Lane? lane = null, string reason = "upload to mapped folder")
+    private Planning PlanUpload(Pass pass, ItemRow item, Lane? lane = null, string reason = "upload to mapped folder")
     {
-        if (item.Disposition != Disposition.None) return false;
+        if (item.Disposition != Disposition.None) return Planning.NotNeeded;
         var f = pass.Folder(item.FolderId);
         var target = f == null ? null : ctx.Mapping.Resolve(pass.Set.Id, EngineContext.ToRef(f));
-        if (target == null) return false;
+        if (target == null) return Planning.NotNeeded;
         var into = lane ?? item.Lane;
-        if (into == Lane.Historical && pass.Room <= 0)
+        if (into == Lane.Historical && (target.Mapping.Paused || pass.Room(target.TargetMailboxId) <= 0))
         {
-            Db.Exec("UPDATE tracked_item SET upload_wanted=1 WHERE id=?", item.Id);
-            return false;
+            Db.Exec("UPDATE tracked_item SET upload_wanted=1 WHERE id=? AND upload_wanted=0", item.Id);
+            return Planning.Waiting;
         }
         var id = Store.Enqueue(OperationKind.Upload, item, target.TargetMailboxId, into, pass.Set.Revision, null, target.TargetPath, reason, mappingPriority: target.Mapping.Priority);
-        if (id != null && into == Lane.Historical) pass.Room--;
-        return id != null;
+        if (id == null) return Planning.NotNeeded;
+        if (into == Lane.Historical) pass.Took(target.TargetMailboxId);
+        return Planning.Queued;
     }
 
     /// <summary>
@@ -227,7 +285,7 @@ public sealed class CorrelationService(EngineContext ctx)
         Db.Exec("UPDATE observation SET tracked_item_id=?, detail='merged into moved lineage' WHERE tracked_item_id=?", origin.Id, candidate.Id);
         Db.Exec("DELETE FROM tracked_item WHERE id=?", candidate.Id);
         Db.Exec("""
-            UPDATE tracked_item SET folder_id=?, item_id=?, state=?, vanished_at=NULL, departed_at=NULL, departure_cause=0, flags=?, classified=1, decision='Move', reason=?, last_gen=?
+            UPDATE tracked_item SET folder_id=?, item_id=?, state=?, vanished_at=NULL, departed_at=NULL, departed_seq=0, elsewhere=0, departure_cause=0, flags=?, classified=1, decision='Move', reason=?, last_gen=?
             WHERE id=?
             """, candidate.FolderId, candidate.ItemId, ItemState.Present, candidate.Flags, $"{reason} From '{fromPath}'.", candidate.LastGen, origin.Id);
         Db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id,detail) VALUES(?,?,?,?,?,'moved',?,?)",
@@ -238,6 +296,11 @@ public sealed class CorrelationService(EngineContext ctx)
         var binding = Store.BindingForItem(origin.Id);
         var target = toFolder == null ? null : ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(toFolder));
         if (binding == null || target == null) return;
+
+        // Read or flagged between the same two scans as it was filed: the lineage has taken over the new state,
+        // so no later scan will see a difference. The update is planned here, whether or not the copy has to move.
+        if (binding is { Ownership: Ownership.Created, State: BindingState.Active } && ((origin.Flags ^ moved.Flags) & Executor.MirroredFlags(set)) != 0)
+            Store.Enqueue(OperationKind.SyncFlags, moved, binding.MailboxId, Lane.Live, set.Revision, binding.Path, binding.Path, "source read/flag state changed while the message was filed", binding.Id, mappingPriority: target.Mapping.Priority);
 
         if (binding.Ownership == Ownership.UserModified || binding.State == BindingState.Missing)
         {
@@ -434,24 +497,133 @@ public sealed class CorrelationService(EngineContext ctx)
     private void Decline(long itemId, string decision) =>
         Db.Exec("UPDATE tracked_item SET disposition=?, upload_wanted=0, reason=? WHERE id=?", Disposition.Declined, $"Left out by an engineer's decision ({decision}).", itemId);
 
-    /// <summary>Queue uploads that were waiting: live mail always, historical mail while the set's queue has room.</summary>
+    /// <summary>
+    /// Queue uploads that were waiting. Live mail always. Historical mail per destination mailbox while the
+    /// queue for that mailbox has room, newest first, and only from mappings that are running: what waits for a
+    /// paused mapping, or for a mailbox whose queue is full, is not even read, so it cannot hold up the rest.
+    /// </summary>
     private void DrainWanted(Pass pass)
     {
         var set = pass.Set;
-        var waiting = Db.Query($"SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND upload_wanted=1 AND state=0 AND lane<>?", Store.MapItem, set.Id, Lane.Historical);
-        if (pass.Room > 0)
-            waiting.AddRange(Db.Query($"SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND upload_wanted=1 AND state=0 AND lane=? ORDER BY received DESC LIMIT ?", Store.MapItem, set.Id, Lane.Historical, pass.Room));
-        foreach (var page in waiting.Chunk(2000))
+        // The lanes are named one by one so that the index is searched, not read through past the waiting history.
+        var live = Db.Query($"SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND upload_wanted=1 AND state=0 AND lane IN ({NotHistorical})", Store.MapItem, set.Id);
+        foreach (var page in live.Chunk(2000))
             Db.Tx(() =>
             {
-                foreach (var item in page)
-                {
-                    if (item.Lane == Lane.Historical && pass.Room <= 0) break;
-                    if (item.Classified && Store.BindingForItem(item.Id) == null && PlanUpload(pass, item, reason: "upload to mapped folder (queued when the queue had room, or planned again)")) pass.Planned++;
-                    // Whatever happened (queued, a live operation already exists, no longer in scope), it is no longer waiting.
-                    Db.Exec("UPDATE tracked_item SET upload_wanted=0 WHERE id=?", item.Id);
-                }
+                foreach (var item in page) Requeue(pass, item);
             });
+
+        var waitingIn = FoldersWithWaitingHistory(set.Id);
+        if (waitingIn.Count == 0) return;
+        var coverage = ctx.Coverage(set.Id);
+        // No longer in scope (folder gone or unmapped): no longer waiting. Mapped again later, the sweep finds them.
+        foreach (var chunk in waitingIn.Where(id => !coverage.ContainsKey(id)).Chunk(300))
+            Db.Exec($"UPDATE tracked_item SET upload_wanted=0 WHERE set_id=? AND lane={(int)Lane.Historical} AND upload_wanted=1 AND state=0 AND folder_id IN ({string.Join(",", chunk)})", set.Id);
+
+        foreach (var mailbox in waitingIn.Where(id => coverage.TryGetValue(id, out var t) && !t.Mapping.Paused).GroupBy(id => coverage[id].TargetMailboxId))
+        {
+            if (pass.Room(mailbox.Key) <= 0) continue;
+            var waiting = new WaitingHistory(Db, set.Id, mailbox.ToList());
+            var more = true;
+            while (more)
+                Db.Tx(() =>
+                {
+                    for (var n = 0; n < 2000; n++)
+                    {
+                        if (pass.Room(mailbox.Key) <= 0 || waiting.Next() is not { } item) { more = false; return; }
+                        if (Requeue(pass, item) == Planning.Waiting) waiting.StillWaiting(item);
+                    }
+                });
+        }
+    }
+
+    private static readonly string NotHistorical = string.Join(",", Enum.GetValues<Lane>().Where(l => l != Lane.Historical).Select(l => (int)l));
+
+    /// <summary>Plan an occurrence that was marked as wanting an upload. Unless it has to go on waiting, the mark is removed.</summary>
+    private Planning Requeue(Pass pass, ItemRow item)
+    {
+        var outcome = item.Classified && Store.BindingForItem(item.Id) == null
+            ? PlanUpload(pass, item, reason: "upload to mapped folder (queued when the queue had room, or planned again)")
+            : Planning.NotNeeded;
+        if (outcome == Planning.Queued) pass.Planned++;
+        // Whatever else happened (a live operation already exists, no longer in scope), it is no longer waiting.
+        if (outcome != Planning.Waiting) Db.Exec("UPDATE tracked_item SET upload_wanted=0 WHERE id=?", item.Id);
+        return outcome;
+    }
+
+    /// <summary>
+    /// The source folders of a set that hold historical items waiting for an upload. Read by stepping from one
+    /// folder to the next in the index, so the cost follows the number of folders, not the size of the backlog.
+    /// </summary>
+    private List<long> FoldersWithWaitingHistory(string setId)
+    {
+        var lane = (int)Lane.Historical;
+        return Db.Query($"""
+            WITH RECURSIVE f(id) AS (
+                SELECT MIN(folder_id) FROM tracked_item WHERE set_id=? AND lane={lane} AND upload_wanted=1 AND state=0
+                UNION ALL
+                SELECT (SELECT MIN(folder_id) FROM tracked_item WHERE set_id=? AND lane={lane} AND upload_wanted=1 AND state=0 AND folder_id>f.id) FROM f WHERE f.id IS NOT NULL)
+            SELECT id FROM f WHERE id IS NOT NULL
+            """, r => r.L(0), setId, setId);
+    }
+
+    /// <summary>
+    /// The historical items of some folders that wait for an upload, newest first across those folders. Each
+    /// folder is read in index order a few items at a time, and the next item is always the newest one at the
+    /// head of any folder. An item that was handed out is expected to have its mark removed before more are
+    /// read, unless the caller reports that it is <see cref="StillWaiting"/>.
+    /// </summary>
+    private sealed class WaitingHistory
+    {
+        private sealed class Cursor(long folder)
+        {
+            public long Folder { get; } = folder;
+            public Queue<ItemRow> Buffer { get; } = new();
+            public int Size = 1, Kept;
+            public bool More = true;
+        }
+
+        private readonly Database _db;
+        private readonly string _setId;
+        private readonly Dictionary<long, Cursor> _cursors = new();
+        private readonly PriorityQueue<Cursor, (long Newest, long Id)> _heads = new();
+        private Cursor? _handedOut;
+
+        public WaitingHistory(Database db, string setId, IReadOnlyList<long> folders)
+        {
+            _db = db; _setId = setId;
+            foreach (var folder in folders) Offer(_cursors[folder] = new Cursor(folder));
+        }
+
+        /// <summary>Put a folder back among the candidates with its next item at the head, reading more of the folder when needed.</summary>
+        private void Offer(Cursor c)
+        {
+            if (c.Buffer.Count == 0 && c.More)
+            {
+                var rows = _db.Query($"""
+                    SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND lane={(int)Lane.Historical} AND folder_id=? AND upload_wanted=1 AND state=0
+                    ORDER BY received DESC, id LIMIT ? OFFSET ?
+                    """, Store.MapItem, _setId, c.Folder, c.Size, c.Kept);
+                c.More = rows.Count == c.Size;
+                c.Size = Math.Min(256, c.Size * 8);
+                foreach (var row in rows) c.Buffer.Enqueue(row);
+            }
+            // Mail without a received time sorts last, as it does in the index.
+            if (c.Buffer.TryPeek(out var head)) _heads.Enqueue(c, (head.Received is { } at ? -at.ToUnixTimeMilliseconds() : long.MaxValue, head.Id));
+        }
+
+        public ItemRow? Next()
+        {
+            // The folder of the item handed out last is looked at again only now: by now that item has had its
+            // mark removed, or was reported as still waiting, so reading on in its folder cannot return it again.
+            if (_handedOut != null) { Offer(_handedOut); _handedOut = null; }
+            if (!_heads.TryDequeue(out var c, out _)) return null;
+            _handedOut = c;
+            return c.Buffer.Dequeue();
+        }
+
+        /// <summary>The item keeps its mark: it stays at the front of its folder, and later reads step over it.</summary>
+        public void StillWaiting(ItemRow item) => _cursors[item.FolderId].Kept++;
     }
 
     /// <summary>
@@ -468,9 +640,11 @@ public sealed class CorrelationService(EngineContext ctx)
         if (rows.Count == 0) return 0;
         Db.Tx(() =>
         {
+            // One position in the global sequence for all of them: whatever is listed from now on was listed after they left.
+            var seq = Store.NextSeq();
             foreach (var v in rows)
             {
-                Db.Exec("UPDATE tracked_item SET state=?, departed_at=?, upload_wanted=0, reason=IFNULL(reason,'') || ' Left the monitored scope; destination copy retained.' WHERE id=?", ItemState.Departed, Store.Now, v.Id);
+                Db.Exec("UPDATE tracked_item SET state=?, departed_at=?, departed_seq=?, elsewhere=0, upload_wanted=0, reason=IFNULL(reason,'') || ' Left the monitored scope; destination copy retained.' WHERE id=?", ItemState.Departed, Store.Now, seq, v.Id);
                 CancelPending(v.Id, "source left the monitored scope before upload");
                 var b = Store.BindingForItem(v.Id);
                 if (b != null) Store.AddEvidence(b.Id, "source-departed", "source occurrence no longer in any monitored folder; destination retained");
@@ -500,46 +674,141 @@ public sealed class CorrelationService(EngineContext ctx)
         }
     }
 
+    /// <summary>A departed occurrence that passes every test for a deletion proposal, with what was established outside the selection.</summary>
+    private sealed record Departure(ItemRow Item, SeenElsewhere Elsewhere);
+
+    private static readonly int ItemColumns = Store.ItemCols.Split(',').Length;
+
+    private IEnumerable<ReplicationSet> SetsThatMirrorDeletions() =>
+        Store.Sets().Where(s => s.Enabled && !s.Paused && s.Policy == ReplicationPolicy.FullMirror && s.Switches.DeletionHandling);
+
     /// <summary>
-    /// Full Mirror only: propose (never perform) soft deletion for owned copies whose source message was seen to be
-    /// gone by a complete listing of its folder, on a source where that means something, once the grace period has
-    /// passed and every folder of the source account has been completely scanned since. Mail that merely stopped
-    /// being offered (POP3) and mail in a folder that can no longer be seen never qualifies.
+    /// The position in the global sequence up to which the whole of a replication set has been seen completely:
+    /// every source account of the set is there, enabled and reachable and has had a successful folder discovery,
+    /// every mapping's folder is visible, and every folder the set covers (paused mappings and folders that were
+    /// never inventoried included) has completed a listing. The answer is the oldest of the positions at which
+    /// those discoveries and listings began. Null when any of it is unknown: an account that cannot be read, a
+    /// folder that was never listed completely. Unknown is never taken for absence.
+    /// </summary>
+    private long? SeenCompletelyThrough(ReplicationSet set)
+    {
+        var mappings = ctx.Mappings.Where(m => m.SetId == set.Id).ToList();
+        if (mappings.Count == 0) return null;
+        var coverage = ctx.Coverage(set.Id);
+        var visible = coverage.Values.Select(t => t.Mapping.Id).ToHashSet();
+        if (mappings.Any(m => !visible.Contains(m.Id) && !ctx.Mapping.RootKnown(m))) return null;
+        var through = long.MaxValue;
+        foreach (var accountId in mappings.Select(m => m.SourceAccountId).Distinct())
+        {
+            if (Store.SourceAccount(accountId) is not { Enabled: true }) return null;
+            if (Store.SourceStatus(accountId).State != "connected") return null;
+            if (!long.TryParse(Store.GetMeta(EngineContext.DiscoveredSeqKey(accountId)), out var discovered)) return null;
+            through = Math.Min(through, discovered);
+        }
+        foreach (var folderId in coverage.Keys)
+        {
+            if (Store.Folder(folderId) is not { Present: true, LastCompleteStarted: not null } folder) return null;
+            through = Math.Min(through, folder.StartSeq);
+        }
+        return through == long.MaxValue ? null : through;
+    }
+
+    /// <summary>
+    /// Departed occurrences of a Full Mirror set whose owned destination copy may be proposed for soft deletion,
+    /// as far as the mapped folders are concerned:
+    /// the occurrence was absent from a complete listing of its folder, on a source where that means something,
+    /// and the folder is still visible; the grace period has passed; after it departed, everything the set covers
+    /// on every account of the set has been seen completely (<see cref="SeenCompletelyThrough"/>); and no
+    /// occurrence with its correlation key is present, or still undecided, anywhere in the set. A proposal also
+    /// needs the look outside the selection, which is not made here.
+    /// </summary>
+    private List<Departure> DeparturesThatMayBeProposed(ReplicationSet set)
+    {
+        var cutoff = ctx.Now.AddHours(-set.SoftDeleteGraceHours);
+        var rows = Db.Query($"""
+            SELECT {Store.ItemColsOf("i")}, i.departed_seq, i.elsewhere FROM tracked_item i INDEXED BY ix_item_departed
+            JOIN binding b ON b.tracked_item_id=i.id AND b.ownership=? AND b.state=?
+            JOIN source_folder f ON f.id=i.folder_id AND f.present=1
+            WHERE i.set_id=? AND i.state=2 AND i.departed_at<=? AND i.departure_cause=?
+              AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.tracked_item_id=i.id AND o.kind=?)
+              AND NOT EXISTS (SELECT 1 FROM tracked_item o WHERE o.set_id=i.set_id AND o.corr_key=i.corr_key AND o.id<>i.id AND o.state IN (0,1))
+            """, r => (Item: Store.MapItem(r), DepartedSeq: r.L(ItemColumns), Elsewhere: r.E<SeenElsewhere>(ItemColumns + 1)),
+            Ownership.Created, BindingState.Active, set.Id, cutoff, DepartureCause.AbsentFromCompleteListing, OperationKind.SoftDelete);
+        if (rows.Count == 0) return [];
+        if (SeenCompletelyThrough(set) is not { } through) return [];
+        // Second guard, independent of what was recorded: the account as it is configured now must be one
+        // whose listings prove absence.
+        var meaningful = new Dictionary<long, bool>();
+        return rows.Where(r => r.DepartedSeq < through)
+            .Where(r => meaningful.TryGetValue(r.Item.FolderId, out var ok) ? ok : meaningful[r.Item.FolderId] = AbsenceIsMeaningful(Store.Folder(r.Item.FolderId)?.AccountId))
+            .Select(r => new Departure(r.Item, r.Elsewhere)).ToList();
+    }
+
+    /// <summary>
+    /// The departed messages that still have to be looked for in the folders outside the selection, per set.
+    /// The look reads those folders at the source, so it is made at most once per full-reconciliation interval
+    /// per set; when a set has no folder outside its selection there is nothing to read and nothing to wait for.
+    /// </summary>
+    public IReadOnlyList<(ReplicationSet Set, IReadOnlyList<ItemRow> Items)> DeparturesToLookForElsewhere()
+    {
+        var result = new List<(ReplicationSet, IReadOnlyList<ItemRow>)>();
+        foreach (var set in SetsThatMirrorDeletions())
+        {
+            var open = DeparturesThatMayBeProposed(set).Where(d => d.Elsewhere == SeenElsewhere.NotLookedFor).Select(d => d.Item).ToList();
+            if (open.Count == 0) continue;
+            var looked = long.TryParse(Store.GetMeta(EngineContext.LookedElsewhereKey(set.Id)), out var ms) ? DateTimeOffset.FromUnixTimeMilliseconds(ms) : (DateTimeOffset?)null;
+            if (looked != null && ctx.Now - looked.Value < TimeSpan.FromSeconds(ctx.Settings.FullReconcileSeconds) && ctx.FoldersOutside(set.Id).Count > 0) continue;
+            result.Add((set, open));
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Full Mirror only: propose (never perform) soft deletion for owned copies whose source message has left every
+    /// mapped folder for good, as far as that can be known (<see cref="DeparturesThatMayBeProposed"/>), and that
+    /// has been looked for in the folders outside the selection. A message found there was moved out of the
+    /// selection and is never proposed. The batch says exactly what is known and never claims that a message
+    /// no longer exists. Mail that merely stopped being offered (POP3) and mail in a folder that can no longer be
+    /// seen never qualifies.
     /// </summary>
     public int ProposeSoftDeletes()
     {
         var total = 0;
-        foreach (var set in Store.Sets().Where(s => s.Enabled && !s.Paused && s.Policy == ReplicationPolicy.FullMirror && s.Switches.DeletionHandling))
+        foreach (var set in SetsThatMirrorDeletions())
         {
-            var cutoff = ctx.Now.AddHours(-set.SoftDeleteGraceHours);
-            var rows = Db.Query($"""
-                SELECT {Store.ItemColsOf("i")} FROM tracked_item i
-                JOIN binding b ON b.tracked_item_id=i.id AND b.ownership=? AND b.state=?
-                JOIN source_folder f ON f.id=i.folder_id AND f.present=1
-                WHERE i.set_id=? AND i.state=2 AND i.departed_at<=? AND i.departure_cause=?
-                  AND NOT EXISTS (SELECT 1 FROM operation o WHERE o.tracked_item_id=i.id AND o.kind=?)
-                  AND NOT EXISTS (SELECT 1 FROM source_folder g WHERE g.account_id=f.account_id AND g.present=1 AND (g.last_complete_started IS NULL OR g.last_complete_started < i.departed_at)
-                                  AND EXISTS (SELECT 1 FROM set_folder sf WHERE sf.folder_id=g.id AND sf.set_id=i.set_id))
-                """, Store.MapItem, Ownership.Created, BindingState.Active, set.Id, cutoff, DepartureCause.AbsentFromCompleteListing, OperationKind.SoftDelete);
-            // Second guard, independent of what was recorded: the account as it is configured now must be one
-            // whose listings prove absence.
-            var meaningful = new Dictionary<long, bool>();
-            var items = rows.Where(i => meaningful.TryGetValue(i.FolderId, out var ok) ? ok : meaningful[i.FolderId] = AbsenceIsMeaningful(Store.Folder(i.FolderId)?.AccountId)).ToList();
+            var items = DeparturesThatMayBeProposed(set).Where(d => d.Elsewhere != SeenElsewhere.NotLookedFor).ToList();
             if (items.Count == 0) continue;
             Db.Tx(() =>
             {
-                var summary = $"{items.Count} migrated message(s) in replication set '{set.Name}' no longer exist in any monitored source folder and the {set.SoftDeleteGraceHours}-hour grace period has passed. Approve to move their Microsoft 365 copies to Deleted Items (recoverable). Nothing is purged.";
+                var summary = SoftDeleteSummary(set, items.Count, items.Count(d => d.Elsewhere == SeenElsewhere.InNoOtherFolder));
                 var approval = Db.Insert("INSERT INTO approval(kind,set_id,created,summary,items) VALUES('soft-delete',?,?,?,?)", set.Id, Store.Now, summary, items.Count);
-                foreach (var item in items)
+                foreach (var d in items)
                 {
-                    var b = Store.BindingForItem(item.Id)!;
-                    Store.Enqueue(OperationKind.SoftDelete, item, b.MailboxId, Lane.Move, set.Revision, b.Path, null, "source deleted; awaiting approval", b.Id, OperationState.Blocked, approval);
+                    var b = Store.BindingForItem(d.Item.Id)!;
+                    Store.Enqueue(OperationKind.SoftDelete, d.Item, b.MailboxId, Lane.Move, set.Revision, b.Path, null,
+                        d.Elsewhere == SeenElsewhere.InNoOtherFolder
+                            ? "source message is in no folder of its account any more; awaiting approval"
+                            : "source message is in no mapped folder any more (other folders could not all be read); awaiting approval",
+                        b.Id, OperationState.Blocked, approval);
                 }
                 Store.AddConflict(ConflictKind.SoftDeleteApproval, set.Id, null, null, approval, summary, new { approvalId = approval, items = items.Count });
             });
             total += items.Count;
         }
         return total;
+    }
+
+    /// <summary>The text of a soft-delete batch: what is known about the source messages, and nothing more.</summary>
+    public static string SoftDeleteSummary(ReplicationSet set, int items, int inNoOtherFolder)
+    {
+        var notKnown = items - inNoOtherFolder;
+        var known = $"{items} migrated message(s) in replication set '{set.Name}' are no longer in any mapped source folder, and the {set.SoftDeleteGraceHours}-hour grace period has passed. ";
+        var elsewhere = notKnown == 0
+            ? "They were looked for in every other folder of the set's source accounts and were not found there either. "
+            : inNoOtherFolder == 0
+                ? "Whether they still exist in a folder that is not mapped is not known: not every other folder of the set's source accounts could be read. "
+                : $"{inNoOtherFolder} of them were looked for in every other folder of the set's source accounts and were not found there either. For the other {notKnown} it is not known whether they still exist in a folder that is not mapped: not every other folder could be read. ";
+        return known + elsewhere + "Approve to move their Microsoft 365 copies to Deleted Items (recoverable). Nothing is purged.";
     }
 
     private bool AbsenceIsMeaningful(string? accountId)

@@ -88,6 +88,25 @@ public enum DepartureCause
     NotOfferedBySource = 2,
     /// <summary>The folder itself is no longer visible (deleted, hidden, permission lost). The item's fate is unknown.</summary>
     FolderLost = 3,
+    /// <summary>
+    /// After it had left the mapped folders, the message was found in a folder of its account that the
+    /// replication set does not cover. It was moved out of the selection, not deleted.
+    /// </summary>
+    MovedOutsideSelection = 4,
+}
+
+/// <summary>
+/// What looking for a departed message in the folders outside the selection established. Recorded before a
+/// deletion can be proposed; a message that was found there is recorded as <see cref="DepartureCause.MovedOutsideSelection"/> instead.
+/// </summary>
+public enum SeenElsewhere
+{
+    /// <summary>Not looked for yet.</summary>
+    NotLookedFor = 0,
+    /// <summary>Every other folder of the set's source accounts was read completely and the message is in none of them.</summary>
+    InNoOtherFolder = 1,
+    /// <summary>Not every other folder could be read: whether the message still exists outside the selection is not known.</summary>
+    NotKnown = 2,
 }
 
 public enum Ownership

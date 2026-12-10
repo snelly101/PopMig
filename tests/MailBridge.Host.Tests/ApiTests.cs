@@ -278,6 +278,33 @@ public class WriteProbeApiTests
         Assert.Equal(2, f.Audits("target.write-probe"));
     }
 
+    [Theory]
+    [InlineData(false)]   // the safety stop
+    [InlineData(true)]    // the global pause
+    public async Task The_write_test_is_refused_while_the_safety_stop_or_the_pause_holds_every_write(bool pause)
+    {
+        await using var f = new HostFixture();
+        var probed = new List<string>();
+        f.WrapDestination = inner => new ProbingDestination(inner, probed);
+        await using var client = await f.ClientAsync();
+        await f.ConfigureAsync(client);
+
+        if (pause) await client.PauseAsync(new ScopeArgs()); else await client.CallAsync(Api.SafetyStop, new SafetyArgs(true));
+        var refused = await Assert.ThrowsAsync<IpcException>(() => client.CallAsync<MailboxProbeView>(Api.MailboxesProbe, new ProbeArgs("dst", Consent: true)));
+        Assert.Equal(IpcErrors.Blocked, refused.Code);
+        Assert.Contains(pause ? "MailBridge is paused" : "The safety stop is engaged", refused.Message);
+        Assert.Contains("Nothing was written", refused.Message);
+        Assert.Empty(probed);                                                        // consent or not: the test did not run
+        Assert.False(f.Mailbox.Folders.ContainsKey("MailBridge Test"));
+        Assert.Equal(0, f.Mailbox.FoldersCreated);
+        Assert.Equal(0, f.Audits("target.write-probe"));
+        Assert.Null((await client.MailboxesAsync()).Single().WriteProbe);
+
+        if (pause) await client.ResumeAsync(new ScopeArgs()); else await client.CallAsync(Api.SafetyStop, new SafetyArgs(false));
+        await client.CallAsync<MailboxProbeView>(Api.MailboxesProbe, new ProbeArgs("dst", Consent: true));
+        Assert.Equal(["MailBridge Test"], probed);
+    }
+
     [Fact]
     public async Task A_destination_without_the_test_says_so_and_writes_nothing()
     {
@@ -288,6 +315,37 @@ public class WriteProbeApiTests
         Assert.Equal(IpcErrors.Unavailable, ex.Code);
         Assert.False(f.Mailbox.Folders.ContainsKey("MailBridge Test"));
         Assert.Null((await client.MailboxesAsync()).Single().WriteProbe);
+    }
+}
+
+public class SafetyStopApiTests
+{
+    [Fact]
+    public async Task Saving_settings_never_releases_or_engages_the_safety_stop_whatever_the_saved_copy_says()
+    {
+        await using var f = new HostFixture();
+        await using var client = await f.ClientAsync();
+        await f.ConfigureAsync(client);
+
+        // The settings page was opened before the engineer engaged the stop; it is saved afterwards with the copy it holds.
+        var stale = await client.SettingsAsync();
+        Assert.False(stale.SafetyStop);
+        await client.CallAsync(Api.SafetyStop, new SafetyArgs(true));
+        await client.CallAsync(Api.SettingsSet, stale with { PerTenantConcurrency = 7 });
+        var afterSave = await client.SettingsAsync();
+        Assert.True(afterSave.SafetyStop);                                           // still engaged
+        Assert.True((await client.StatusAsync()).SafetyStop);
+        Assert.Equal(7, afterSave.PerTenantConcurrency);                             // the edit itself was saved
+
+        // And the other way round: a copy that says "engaged" does not engage it again after it was released.
+        await client.CallAsync(Api.SafetyStop, new SafetyArgs(false));
+        await client.CallAsync(Api.SettingsSet, afterSave with { PerTenantConcurrency = 5 });
+        Assert.False((await client.SettingsAsync()).SafetyStop);
+        Assert.Equal(5, (await client.SettingsAsync()).PerTenantConcurrency);
+
+        Assert.Equal(1, f.Audits("safety-stop.engage"));                             // only the dedicated call changes it, and each change is audited
+        Assert.Equal(1, f.Audits("safety-stop.release"));
+        Assert.Equal(2, f.Audits("settings.change"));
     }
 }
 

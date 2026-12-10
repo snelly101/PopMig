@@ -355,6 +355,110 @@ public class OwnershipAndRecoveryTests
         Assert.False((await rig.Engine.VerifyAsync(VerifyLevel.Standard, default)).Clean);   // the copy is not where the source now is: reported
     }
 
+    // ---- verification beside running work -------------------------------------------------------------------
+
+    /// <summary>
+    /// Folders 'Earlier' and 'Later' of the source both arrive in the destination folder 'Filed'. A verification
+    /// lists 'Filed' when it starts on 'Earlier' (five messages, each slow to compare) and reaches 'Later' afterwards.
+    /// </summary>
+    private static async Task<(Rig Rig, SyntheticStore Src, SyntheticMailbox Dst)> TwoFoldersIntoOneAsync()
+    {
+        var rig = new Rig();
+        var src = rig.AddSource(S);
+        var dst = rig.AddMailbox(D);
+        rig.AddSet("s");
+        foreach (var f in new[] { "Inbox", "Earlier", "Later" }) src.Folder(f);
+        rig.Map("s", S, "Inbox", D, "INBOX");
+        rig.Map("s", S, "Earlier", D, "Filed");
+        rig.Map("s", S, "Later", D, "Filed");
+        for (var i = 0; i < 5; i++) src.Deliver("Earlier", Mime.Build($"filed long ago {i}"));
+        await rig.SyncAsync();
+        return (rig, src, dst);
+    }
+
+    [Fact]
+    public async Task Copy_uploaded_while_a_verification_runs_is_not_taken_for_one_that_someone_removed()
+    {
+        var (rig, src, dst) = await TwoFoldersIntoOneAsync();
+        await using var _ = rig;
+        src.Deliver("Later", Mime.Build("arrives during the verification"), received: rig.Time.GetUtcNow());
+        await rig.ScanAndCorrelateAsync();                       // planned, not uploaded yet
+        Assert.Equal(1, rig.Ops(OperationKind.Upload, OperationState.Planned));
+
+        src.FetchDelay = TimeSpan.FromMilliseconds(300);         // a deep comparison takes a while per message
+        var verify = Task.Run(() => rig.Engine.VerifyAsync(VerifyLevel.Deep, default));
+        await Rigs.UntilAsync(() => src.Fetches.Now >= 1);       // 'Filed' has been listed; the first message is being compared
+        await rig.ExecuteAsync(D);                               // a worker uploads the new message into 'Filed' meanwhile
+        var report = await verify;
+
+        Assert.Equal(6, dst.Count("Filed"));
+        Assert.Equal(0, rig.OpenConflicts(ConflictKind.DestinationChanged));
+        Assert.Equal(6, rig.Bindings(Ownership.Created));        // nothing was downgraded on the strength of an old list
+        Assert.Equal(0, report.Folders.Sum(f => f.DestinationChanged));
+        Assert.Equal(6, report.Folders.Sum(f => f.Migrated));    // the new copy was looked up on the server and found
+        Assert.True(report.Clean);
+    }
+
+    [Fact]
+    public async Task Copy_moved_by_mailbridge_while_a_verification_runs_is_not_taken_for_one_that_someone_moved()
+    {
+        var (rig, src, dst) = await TwoFoldersIntoOneAsync();
+        await using var _ = rig;
+        var filed = src.Deliver("Inbox", Mime.Build("filed during the verification"));
+        await rig.SyncAsync();
+        src.Move("Inbox", filed, "Later");
+        await rig.ScanAndCorrelateAsync();                       // the move of its copy from INBOX to 'Filed' is planned
+        Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Planned));
+
+        src.FetchDelay = TimeSpan.FromMilliseconds(300);
+        var verify = Task.Run(() => rig.Engine.VerifyAsync(VerifyLevel.Deep, default));
+        await Rigs.UntilAsync(() => src.Fetches.Now >= 1);       // 'Filed' has been listed without the copy
+        await rig.ExecuteAsync(D);                               // the move runs: the copy gets a new identity in 'Filed'
+        Assert.Equal(1, dst.MoveCalls);
+        var report = await verify;
+
+        Assert.Equal(6, dst.Count("Filed"));
+        Assert.Equal(0, dst.Count("INBOX"));
+        Assert.Equal(0, rig.OpenConflicts(ConflictKind.DestinationChanged));
+        Assert.Equal(6, rig.Bindings(Ownership.Created));
+        Assert.Equal(0, rig.Bindings(Ownership.UserModified));
+        Assert.Equal(0, report.Folders.Sum(f => f.DestinationChanged));
+        Assert.True(report.Clean);
+    }
+
+    [Fact]
+    public async Task Copy_that_really_is_gone_is_still_reported_and_one_whose_move_is_unsettled_is_left_for_the_next_run()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        src.Deliver("Inbox", Mime.Build("removed in Microsoft 365"));
+        var moves = src.Deliver("Inbox", Mime.Build("move without an answer"));
+        await rig.SyncAsync();
+        var removed = dst.Folders["INBOX"].Messages.Single(m => Rigs.Subject(m) == "removed in Microsoft 365").Uid;
+
+        // 1. MailBridge moves a copy and never hears back: the operation is uncertain, the binding still names the old place.
+        dst.NextMove = Fault.FailAfter;
+        src.Move("Inbox", moves, "A");
+        await rig.ScanAndCorrelateAsync();
+        await rig.ExecuteAsync(D, 1);
+        Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Uncertain));
+        // 2. Someone deletes the other copy in Microsoft 365.
+        dst.UserDelete("INBOX", removed);
+
+        var report = await rig.Engine.VerifyAsync(VerifyLevel.Standard, default);
+        Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));     // the one someone removed: reported, as before
+        Assert.Equal(1, rig.Bindings(Ownership.UserModified));
+        Assert.Equal(1, rig.Bindings(Ownership.Created));                        // MailBridge's own unsettled move is not blamed on anyone
+        Assert.Equal(1, report.Folders.Sum(f => f.DestinationChanged));
+        Assert.Equal(1, report.Folders.Sum(f => f.Unverified));
+        Assert.False(report.Clean);
+
+        rig.Time.Advance(TimeSpan.FromMinutes(40));
+        await rig.SyncAsync();                                                   // the move is inspected and settled
+        Assert.Equal(["move without an answer"], dst.Subjects("A"));
+        Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Verified));
+    }
+
     // ---- read and flagged state --------------------------------------------------------------------------
 
     [Fact]
@@ -379,6 +483,60 @@ public class OwnershipAndRecoveryTests
         Assert.Equal(1, dst.FlagCalls);
         Assert.Equal(1, rig.Ops(OperationKind.SyncFlags, OperationState.Verified));
         Assert.Equal(MailFlags.Seen | MailFlags.Flagged, owned.Flags);    // and the source is only ever read
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]   // the switch is off: the copy is moved and its read state is left alone
+    public async Task Message_read_and_filed_between_two_scans_is_moved_and_marked_read_when_the_switch_is_on(bool readState)
+    {
+        var (rig, src, dst) = Rigs.Abc(set: s => s with { Switches = s.Switches with { ReadState = readState } });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("read, then filed"));
+        await rig.SyncAsync();
+        m.Flags = MailFlags.Seen | MailFlags.Flagged;            // the user reads and flags it, and files it, before the next scan
+        src.Move("Inbox", m, "A");
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        Assert.Equal(["read, then filed"], dst.Subjects("A"));
+        Assert.Equal(1, dst.Total);
+        Assert.Equal(readState ? MailFlags.Seen : MailFlags.None, dst.Folders["A"].Messages.Single().Flags);   // the flag switch is off in both cases
+        Assert.Equal(readState ? 1 : 0, dst.FlagCalls);
+        Assert.Equal(readState ? 1 : 0, rig.Count("SELECT COUNT(*) FROM operation WHERE kind=?", OperationKind.SyncFlags));
+        Assert.True(rig.Engine.Status().UpToDate);
+    }
+
+    [Theory]
+    [InlineData(false)]   // missing from one listing and back, read meanwhile
+    [InlineData(true)]    // the source folder's identifiers were reset, read meanwhile
+    public async Task Message_read_while_it_was_out_of_sight_or_re_identified_is_marked_read(bool identifiersReset)
+    {
+        var (rig, src, dst) = Rigs.Single(set: s => s with { Switches = s.Switches with { ReadState = true } });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("read meanwhile"));
+        src.Deliver("Inbox", Mime.Build("untouched"));
+        await rig.SyncAsync();
+        if (identifiersReset)
+        {
+            m.Flags = MailFlags.Seen;
+            src.ResetEpoch("Inbox");
+        }
+        else
+        {
+            src.Folder("Inbox").Items.Remove(m);                 // one listing does not show it
+            await rig.SyncAsync();
+            m.Flags = MailFlags.Seen;
+            src.Folder("Inbox").Items.Add(m);
+        }
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        var copies = dst.Folders["INBOX"].Messages.ToDictionary(Rigs.Subject, x => x.Flags);
+        Assert.Equal(MailFlags.Seen, copies["read meanwhile"]);
+        Assert.Equal(MailFlags.None, copies["untouched"]);
+        Assert.Equal(1, dst.FlagCalls);
+        Assert.Equal(2, dst.AppendCalls);
     }
 
     [Fact]
@@ -422,7 +580,7 @@ public class OwnershipAndRecoveryTests
     }
 
     [Fact]
-    public async Task Flag_update_is_not_sent_when_the_owned_copy_was_replaced_in_the_destination()
+    public async Task Flag_update_is_not_sent_when_the_owned_copy_was_removed_from_the_destination()
     {
         var (rig, src, dst) = Rigs.Single(set: s => s with { Switches = s.Switches with { ReadState = true } });
         await using var _ = rig;
@@ -433,6 +591,64 @@ public class OwnershipAndRecoveryTests
         m.Flags = MailFlags.Seen;
         await rig.SyncAsync();
         Assert.Equal(0, dst.FlagCalls);
+        Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));
+        Assert.Equal(1, rig.Bindings(Ownership.UserModified));
+    }
+
+    [Fact]
+    public async Task Flag_update_is_not_sent_when_the_owned_copy_was_replaced_in_the_destination()
+    {
+        var (rig, src, dst) = Rigs.Single(set: s => s with { Switches = s.Switches with { ReadState = true } });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("migrated"));
+        await rig.SyncAsync();
+        // Another message is at the recorded place now: same folder, same identifiers, different mail.
+        var uid = dst.Folders["INBOX"].Messages.Single().Uid;
+        dst.UserReplace("INBOX", uid, Mime.Build("someone else's mail"));
+        m.Flags = MailFlags.Seen;                                // the user reads the message at the source
+        await rig.SyncAsync();
+
+        var there = dst.Folders["INBOX"].Messages.Single();
+        Assert.Equal(uid, there.Uid);                            // the identifier alone would have matched
+        Assert.Equal("someone else's mail", Rigs.Subject(there));
+        Assert.Equal(MailFlags.None, there.Flags);               // the fingerprint did not: nothing was written to it
+        Assert.Equal(0, dst.FlagCalls);
+        Assert.Equal(1, rig.Ops(OperationKind.SyncFlags, OperationState.Cancelled));
+        Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));
+        Assert.Equal(1, rig.Bindings(Ownership.UserModified));
+        Assert.Equal(0, rig.Bindings(Ownership.Created));
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM evidence WHERE kind='destination-changed'"));
+    }
+
+    [Theory]
+    [InlineData(false)]   // the source message is filed: the copy would be moved
+    [InlineData(true)]    // the source message is deleted under Full Mirror: the copy would go to Deleted Items
+    public async Task Move_or_soft_deletion_is_not_sent_when_another_message_is_at_the_recorded_place(bool softDelete)
+    {
+        var (rig, src, dst) = Rigs.Abc(ReplicationPolicy.FullMirror, s => s with { Switches = s.Switches with { DeletionHandling = true }, SoftDeleteGraceHours = 24 });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("migrated"));
+        await rig.SyncAsync();
+        var uid = dst.Folders["INBOX"].Messages.Single().Uid;
+        dst.UserReplace("INBOX", uid, Mime.Build("someone else's mail"));
+        if (softDelete)
+        {
+            src.Delete("Inbox", m);
+            await rig.SyncAsync();
+            await rig.SettleAsync();
+            rig.Time.Advance(TimeSpan.FromHours(25));
+            await rig.SyncAsync();
+            rig.Engine.Correlation.DecideApproval(rig.Count("SELECT id FROM approval WHERE kind='soft-delete' AND status='pending'"), true, "engineer", "customer confirmed");
+        }
+        else src.Move("Inbox", m, "A");
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        Assert.Equal(["someone else's mail"], dst.Subjects("INBOX"));   // untouched, where it is
+        Assert.Equal(1, dst.Total);
+        Assert.Equal(0, dst.MoveCalls);
+        Assert.Equal(1, dst.AppendCalls);                        // and the message is not uploaded a second time either
+        Assert.Equal(1, rig.Ops(softDelete ? OperationKind.SoftDelete : OperationKind.Move, OperationState.Cancelled));
         Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));
         Assert.Equal(1, rig.Bindings(Ownership.UserModified));
     }

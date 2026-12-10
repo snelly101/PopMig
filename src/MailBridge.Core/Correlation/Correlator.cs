@@ -19,6 +19,12 @@ public sealed record CorrItem
     /// </summary>
     public bool FreshlyConfirmed { get; init; }
     /// <summary>
+    /// For a Present, classified peer whose folder cannot be read again (its mapping was removed or is paused,
+    /// its account is disabled) once the settlement window has passed: whether it is still there is unknown and
+    /// will stay unknown. Such a peer never holds a candidate back and is never the origin of a move.
+    /// </summary>
+    public bool LocationUnknown { get; init; }
+    /// <summary>
     /// An upload of this occurrence has been sent, or may have been sent, and its outcome is not settled
     /// (in flight, uncertain, or frozen for review). Whether a destination copy exists is therefore unknown.
     /// </summary>
@@ -45,6 +51,9 @@ public sealed record CorrResult
 /// </summary>
 public static class Correlator
 {
+    /// <summary>Reason recorded when a candidate is migrated on its own because its only known twin is in a folder that is not read any more.</summary>
+    public const string UnknownPeer = "An earlier occurrence of this message is in a folder that is not read any more (its mapping was removed or is paused, or its account is disabled). Whether it is still there is unknown, so no move is inferred and this occurrence is migrated on its own.";
+
     public static CorrResult Decide(IReadOnlyList<CorrItem> group, bool keyIsStrong)
     {
         var result = new CorrResult();
@@ -60,7 +69,9 @@ public static class Correlator
 
         // A peer believed to be present proves nothing until its folder has been read again after the
         // candidate appeared: the candidate may be that very message, moved since the last scan.
-        var stale = peers.Where(p => p.State == ItemState.Present && !p.FreshlyConfirmed).ToList();
+        // A peer whose folder cannot be read again is the exception: waiting for a scan that will never come
+        // would hold the candidate for ever. What became of that peer is unknown, so nothing is inferred from it.
+        var stale = peers.Where(p => p.State == ItemState.Present && !p.FreshlyConfirmed && !p.LocationUnknown).ToList();
         if (stale.Count > 0)
         {
             foreach (var p in stale) result.FoldersNeedingScan.Add(p.FolderId);
@@ -94,7 +105,7 @@ public static class Correlator
             foreach (var u in unbound.Take(candidates.Count)) result.Superseded.Add(u.Id);
             foreach (var c in candidates)
                 result.Outcomes.Add(present.Count > 0
-                    ? new(c.Id, Decision.Copy, null, "The same message is still present elsewhere; this is an additional occurrence.")
+                    ? new(c.Id, Decision.Copy, null, present.All(p => p.LocationUnknown) ? UnknownPeer : "The same message is still present elsewhere; this is an additional occurrence.")
                     : new(c.Id, Decision.New, null, unbound.Count > 0 ? "Earlier location vanished before upload; using the latest location." : "No destination copy exists for earlier occurrences."));
             return result;
         }

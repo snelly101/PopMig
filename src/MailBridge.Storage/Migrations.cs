@@ -11,6 +11,9 @@ public static class Migrations
     [
         (1, "initial schema", V1),
         (2, "pending moves, departure causes, listing schedule, operation ordering", V2),
+        (3, "upload queue bounded per set and mailbox", V3),
+        (4, "evidence for deletion proposals", V4),
+        (5, "cause recorded on operations blocked by earlier versions", V5),
     ];
 
     public static int Apply(Database db)
@@ -261,5 +264,49 @@ public static class Migrations
         -- The order in which ready work is taken, per mailbox, lane and source account: highest mapping priority,
         -- then newest mail. Reading in index order keeps picking the next operation cheap however long the queue is.
         CREATE INDEX ix_operation_turn ON operation(mailbox_id, state, lane, account_id, mapping_priority DESC, priority);
+        """;
+
+    private const string V3 = """
+        -- The bound on waiting uploads is kept per replication set and destination mailbox. With the mailbox in
+        -- the index, the number of uploads waiting per mailbox is read from the index alone on every pass.
+        DROP INDEX ix_operation_set;
+        CREATE INDEX ix_operation_set ON operation(set_id, kind, state, mailbox_id);
+
+        -- Items that wait for an upload are read per source folder, newest first. Mail that waits for one
+        -- destination mailbox, or for a paused mapping, is then never read through to find mail that waits
+        -- for another: the folders of a mailbox that has room are read directly.
+        DROP INDEX ix_item_upload_wanted;
+        CREATE INDEX ix_item_upload_wanted ON tracked_item(set_id, lane, folder_id, received DESC) WHERE upload_wanted = 1 AND state = 0;
+        """;
+
+    private const string V4 = """
+        -- Position in the global sequence at which the occurrence was recorded as having left the monitored
+        -- scope. A deletion is only ever proposed once every folder its replication set covers has completed a
+        -- listing that began after this position (source_folder.start_seq), so the order never depends on the clock.
+        ALTER TABLE tracked_item ADD COLUMN departed_seq INTEGER NOT NULL DEFAULT 0;
+        -- Occurrences that departed before this column existed count as departed now: everything has to be
+        -- listed again before any of them can be proposed.
+        UPDATE tracked_item SET departed_seq = IFNULL((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq'), 0) WHERE state = 2;
+
+        -- SeenElsewhere: what looking for the departed message in the folders outside the selection established
+        -- (0 not looked for, 1 in no other folder, 2 not known). 0 never leads to a proposal.
+        ALTER TABLE tracked_item ADD COLUMN elsewhere INTEGER NOT NULL DEFAULT 0;
+
+        -- Departed occurrences per set by time: the candidates for a proposal are read without reading the inventory.
+        CREATE INDEX ix_item_departed ON tracked_item(set_id, departed_at) WHERE state = 2;
+        """;
+
+    private const string V5 = """
+        -- Operations are released from 'blocked' by the cause recorded in error_class (ErrorClass.Fixable). The
+        -- first version of the schema recorded the cause of a missing destination folder and of a missing
+        -- Deleted Items folder only as text. Such operations get their cause now, so that Retry and saving the
+        -- mapping release them like any other. The texts are the ones that version wrote.
+        UPDATE operation SET error_class = 'folder-missing'
+         WHERE state = 5 AND error_class IS NULL
+           AND reason IN ('destination folder missing', 'destination folder missing and automatic creation is off');
+        UPDATE operation SET error_class = 'trash-missing'
+         WHERE state = 5 AND error_class IS NULL AND reason = 'Deleted Items folder could not be identified';
+        UPDATE operation SET error_class = 'move-unsupported'
+         WHERE state = 5 AND error_class IS NULL AND reason = 'server-side MOVE unavailable';
         """;
 }

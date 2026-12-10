@@ -116,10 +116,6 @@ public sealed class EngineContext : IAsyncDisposable
     private readonly ConcurrentDictionary<string, Breaker> _breakers = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new();
     private readonly ConcurrentDictionary<string, ConcurrencyGate> _gates = new();
-    private MappingEngine? _mapping;
-    private List<Core.Mapping>? _mappings;
-    private List<FolderRow>? _folders;
-    private readonly Lock _cacheGate = new();
     private int _replanRequested = 1;
 
     public Store Store { get; }
@@ -167,6 +163,31 @@ public sealed class EngineContext : IAsyncDisposable
     /// <summary>Folders whose listing is being fetched right now (folder row id to number of scans).</summary>
     public ConcurrentDictionary<long, int> ScansInProgress { get; } = new();
 
+    private readonly ConcurrentDictionary<long, (int Failures, DateTimeOffset Until)> _unreadable = new();
+
+    /// <summary>
+    /// A source folder could not be listed although its account answers. The folder backs off by itself: it is
+    /// tried again after one poll interval, then two, four and so on, up to the reconciliation interval. Like
+    /// the circuit breakers this is kept in memory; after a restart the folder is simply tried again.
+    /// Returns when the next attempt is due.
+    /// </summary>
+    public DateTimeOffset FolderFailed(long folderId)
+    {
+        var s = Settings;
+        var failures = _unreadable.TryGetValue(folderId, out var known) ? known.Failures + 1 : 1;
+        var longest = Math.Max(s.LightReconcileSeconds, s.IncrementalPollSeconds);
+        var wait = Math.Min(longest, Math.Max(1, s.IncrementalPollSeconds) * Math.Pow(2, Math.Min(failures - 1, 16)));
+        var until = Now.AddSeconds(wait);
+        _unreadable[folderId] = (failures, until);
+        return until;
+    }
+
+    /// <summary>The folder answered: it is no longer backing off. Returns true when it had been.</summary>
+    public bool FolderListed(long folderId) => _unreadable.TryRemove(folderId, out _);
+
+    /// <summary>True while a folder that could not be listed is waiting for its next attempt.</summary>
+    public bool FolderBackingOff(long folderId, DateTimeOffset now) => _unreadable.TryGetValue(folderId, out var known) && now < known.Until;
+
     /// <summary>
     /// Ask for the next correlation pass to look through the whole inventory for in-scope items that have
     /// neither a destination copy nor an operation. Raised by anything that can leave such an item behind.
@@ -202,31 +223,86 @@ public sealed class EngineContext : IAsyncDisposable
         if (_sources.TryRemove(accountId, out var c)) { try { await c.DisposeAsync(); } catch { /* best effort */ } }
     }
 
-    /// <summary>Mapping engine over the current configuration and folder catalogue. Invalidate after either changes.</summary>
-    public MappingEngine Mapping
+    /// <summary>
+    /// The mapping engine with the rows it was built from. Immutable; replaced as a whole. It is current for as
+    /// long as its version is the version of the context.
+    /// </summary>
+    private sealed class MappingSnapshot(long version, List<Core.Mapping> mappings, List<FolderRow> folders)
     {
-        get
+        private readonly ConcurrentDictionary<string, IReadOnlyDictionary<long, ResolvedTarget>> _coverage = new();
+        public long Version { get; } = version;
+        public IReadOnlyList<Core.Mapping> Mappings { get; } = mappings;
+        public MappingEngine Engine { get; } = new(mappings, folders.Where(f => f.Present).Select(ToRef));
+
+        /// <summary>Worked out once per set and snapshot. Pure: it reads nothing but the rows the snapshot holds.</summary>
+        public IReadOnlyDictionary<long, ResolvedTarget> Coverage(string setId) => _coverage.GetOrAdd(setId, id =>
         {
-            lock (_cacheGate)
-            {
-                if (_mapping != null) return _mapping;
-                _folders = Store.Folders();
-                _mappings = Store.Mappings();
-                return _mapping = new MappingEngine(_mappings, _folders.Where(f => f.Present).Select(ToRef));
-            }
-        }
+            var covered = new Dictionary<long, ResolvedTarget>();
+            foreach (var f in folders)
+                if (f.Present && Engine.Resolve(id, ToRef(f)) is { } target) covered[f.Id] = target;
+            return covered;
+        });
     }
 
-    /// <summary>The mappings the cached <see cref="Mapping"/> engine was built from.</summary>
-    public IReadOnlyList<Core.Mapping> Mappings
+    private MappingSnapshot? _mappingSnapshot;
+    private long _mappingVersion;
+
+    /// <summary>
+    /// The current snapshot, built when there is none or the one kept is out of date. No lock is held here, by
+    /// design: the rows are read from the store first (which takes the database gate, as every statement does)
+    /// and the finished snapshot is then published with one atomic exchange. A caller inside a database
+    /// transaction and a caller outside one can therefore never wait for each other. See "Lock order" in
+    /// docs/architecture.md.
+    /// </summary>
+    private MappingSnapshot Snapshot()
     {
-        get { lock (_cacheGate) { _ = Mapping; return _mappings!; } }
+        var kept = Volatile.Read(ref _mappingSnapshot);
+        // The version is read before the rows: a change that is saved while the rows are being read raises it
+        // afterwards, so a snapshot that missed the change can never pass for current.
+        var version = Interlocked.Read(ref _mappingVersion);
+        if (kept != null && kept.Version == version) return kept;
+        var folders = Store.Folders();
+        var mappings = Store.Mappings();
+        var built = new MappingSnapshot(version, mappings, folders);
+        Interlocked.CompareExchange(ref _mappingSnapshot, built, kept);
+        return built;
     }
+
+    /// <summary>Mapping engine over the current configuration and folder catalogue. Invalidate after either changes.</summary>
+    public MappingEngine Mapping => Snapshot().Engine;
+
+    /// <summary>The mappings the cached <see cref="Mapping"/> engine was built from.</summary>
+    public IReadOnlyList<Core.Mapping> Mappings => Snapshot().Mappings;
+
+    /// <summary>
+    /// Every present source folder a replication set covers (paused mappings included), by folder row id, with the
+    /// target it resolves to. Worked out once per set for as long as configuration and catalogue stay the same.
+    /// </summary>
+    public IReadOnlyDictionary<long, ResolvedTarget> Coverage(string setId) => Snapshot().Coverage(setId);
 
     public void InvalidateMapping()
     {
-        lock (_cacheGate) { _mapping = null; _mappings = null; _folders = null; }
+        Interlocked.Increment(ref _mappingVersion);
         RequestReplan();
+    }
+
+    /// <summary>Where the position in the global sequence of an account's newest successful folder discovery is kept.</summary>
+    public static string DiscoveredSeqKey(string accountId) => "discoveredSeq:" + accountId;
+
+    /// <summary>Where the time of a set's last look for departed messages outside its selection is kept.</summary>
+    public static string LookedElsewhereKey(string setId) => "lookedElsewhere:" + setId;
+
+    /// <summary>The source accounts a replication set has a mapping for.</summary>
+    public IReadOnlyList<string> AccountsOf(string setId) => Mappings.Where(m => m.SetId == setId).Select(m => m.SourceAccountId).Distinct().ToList();
+
+    /// <summary>
+    /// The folders outside a set's selection: present folders that can hold mail, in the source accounts the
+    /// set maps, that the set does not cover. A message that leaves the mapped folders may have gone there.
+    /// </summary>
+    public IReadOnlyList<FolderRow> FoldersOutside(string setId)
+    {
+        var coverage = Coverage(setId);
+        return AccountsOf(setId).SelectMany(a => Store.Folders(a)).Where(f => f.Present && f.Selectable && !coverage.ContainsKey(f.Id)).ToList();
     }
 
     public static SourceFolderRef ToRef(FolderRow f) => new(f.AccountId, f.ProviderId, f.Path, f.Special, f.Selectable);

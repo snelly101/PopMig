@@ -81,6 +81,13 @@ appears, the pure function `Correlator.Decide` compares it with occurrences that
    for review), nobody knows yet whether a destination copy exists. The decision is **deferred** until the
    upload has an outcome: deciding sooner would either upload a second copy or miss the move.
 
+6. If a peer's folder is not read any more (its mapping was removed or is paused, or its account is
+   disabled or removed), the fresh scan of rule 3 will never come. The candidate is not held for ever:
+   once it has been known for the settlement window, that peer counts as *unknown*. No move is inferred
+   from it and its destination copy is not touched; the candidate is migrated on its own as a copy, and
+   the reason is recorded on the item. The folder of an account that is merely unreachable is still
+   waited for, because it will be read again.
+
 Freshness is decided by a global sequence number, not by clocks, so tied or frozen timestamps cannot
 produce a wrong answer. Keys are strong when the provider gives an identity that survives moves (MAPI
 search key, IMAP EMAILID) or a Message-ID; a weak key (header fingerprint and size) additionally needs a
@@ -122,6 +129,33 @@ offering, and mail in a folder that is no longer listed (deleted, hidden, permis
 qualifies, whatever the policy. A folder that disappears is reported as an error until it returns or the
 engineer acknowledges it.
 
+Being gone from its own folder is not enough. An item is put into a batch only when all of this holds:
+
+1. **Everything the set covers has been seen completely since the item departed.** Every source account
+   the set maps is configured, enabled and reachable and has had a successful folder discovery, every
+   mapping's folder is visible, and every folder the set covers has completed a listing — each of them
+   begun after the item was recorded as departed. Folders of paused mappings and folders that were never
+   inventoried count like any other, so while one of them has not been listed, nothing is proposed. "After"
+   is decided by the global sequence number (`tracked_item.departed_seq` against `source_folder.start_seq`
+   and the position of the discovery), not by clocks. An account that cannot be read is *unknown*, and
+   unknown is never taken for absence.
+2. **Its correlation key is nowhere in the set**: no occurrence with that key is present, or still being
+   decided, in any covered folder. (Found again in a covered folder, it is a move and the lineage continues.)
+3. **It has been looked for outside the selection.** A message moved out of the selection is not a
+   deletion. The other folders of the set's source accounts — the ones no mapping of the set covers,
+   Deleted Items included — are listed and their message headers read, in memory, to compare correlation
+   keys; nothing about the mail in them is stored. A message found there is recorded as *moved outside the
+   selection* (`departure_cause` 4), its copy is retained, and it is never proposed. Because this reads
+   folders nobody mapped, it is done at most once per full-reconciliation interval per set, and only when
+   there is something to decide.
+
+The text of a batch says exactly what is known. "No longer in any mapped source folder" is always true of
+its items. "Looked for in every other folder of the set's source accounts and not found there either" is
+said only of items for which every one of those folders could be read completely; for the rest the batch
+says that it is not known whether they still exist in a folder that is not mapped. It never says that a
+message no longer exists: another account, or a store that is not configured at all, is beyond what
+MailBridge can see.
+
 ### ADR-6 Ownership: only what MailBridge created is ever moved or soft-deleted
 
 Every destination copy has a `binding` with an ownership: `Created` (uploaded by MailBridge),
@@ -135,6 +169,15 @@ is never moved, changed or deleted.
 A copy that is not in the folder its mapping now names (the mapping was edited, a move is waiting or was
 rejected, the copy is not owned) is a *stale location*. It is never repaired silently. It makes a
 verification unclean and blocks cutover until the engineer acknowledges the notice raised for that folder.
+
+Verification runs beside the workers, so the list of a destination folder that it takes once per run can
+be older than a copy MailBridge has uploaded or moved since. A copy that is not in that list is therefore
+never concluded to be gone. Verification takes the lock a write to the folder would hold, reads the
+binding again and looks the message up on the server at the identity recorded then; a binding that moved
+meanwhile is followed to its new folder. Only the server's own answer downgrades a copy to *changed by
+someone else* and raises the conflict. A copy whose move is in flight or uncertain is reported as
+unverified in that run, one whose move was frozen for review as awaiting a decision; neither is blamed on
+anyone.
 
 Read and flagged state are copied only when their switches are on. Categories are not synchronised: IMAP
 has no representation for them, and validation says so when the switch is on.
@@ -219,12 +262,27 @@ the wanted order; its cost does not grow with the queue.
 | Write connections per destination mailbox | `PerMailboxConcurrency` (1–8) | 2 |
 | Concurrent destination writes across all mailboxes of one tenant | `PerTenantConcurrency` (1–16) | 4 |
 | Concurrent message fetches per source account | `PerSourceConcurrency` (1–8) | 2 |
-| Planned uploads waiting per replication set | `MaxQueuedUploadsPerSet` | 20,000 |
+| Planned uploads waiting per replication set and destination mailbox | `MaxQueuedUploadsPerSet` | 20,000 |
 | Largest message uploaded | mailbox setting `maxMessageBytes`, or the server's `APPENDLIMIT`, the lower when both exist | 35 MiB |
 
 The concurrency limits are read each time work asks to start, so a changed setting takes effect without a
-restart. When a set's upload queue is at its bound, historical items stay classified in the inventory
-(nothing is dropped) and are queued, newest first, as the queue drains; new mail is never held back by it.
+restart.
+
+The bound on the upload queue is kept **per replication set and destination mailbox**, and it counts only
+uploads that can run. When the queue for a mailbox is at its bound, historical items stay classified in
+the inventory (nothing is dropped) and are queued, newest first across their folders, as it drains; new
+mail is never held back by it. Work that cannot run now never takes the places of work that can:
+
+- A mailbox that cannot be written to (sign-in needed, over quota, unreachable, disabled) only ever fills
+  its own share. Another mailbox of the same set keeps its full bound.
+- Uploads of a **paused mapping** are not counted, and no further history is queued for a paused mapping:
+  it waits in the inventory and is queued when the mapping runs again. The other mappings of the set keep
+  flowing into the same mailbox.
+- A paused or disabled set is not planned at all and is left out when the next operation is picked. The
+  safety stop holds every write alike, so there is no runnable work whose place could be taken.
+
+Items that wait are read per source folder (index `ix_item_upload_wanted`), so mail waiting for a stuck
+mailbox or a paused mapping is not even read when work is queued for the others.
 
 Each account has its own circuit breaker; authentication, quota, throttling and outage on one account do
 not stop the others. A message the destination cannot take, a capability the server lacks and a full
@@ -234,6 +292,19 @@ local disk say nothing about the health of an account and do not count towards i
 The **safety stop** halts every write to Microsoft 365: uploads, folder creation, moves, soft deletions
 and flag changes. Operations wait without failing and without using their retry budget. Scanning,
 correlation and the read-only inspection of uncertain writes continue, so status stays current.
+
+The safety stop and the global pause are looked at again **immediately before every one of those
+writes**: after the operation was picked, after anything was read from the source or the destination, and
+after it waited for a folder lock or a place among the tenant's writes. Creating a folder counts as a
+write. The last look is taken in the transaction that journals the write, so nothing lies between it and
+the write but the write itself. An operation caught this way is put aside, not failed, and runs again as
+soon as the stop is released or work is resumed.
+
+Nothing else writes around them. The consented write test of a mailbox, the one write to Microsoft 365
+outside the operation queue, is refused while the safety stop or the pause is engaged. The safety stop is
+changed only by its own control call (`control.safetyStop`), which is audited: saving the settings keeps
+the stop as it is at that moment, whatever the saved copy says, so a settings page that was opened before
+the stop was engaged cannot release it.
 
 ### ADR-12 Technology
 
@@ -253,6 +324,16 @@ sources checked are in [compatibility.md](compatibility.md) and
 - **Incomplete listings prove nothing about absence.** What was listed is migrated; the folder is listed
   again at the reconciliation interval (with a change notification, not more often than the poll
   interval), and issue `listing-incomplete` stays open until a complete listing succeeds.
+- **A folder that cannot be listed does not stop its account.** A listing that fails for a reason that may
+  be the folder's own (no permission any more, a damaged folder) is the outcome of that one scan: the cycle
+  goes on to the other folders, and a failure in a folder that is served between the pages of a long
+  inventory does not end that inventory. Sign-in failures and throttling are always the account's and end
+  the cycle. When two folders in a row fail, or nothing else of the account answered in the whole cycle,
+  the account is asked once (a folder discovery): if it does not answer either, the account is reported as
+  unavailable and no folder is blamed. Otherwise the folder is reported (issue `source-folder-unreadable`,
+  an error that blocks cutover until a listing succeeds or the engineer acknowledges it), keeps its scan
+  request, and backs off by itself: it is tried again after one poll interval, then two, four and so on, up
+  to the reconciliation interval. Nothing is concluded about its mail in the meantime.
 - **The reconciliation listing is due by the last listing that was really fetched.** A poll answered by an
   unchanged change token confirms presence but does not postpone it.
 - **A folder that cannot hold mail** (a calendar folder, an IMAP container that cannot be selected) is
@@ -261,3 +342,32 @@ sources checked are in [compatibility.md](compatibility.md) and
   `KnownChildFolderIds` (those that existed when it was saved) are in scope.
 - The same source folder arriving in the same destination folder through two replication sets is a
   blocking validation error: each set would upload its own copy of every message.
+
+### ADR-14 Lock order
+
+The engine has few locks, and they are always taken in one order. A thread may take a lock further down
+the list while it holds one further up, never the other way round.
+
+1. **The correlation gate** (`MigrationEngine`): one correlation pass at a time.
+2. **Named engine locks** (`EngineContext.LockFor`): one folder discovery per account, one scan per source
+   folder, one writer per destination folder. They are held across network calls. When an operation needs
+   two destination folders (a move), it takes them in the ordinal order of their names.
+3. **A place among the tenant's writes** (`EngineContext.EnterTenantWriteAsync`), taken after the
+   destination-folder lock, so that a place is only ever held by work that is ready to write.
+4. **The database gate** (`Database`): held for one statement, or for one synchronous transaction. It is
+   re-entrant for the thread that holds it. Nothing waits for a lock of levels 1 to 3 and nothing calls a
+   provider while holding it: a transaction is a synchronous unit of work and cannot await.
+
+Everything else is a leaf: a lock that is released again without anything being called while it is held
+(the counter of a concurrency limit, the bandwidth meter, the retry jitter).
+
+The **mapping cache** (`EngineContext.Mapping`, `Mappings`, `Coverage`) has no lock at all. A snapshot of
+the mapping engine is immutable; when it is out of date the reader reads the folder catalogue and the
+mappings from the store first, which takes the database gate like any other statement, and then publishes
+the finished snapshot with one atomic exchange. A snapshot carries the version of the configuration it was
+read under, taken before the rows were read, so one that missed a change is never taken for current.
+Code inside a transaction (deciding a correlation group, planning an upload, the sweep) and code outside
+one (a scan, folder discovery, status, a worker) can therefore read the mapping at any time without ever
+waiting for each other. An earlier version held a cache lock while it queried the store; with the mapping
+also being read inside transactions that was a lock-order inversion, and the reason this rule is written
+down.

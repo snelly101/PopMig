@@ -136,6 +136,8 @@ public sealed class MigrationEngine : IAsyncDisposable
         var targets = Context.TargetsFor(folder);
         if (targets.Count == 0) return null;
         if (force) return "delta";
+        // A folder that could not be listed waits for its own next attempt, notified or not.
+        if (Context.FolderBackingOff(folder.Id, now)) return null;
         var s = Context.Settings;
         var sinceAttempt = now - (folder.LastScanStarted ?? DateTimeOffset.MinValue);
         if (folder.IncompleteSince != null)
@@ -165,9 +167,35 @@ public sealed class MigrationEngine : IAsyncDisposable
         try
         {
             var now = Context.Now;
+            // One folder that cannot be listed must not keep the others from being read. A failed listing is
+            // noted, the cycle goes on, and the folder is reported and backs off by itself once it is clear
+            // that the account answers. Whether it does is asked once (a folder discovery) when two folders in a
+            // row fail, or when nothing else answered in the whole cycle: if it does not, the failure is the
+            // account's, and is handled as one below.
+            var answered = false;
+            var askedAccount = false;
+            var failedInARow = 0;
+            var unreadable = new Dictionary<long, (FolderRow Folder, string Error)>();
+            async Task NoteAsync(FolderRow scanned, ScanOutcome outcome)
+            {
+                if (outcome.Error == null)
+                {
+                    if (outcome.Ran) { answered = true; failedInARow = 0; unreadable.Remove(scanned.Id); }
+                    return;
+                }
+                unreadable[scanned.Id] = (scanned, outcome.Error);
+                if (++failedInARow < 2 || askedAccount) return;
+                askedAccount = true;
+                await Scanner.DiscoverAsync(account, ct);
+                answered = true;
+            }
+
             var discovered = long.TryParse(Store.GetMeta("discovered:" + account.Id), out var d) ? DateTimeOffset.FromUnixTimeMilliseconds(d) : (DateTimeOffset?)null;
             if (forceAll || discovered == null || Store.GetMeta("rediscover:" + account.Id) == "1" || now - discovered.Value >= TimeSpan.FromSeconds(s.FolderDiscoverySeconds))
+            {
                 await Scanner.DiscoverAsync(account, ct);
+                answered = true;
+            }
 
             // Each folder gets one turn per cycle: folders with a change notification first, then by staleness.
             // Before every turn the notifications are looked at again, so one that arrives while another folder is
@@ -181,7 +209,9 @@ public sealed class MigrationEngine : IAsyncDisposable
             var extraTurn = false;
             List<long> Notified() => Store.Db.Query("SELECT id FROM source_folder WHERE account_id=? AND hint=1 AND present=1 AND selectable=1 ORDER BY IFNULL(last_scan_started,0), id", r => r.L(0), account.Id)
                 .Where(inScope.Contains).ToList();
-            bool Settled(long id) => nothingDue.TryGetValue(id, out var wasNotified) && wasNotified;
+            // A notified folder is settled for this cycle when it was looked at and had nothing due, or when it could
+            // not be listed: its request stands, but it is not tried again and again between the other folders' turns.
+            bool Settled(long id) => unreadable.ContainsKey(id) || (nothingDue.TryGetValue(id, out var wasNotified) && wasNotified);
 
             while (true)
             {
@@ -209,9 +239,14 @@ public sealed class MigrationEngine : IAsyncDisposable
                 {
                     foreach (var id in Notified())
                     {
-                        if (id == pick || Store.Folder(id) is not { LastCompleteStarted: not null } f || DueScan(f, false, Context.Now) is not { } due) continue;
+                        if (id == pick || unreadable.ContainsKey(id)) continue;   // one that could not be listed in this cycle is not tried again in it
+                        if (Store.Folder(id) is not { LastCompleteStarted: not null } f || DueScan(f, false, Context.Now) is not { } due) continue;
                         // Never wait here for a folder another pass is reading: that pass may be waiting for this one.
-                        if (await Scanner.ScanFolderIfFreeAsync(account, f, due, token) is not { Ran: true } o) continue;
+                        var o = await Scanner.ScanFolderIfFreeAsync(account, f, due, token);
+                        // A notified folder that cannot be listed has had its turn too; its failure is the cycle's to judge.
+                        if (o.Error != null) { served.Add(id); unreadable[f.Id] = (f, o.Error); continue; }
+                        if (!o.Ran) continue;
+                        answered = true;
                         served.Add(id);
                         progressed |= o.Added + o.Vanished > 0;
                         if (o.Added + o.Vanished > 0) Wake();
@@ -221,6 +256,12 @@ public sealed class MigrationEngine : IAsyncDisposable
                     ? await Scanner.PollFolderAsync(account, folder, ct, ServeNotifiedAsync)
                     : await Scanner.ScanFolderAsync(account, folder, kind, ct, ServeNotifiedAsync);
                 progressed |= outcome.Added + outcome.Vanished > 0;
+                await NoteAsync(folder, outcome);
+            }
+            if (unreadable.Count > 0)
+            {
+                if (!answered) await Scanner.DiscoverAsync(account, ct);   // nothing else answered: is the account there at all?
+                foreach (var (unread, error) in unreadable.Values) Scanner.ReportUnreadable(account, unread, error);
             }
             breaker.Success();
             Store.SetSourceStatus(account.Id, "connected", null);
@@ -265,6 +306,21 @@ public sealed class MigrationEngine : IAsyncDisposable
         finally { _correlateGate.Release(); }
     }
 
+    /// <summary>
+    /// Full Mirror only: before a deletion can be proposed, the message is looked for in the folders outside the
+    /// selection, because a message moved out of the selection is not a deletion. This reads the source, so it
+    /// runs outside the correlation pass; the next pass proposes what is left. Returns the number of departed
+    /// messages a conclusion was recorded for.
+    /// </summary>
+    public async Task<int> LookForDeparturesElsewhereAsync(CancellationToken ct)
+    {
+        if (Store.GlobalPause) return 0;
+        var recorded = 0;
+        foreach (var (set, departed) in Correlation.DeparturesToLookForElsewhere())
+            recorded += await Scanner.LookElsewhereAsync(set, departed, ct);
+        return recorded;
+    }
+
     /// <summary>True when a folder with a rescan request could be scanned right now (its account is reachable and no back-off applies).</summary>
     private bool RequestedScanIsDue()
     {
@@ -288,6 +344,7 @@ public sealed class MigrationEngine : IAsyncDisposable
                 progressed |= await AccountCycleAsync(account, forceScan && round == 0, ct);
             var summary = await CorrelateAsync(ct);
             progressed |= summary.Progress;
+            progressed |= await LookForDeparturesElsewhereAsync(ct) > 0;
             progressed |= await Executor.FulfilContentRequestsAsync(ct) > 0;
             foreach (var mailbox in Store.TargetMailboxes())
                 while (await Executor.ExecuteNextAsync(mailbox, ct)) progressed = true;
@@ -317,7 +374,12 @@ public sealed class MigrationEngine : IAsyncDisposable
             var s = Store.Set(setId) ?? throw new ArgumentException($"Unknown replication set '{setId}'.");
             Store.Save(s with { Paused = paused });
         }
-        else Store.GlobalPause = paused;
+        else
+        {
+            Store.GlobalPause = paused;
+            // Operations that were caught by the pause on their way to a write run straight away again.
+            if (!paused) Store.Db.Exec("UPDATE operation SET next_attempt=0 WHERE state=4 AND reason=?", Executor.PausedReason);
+        }
         Store.Audit(actor, paused ? "pause" : "resume", mappingId ?? setId ?? "all");
         Context.InvalidateMapping();
         Wake();
@@ -352,14 +414,25 @@ public sealed class MigrationEngine : IAsyncDisposable
         var now = Store.Now;
         var (n, released) = Store.Db.Tx(() =>
         {
+            // A failed operation that a newer operation of the same kind for the same item has taken over from
+            // (queued from a verification review, planned again by a scan) is not brought back: there is one
+            // operation of a kind per item, and the newer one carries the work. It is closed as superseded.
+            const string superseded = """
+                UPDATE operation SET state=?, updated=?, reason='superseded by a newer operation for the same item'
+                WHERE state=6 AND EXISTS (SELECT 1 FROM operation n WHERE n.tracked_item_id=operation.tracked_item_id AND n.kind=operation.kind AND n.id>operation.id AND n.state<>7)
+                """;
             int count;
             if (operationIds == null)
+            {
+                Store.Db.Exec(superseded, OperationState.Cancelled, now);
                 count = Store.Db.Exec("UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason='retry requested' WHERE state IN (4,6)", OperationState.Retryable, now);
+            }
             else
             {
                 count = 0;
                 foreach (var id in operationIds)
                 {
+                    Store.Db.Exec(superseded + " AND id=?", OperationState.Cancelled, now, id);
                     count += Store.Db.Exec("UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason='retry requested' WHERE id=? AND state IN (4,6)", OperationState.Retryable, now, id);
                     var op = Store.Operation(id);
                     if (op is not { Kind: OperationKind.Upload, State: OperationState.Cancelled } || !Store.IsEngineerDecision(op.Reason)) continue;
@@ -403,15 +476,48 @@ public sealed class MigrationEngine : IAsyncDisposable
     }
 
     /// <summary>
+    /// Save the engine settings as they were edited. The safety stop is not something an editor changes by
+    /// saving: it keeps the value it has at the moment of the save, whatever the edited copy says (the copy may
+    /// have been read before the stop was engaged). Only <see cref="SetSafetyStop"/> changes it. Returns the
+    /// settings as stored.
+    /// </summary>
+    public EngineSettings SaveSettings(EngineSettings edited, string actor)
+    {
+        var stored = Store.Db.Tx(() =>
+        {
+            var kept = edited with { SafetyStop = Store.Settings.SafetyStop };
+            Store.Settings = kept;
+            Store.Audit(actor, "settings.change", null);
+            return kept;
+        });
+        ConfigurationChanged();
+        return stored;
+    }
+
+    /// <summary>
+    /// True while nothing may be written to Microsoft 365: the safety stop is engaged or everything is paused.
+    /// Anything that writes outside the operation queue asks this first.
+    /// </summary>
+    public bool WritesHalted(out string why)
+    {
+        why = Context.Settings.SafetyStop ? "The safety stop is engaged" : Store.GlobalPause ? "MailBridge is paused" : "";
+        return why.Length > 0;
+    }
+
+    /// <summary>
     /// The safety stop halts every write to Microsoft 365: uploads, folder creation, moves, soft deletions and
     /// flag changes. Operations wait without failing and without using their retry budget; scanning and
     /// correlation continue, so status stays current. Releasing it lets the waiting work run straight away.
     /// </summary>
     public void SetSafetyStop(bool on, string actor)
     {
-        Store.Settings = Store.Settings with { SafetyStop = on };
-        if (!on) Store.Db.Exec("UPDATE operation SET next_attempt=0 WHERE state=4 AND reason=?", Executor.SafetyStopReason);
-        Store.Audit(actor, on ? "safety-stop.engage" : "safety-stop.release", null);
+        // Read and written as one unit: a settings save that happens at the same moment loses nothing and changes nothing here.
+        Store.Db.Tx(() =>
+        {
+            Store.Settings = Store.Settings with { SafetyStop = on };
+            if (!on) Store.Db.Exec("UPDATE operation SET next_attempt=0 WHERE state=4 AND reason=?", Executor.SafetyStopReason);
+            Store.Audit(actor, on ? "safety-stop.engage" : "safety-stop.release", null);
+        });
         Wake();
         Changed?.Invoke();
     }
@@ -524,6 +630,7 @@ public sealed class MigrationEngine : IAsyncDisposable
                 var sweep = Context.TakeReplanRequest() || sinceSweep.Elapsed >= TimeSpan.FromSeconds(Math.Max(15, Context.Settings.IncrementalPollSeconds));
                 if (sweep) sinceSweep.Restart();
                 var summary = await CorrelateAsync(ct, sweep);
+                if (await LookForDeparturesElsewhereAsync(ct) > 0) Wake();   // the next pass proposes what is left
                 await Executor.FulfilContentRequestsAsync(ct);
                 CloseMonitoringGapIfReconciled();
                 _ = StartDueFullReconcile(ct);

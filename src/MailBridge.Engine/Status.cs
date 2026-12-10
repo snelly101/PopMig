@@ -40,7 +40,11 @@ public sealed record EngineStatus
     public long QueueRetry { get; init; }
     public long QueueUncertain { get; init; }
     public long QueueBlocked { get; init; }
-    /// <summary>Historical items that are planned but not yet in the queue, because their replication set's queue is at its bound. Nothing is dropped; they are queued as it drains.</summary>
+    /// <summary>
+    /// Historical items that are planned but not yet in the queue: the queue of their replication set for their
+    /// destination mailbox is at its bound, or their mapping is paused. Nothing is dropped; they are queued as
+    /// the queue drains, or when the mapping runs again.
+    /// </summary>
     public long AwaitingQueueSpace { get; init; }
     /// <summary>In-scope source messages without a destination copy, whatever the reason (queued, waiting for room, waiting for a decision, about to be planned).</summary>
     public long WithoutDestinationCopy { get; init; }

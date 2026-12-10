@@ -15,6 +15,7 @@ public sealed class Database : IDisposable
     private readonly Lock _gate = new();
     private SqliteTransaction? _tx;
     private int _txDepth;
+    private bool _txCondemned;
 
     private const int StatementCacheSize = 512;
     private sealed record Statement(string Sql, SqliteCommand Command, int Placeholders) { public bool Busy; }
@@ -185,27 +186,56 @@ public sealed class Database : IDisposable
         return list.Count > 0 ? list[0] : null;
     }
 
-    /// <summary>Run a unit of work atomically. Nested calls join the outer transaction.</summary>
+    /// <summary>
+    /// Run a unit of work atomically. Nested calls join the outer transaction: everything is committed when the
+    /// outermost unit ends, or nothing is. A nested unit that throws condemns the whole transaction, even when the
+    /// caller catches the exception and carries on: whatever else is done inside the outer unit is rolled back
+    /// with it, and the outermost call ends by throwing, so that nobody takes half a unit of work for done.
+    /// </summary>
     public void Tx(Action work) => Tx(() => { work(); return 0; });
 
     public T Tx<T>(Func<T> work)
     {
         lock (_gate)
         {
-            if (_txDepth++ == 0) _tx = _conn.BeginTransaction();
-            try
+            var outermost = _txDepth == 0;
+            if (outermost)
             {
-                var result = work();
-                if (--_txDepth == 0) { _tx!.Commit(); _tx.Dispose(); _tx = null; }
-                return result;
+                _tx = _conn.BeginTransaction();
+                _txCondemned = false;
             }
+            _txDepth++;
+            T result;
+            try { result = work(); }
             catch
             {
-                if (_tx != null) { try { _tx.Rollback(); } catch { /* connection already broken */ } _tx.Dispose(); _tx = null; }
-                _txDepth = 0;
+                _txDepth--;
+                if (outermost) RollBack(); else _txCondemned = true;
                 throw;
             }
+            _txDepth--;
+            if (!outermost) return result;
+            if (_txCondemned)
+            {
+                RollBack();
+                throw new InvalidOperationException("The transaction was rolled back because a nested unit of work inside it failed. Nothing of it was saved.");
+            }
+            try { _tx!.Commit(); }
+            catch { RollBack(); throw; }
+            _tx.Dispose();
+            _tx = null;
+            return result;
         }
+    }
+
+    /// <summary>End the open transaction without saving. Callers hold the lock and are the outermost unit.</summary>
+    private void RollBack()
+    {
+        _txCondemned = false;
+        if (_tx == null) return;
+        try { _tx.Rollback(); } catch { /* connection already broken */ }
+        _tx.Dispose();
+        _tx = null;
     }
 
     public string IntegrityCheck() => Scalar<string>("PRAGMA integrity_check") ?? "unknown";

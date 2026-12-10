@@ -141,11 +141,11 @@ public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, S
             case Api.SettingsSet:
                 {
                     var before = Store.Settings;
-                    Store.Settings = Args<EngineSettings>(a);
-                    Store.Audit(actor, "settings.change", null);
-                    engine.ConfigurationChanged();
+                    // Saving settings never engages or releases the safety stop: the copy being saved may be older
+                    // than the stop. Only control.safetyStop changes it.
+                    var saved = engine.SaveSettings(Args<EngineSettings>(a), actor);
                     // An IMAP connector opens its download connections for the number it was created with: make new ones.
-                    if (before.PerSourceConcurrency != Store.Settings.PerSourceConcurrency)
+                    if (before.PerSourceConcurrency != saved.PerSourceConcurrency)
                         foreach (var account in Store.SourceAccounts().Where(s => s.Kind == SourceKind.Imap))
                             await engine.Context.DropSourceAsync(account.Id);
                     return null;
@@ -486,6 +486,13 @@ public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, S
         var mailbox = Store.TargetMailbox(args.Id) ?? throw new KeyNotFoundException("That mailbox no longer exists.");
         if (!args.Consent)
             throw new IpcException("The write test creates a folder in the mailbox and stores a small test message in it. It is only run with explicit consent; nothing was written.", IpcErrors.Blocked);
+        // The safety stop and the pause hold every write to Microsoft 365, and the test is one.
+        void RefuseWhileHalted()
+        {
+            if (engine.WritesHalted(out var why))
+                throw new IpcException($"{why}: nothing is written to Microsoft 365, and the write test would write. Nothing was written. {(Store.Settings.SafetyStop ? "Release the safety stop" : "Resume MailBridge")} first, then run the test again.", IpcErrors.Blocked);
+        }
+        RefuseWhileHalted();
         var path = PathUtil.Normalise(string.IsNullOrWhiteSpace(args.TestFolderPath) ? ProbeArgs.DefaultTestFolder : args.TestFolderPath);
         if (PathUtil.ValidateTargetPath(path) is { } invalid) throw new ArgumentException($"The test folder '{args.TestFolderPath}' is not valid: {invalid}");
         if (PathUtil.Equal(path, "INBOX")) throw new ArgumentException("The write test never uses the Inbox. Choose a separate folder, for example 'MailBridge Test'.");
@@ -499,6 +506,7 @@ public sealed class AgentService(MigrationEngine engine, ISecretStore secrets, S
         var present = (await conn.ListFoldersAsync(ct)).FirstOrDefault(f => PathUtil.Equal(PathUtil.Normalise(f.Path), path));
         if (present is { Special: not SpecialFolder.None })
             throw new ArgumentException($"'{path}' is the mailbox's {present.Special} folder. Choose a separate folder for the test.");
+        RefuseWhileHalted();                                     // engaged while the mailbox was being connected to and read
         var result = await probe.ProbeWritesAsync(path, ct);
         if (result.TestFolderPath.Length == 0) result = result with { TestFolderPath = path };
         var record = new WriteProbeRecord(engine.Context.Now, result);

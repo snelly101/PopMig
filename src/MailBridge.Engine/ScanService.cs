@@ -4,7 +4,9 @@ using MailBridge.Storage;
 
 namespace MailBridge.Engine;
 
-public sealed record ScanOutcome(bool Ran, bool Complete, int Added, int Vanished, string? Error);
+/// <param name="Error">Set when the folder could not be listed. The scan then did not run, the request for it stands, and nothing was concluded.</param>
+/// <param name="ErrorClass">The <see cref="Core.ErrorClass"/> of that failure.</param>
+public sealed record ScanOutcome(bool Ran, bool Complete, int Added, int Vanished, string? Error, string? ErrorClass = null);
 
 /// <summary>
 /// Reads source folders (metadata only) and turns each listing into durable observations:
@@ -26,6 +28,8 @@ public sealed class ScanService(EngineContext ctx)
         try
         {
             var connector = ctx.Source(account);
+            // Taken before the folders are asked for: whatever is discovered was there after this position.
+            var discoverySeq = Store.NextSeq();
             var folders = await connector.ListFoldersAsync(ct);
             var before = ctx.Mapping;
             var known = Store.Folders(account.Id);
@@ -68,9 +72,94 @@ public sealed class ScanService(EngineContext ctx)
             var subscribe = Store.Folders(account.Id).Where(f => f.Present && ctx.TargetsFor(f, includePaused: true).Count > 0).Select(f => f.ProviderId).ToList();
             if (connector.Capabilities.PushHints && subscribe.Count > 0) await connector.SubscribeAsync(subscribe, ct);
             Store.SetMeta("discovered:" + account.Id, Store.Now.ToString());
+            Store.SetMeta(EngineContext.DiscoveredSeqKey(account.Id), discoverySeq.ToString());
             Store.Db.Exec("DELETE FROM meta WHERE key=?", "rediscover:" + account.Id);
         }
         finally { gate.Release(); }
+    }
+
+    /// <summary>
+    /// Look for departed messages in the folders outside a replication set's selection (<see cref="EngineContext.FoldersOutside"/>),
+    /// by correlation key. A message that left the mapped folders and is found there was moved out of the
+    /// selection: it is recorded as such and is never proposed for deletion. For the others the result says
+    /// whether every one of those folders could be read completely, because only then is "in no other folder"
+    /// known. The folders are read like any other (listing and metadata, never content); nothing about the
+    /// mail in them is stored. When an account cannot be asked at all, nothing is concluded and the look is
+    /// made again later. Returns the number of messages a conclusion was recorded for.
+    /// </summary>
+    public async Task<int> LookElsewhereAsync(ReplicationSet set, IReadOnlyList<ItemRow> departed, CancellationToken ct)
+    {
+        if (departed.Count == 0) return 0;
+        var keys = departed.Select(i => i.CorrKey).ToHashSet();
+        var found = new Dictionary<string, FolderRow>();
+        var accounts = new Dictionary<string, SourceAccount>();
+        foreach (var id in ctx.AccountsOf(set.Id))
+        {
+            // An account that cannot be asked now leaves the question open for all of them.
+            if (Store.SourceAccount(id) is not { Enabled: true } account || ctx.SourceBreaker(id).Blocks(ctx.Now)) return 0;
+            accounts[id] = account;
+        }
+        var outside = ctx.FoldersOutside(set.Id);
+        bool everythingRead = true, asked = true;
+        var read = 0;
+        foreach (var folder in outside)
+        {
+            if (found.Count == keys.Count) break;                // each of them has been found somewhere: no need to read on
+            var account = accounts[folder.AccountId];
+            var gate = ctx.LockFor("scan:" + folder.Id);
+            await gate.WaitAsync(ct);
+            try
+            {
+                var connector = ctx.Source(account);
+                var listing = await connector.ListItemsAsync(folder.ProviderId, ct);
+                if (!listing.Complete) everythingRead = false;
+                foreach (var page in listing.Items.Keys.Chunk(MetadataPage))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    foreach (var meta in await connector.FetchMetadataAsync(folder.ProviderId, page, ct))
+                        if (keys.Contains(meta.CorrelationKey)) found.TryAdd(meta.CorrelationKey, folder);
+                }
+                read++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                var cls = ErrorClass.Classify(ex);
+                ctx.Log.Write("warn", $"folder {folder.Id} outside the selection could not be read [{cls}]: {ex.GetType().Name}");
+                if (cls is ErrorClass.Auth or ErrorClass.Unavailable or ErrorClass.Throttled)
+                {
+                    // The account itself does not answer. What was found stands; nothing else is concluded now.
+                    ctx.SourceBreaker(account.Id).Fail(cls, ex.Message, ctx.Now, ctx.Settings, (ex as ThrottledException)?.RetryAfter);
+                    asked = false;
+                    break;
+                }
+                everythingRead = false;                          // this folder cannot be read: what it holds is not known
+            }
+            finally { gate.Release(); }
+        }
+
+        return Store.Db.Tx(() =>
+        {
+            var recorded = 0;
+            foreach (var item in departed)
+            {
+                if (found.TryGetValue(item.CorrKey, out var where))
+                {
+                    if (Store.Db.Exec("UPDATE tracked_item SET departure_cause=?, reason=? WHERE id=? AND state=?", DepartureCause.MovedOutsideSelection,
+                            $"Found in '{where.Path}', a folder that is not mapped: moved out of the selection, not deleted. Destination copy retained.", item.Id, ItemState.Departed) == 0) continue;
+                    if (Store.BindingForItem(item.Id) is { } binding)
+                        Store.AddEvidence(binding.Id, "source-moved-out", $"the source message is in '{where.Path}', a folder outside the selection; this is not a deletion and the destination copy is retained");
+                    recorded++;
+                }
+                else if (asked)
+                    recorded += Store.Db.Exec("UPDATE tracked_item SET elsewhere=? WHERE id=? AND state=? AND elsewhere=?",
+                        everythingRead ? SeenElsewhere.InNoOtherFolder : SeenElsewhere.NotKnown, item.Id, ItemState.Departed, SeenElsewhere.NotLookedFor);
+            }
+            if (asked) Store.SetMeta(EngineContext.LookedElsewhereKey(set.Id), Store.Now.ToString());
+            if (read > 0 || found.Count > 0)
+                Store.Activity(null, null, "looked-elsewhere", "observed",
+                    detail: $"replication set '{set.Name}': {read} folder(s) outside the selection read for {departed.Count} message(s) that left the mapped folders; {found.Count} found there (moved, not deleted)");
+            return recorded;
+        });
     }
 
     private static string FolderScope(FolderRow f) => $"src:{f.AccountId}:folder:{f.Id}";
@@ -123,12 +212,13 @@ public sealed class ScanService(EngineContext ctx)
                 var startSeq = Store.NextSeq();
                 string? token;
                 try { token = await tokens.GetChangeTokenAsync(current.ProviderId, ct); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { return Fail(current, ex); }
+                catch (Exception ex) when (ex is not OperationCanceledException && !IsAccountFault(ex)) { return Fail(current, ex); }
                 if (token != null && token == current.StatusToken)
                 {
                     // Same item set as the last complete listing: every tracked item is confirmed present as of now.
                     // last_listed is deliberately left alone, so the periodic reconciliation listing still becomes due.
                     Store.Db.Exec("UPDATE source_folder SET last_scan_started=?, last_complete_started=?, last_complete_finished=?, start_seq=?, finish_seq=?, last_error=NULL WHERE id=?", started, started, ctx.Now, startSeq, Store.NextSeq(), current.Id);
+                    if (ctx.FolderListed(current.Id)) Store.ResolveIssues("source-folder-unreadable", FolderScope(current));
                     return new ScanOutcome(true, true, 0, 0, null);
                 }
             }
@@ -139,10 +229,30 @@ public sealed class ScanService(EngineContext ctx)
     {
         // Unknown is unknown: record the failure, change no item state, infer nothing.
         Store.Db.Exec("UPDATE source_folder SET last_error=? WHERE id=?", Describe(ex), folder.Id);
-        return new ScanOutcome(false, false, 0, 0, Describe(ex));
+        return new ScanOutcome(false, false, 0, 0, Describe(ex), ErrorClass.Classify(ex));
     }
 
     public static string Describe(Exception ex) => $"{ex.GetType().Name}: {ex.Message}";
+
+    /// <summary>
+    /// Failures that are always about the account, never about one folder: sign-in is needed, or the server asked
+    /// to slow down. They end the account's cycle. Anything else may be the folder's own problem (no permission,
+    /// a damaged folder), so the scan reports it as its outcome and the cycle goes on to the other folders.
+    /// </summary>
+    private static bool IsAccountFault(Exception ex) => ErrorClass.Classify(ex) is ErrorClass.Auth or ErrorClass.Throttled;
+
+    /// <summary>
+    /// A folder could not be listed while its account answers: say so, and let the folder back off by itself.
+    /// Called by the account's cycle once it knows that the failure is the folder's and not the account's.
+    /// </summary>
+    public void ReportUnreadable(SourceAccount account, FolderRow folder, string error)
+    {
+        var again = ctx.FolderFailed(folder.Id);
+        Store.RaiseIssue(IssueSeverity.Error, "source-folder-unreadable", FolderScope(folder),
+            $"Folder '{folder.Path}' of '{account.Name}' could not be listed: {error}. The other folders of the account are still read. Nothing is concluded about this folder while it cannot be read: no moves out of it, no deletions, and new mail in it is not seen.",
+            "MailBridge tries the folder again by itself, at growing intervals up to the reconciliation interval. Check the folder and the permissions on it at the source. If it is no longer wanted, remove it from the mapping.");
+        ctx.Log.Write("warn", $"source folder {folder.Id} of account {account.Id} could not be listed; next attempt at {again:u}");
+    }
 
     /// <summary>
     /// List one folder and record what changed. <paramref name="betweenPages"/> is called after each committed
@@ -261,7 +371,13 @@ public sealed class ScanService(EngineContext ctx)
                                     p.Known.Add(meta.ItemId);
                                 }
                         });
-                    if (betweenPages != null) await betweenPages(ct);
+                    if (betweenPages != null)
+                    {
+                        // What is done between two pages concerns other folders. Whatever goes wrong there is not a
+                        // failure of this inventory and must not end it.
+                        try { await betweenPages(ct); }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { ctx.Log.Write("warn", $"work between two pages of folder {folder.Id} failed: {ex.GetType().Name}"); }
+                    }
                 }
             }
         }
@@ -274,10 +390,13 @@ public sealed class ScanService(EngineContext ctx)
         }
         catch (Exception ex)
         {
+            // The request for this scan stands. Pages already committed are kept; nothing is concluded.
             db.Exec("UPDATE scan SET finished=?, error=? WHERE id=?", ctx.Now, Describe(ex), gen);
             db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folder.Id);
-            Fail(folder, ex);
-            throw;
+            var failed = Fail(folder, ex);
+            if (IsAccountFault(ex)) throw;
+            // Possibly this folder's own problem: the caller is told, and goes on to the other folders.
+            return failed;
         }
 
         var finished = ctx.Now;
@@ -308,6 +427,8 @@ public sealed class ScanService(EngineContext ctx)
         var added = passes.Sum(p => p.Added);
         var vanished = passes.Sum(p => p.Vanished);
         var scope = FolderScope(folder);
+        ctx.FolderListed(folder.Id);                             // it answered: whatever kept it from being read is over
+        Store.ResolveIssues("source-folder-unreadable", scope);
         if (listing.Complete && !superseded)
         {
             Store.ResolveIssues("listing-incomplete", scope);
@@ -361,6 +482,8 @@ public sealed class ScanService(EngineContext ctx)
         var existing = db.Query("SELECT id,item_id,state,flags,corr_key FROM tracked_item WHERE set_id=? AND folder_id=? AND state IN (0,1)",
             r => (Id: r.L(0), ItemId: r.S(1), State: r.E<ItemState>(2), Flags: (MailFlags)r.I(3), Key: r.S(4)), set.Id, folder.Id);
         var seen = new HashSet<long>();
+        // Read and flagged state are copied only when the set's switches say so; a change in any other flag plans nothing.
+        var mirrored = Executor.MirroredFlags(set);
 
         if (epochChanged)
         {
@@ -376,6 +499,7 @@ public sealed class ScanService(EngineContext ctx)
                     var e = q.Dequeue();
                     seen.Add(e.Id);
                     db.Exec("UPDATE tracked_item SET item_id=?, state=?, vanished_at=NULL, departure_cause=0, flags=?, last_gen=? WHERE id=?", itemId, ItemState.Present, flags, gen, e.Id);
+                    if (((e.Flags ^ flags) & mirrored) != 0) PlanFlagSync(set, e.Id, p.Target);
                 }
                 else if (Insert(p, folder, meta, flags, gen, finished, finishSeq, logSubjects)) p.Added++;
             }
@@ -391,11 +515,13 @@ public sealed class ScanService(EngineContext ctx)
                 {
                     db.Exec("UPDATE tracked_item SET state=?, vanished_at=NULL, departure_cause=0, flags=?, last_gen=?, reason='reappeared at the same location' WHERE id=?", ItemState.Present, flags, gen, e.Id);
                     db.Exec("INSERT INTO observation(at,gen,set_id,folder_id,item_id,kind,tracked_item_id) VALUES(?,?,?,?,?,'reappeared',?)", finished, gen, set.Id, folder.Id, e.ItemId, e.Id);
+                    // It may have been read or flagged while it was out of sight; the row has the new state now.
+                    if (((e.Flags ^ flags) & mirrored) != 0) PlanFlagSync(set, e.Id, p.Target);
                 }
                 else if (e.Flags != flags)
                 {
                     db.Exec("UPDATE tracked_item SET flags=? WHERE id=?", flags, e.Id);
-                    if (set.Switches.ReadState || set.Switches.Flags) PlanFlagSync(set, e.Id, p.Target);
+                    if (((e.Flags ^ flags) & mirrored) != 0) PlanFlagSync(set, e.Id, p.Target);
                 }
             }
         }
