@@ -97,7 +97,7 @@ public sealed partial class OperationRow : ObservableObject
         }
         // Queued or waiting for another attempt: what holds it, otherwise when it runs.
         if (holds.Paused) return "Held: MailBridge is paused. Continues after Resume.";
-        if (holds.PausedSets.Contains(v.SetId)) return "Held: its replication set is paused. Continues when the set is resumed.";
+        if (holds.PausedSets.Contains(v.SetId)) return "Held: its replication set is paused or disabled. Continues when the set is active again.";
         if (holds.SafetyStop) return "Held by the safety stop: nothing is written to Microsoft 365 until it is switched off in Settings.";
         if (v.State == nameof(OperationState.Retryable))
         {
