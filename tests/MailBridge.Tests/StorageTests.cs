@@ -75,6 +75,44 @@ public class StorageTests
     }
 
     [Fact]
+    public void Transactions_stay_atomic_after_a_nested_unit_failed_and_its_caller_carried_on()
+    {
+        using var store = new Store(TempDb());
+        var db = store.Db;
+        db.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY)");
+
+        // A nested unit of work fails; the outer one catches the exception and carries on.
+        var outer = Assert.Throws<InvalidOperationException>(() => db.Tx(() =>
+        {
+            db.Exec("INSERT INTO t(id) VALUES(1)");
+            Assert.Throws<FormatException>(() => db.Tx(() => { db.Exec("INSERT INTO t(id) VALUES(2)"); throw new FormatException("inner"); }));
+            db.Exec("INSERT INTO t(id) VALUES(3)");               // written after the failure, still part of the same unit
+        }));
+        Assert.Contains("rolled back", outer.Message);            // the caller is told: half a unit of work is never taken for done
+        Assert.Equal(0, db.Scalar<long>("SELECT COUNT(*) FROM t"));
+
+        // Transactions after it are transactions: a failure still rolls everything back...
+        Assert.Throws<InvalidOperationException>(() => db.Tx(() => { db.Exec("INSERT INTO t(id) VALUES(4)"); throw new InvalidOperationException("roll back"); }));
+        Assert.Equal(0, db.Scalar<long>("SELECT COUNT(*) FROM t"));
+        // ...including a failure two levels down that nobody catches...
+        Assert.Throws<FormatException>(() => db.Tx(() => { db.Exec("INSERT INTO t(id) VALUES(5)"); db.Tx(() => db.Tx(() => throw new FormatException("deep"))); }));
+        Assert.Equal(0, db.Scalar<long>("SELECT COUNT(*) FROM t"));
+        // ...and nested units that succeed are saved together with the outer one, not before it.
+        db.Tx(() =>
+        {
+            db.Tx(() => db.Exec("INSERT INTO t(id) VALUES(6)"));
+            db.Tx(() => db.Tx(() => db.Exec("INSERT INTO t(id) VALUES(7)")));
+        });
+        Assert.Equal(2, db.Scalar<long>("SELECT COUNT(*) FROM t"));
+        Assert.Throws<InvalidOperationException>(() => db.Tx(() =>
+        {
+            db.Tx(() => db.Exec("INSERT INTO t(id) VALUES(8)"));   // this nested unit succeeded...
+            throw new InvalidOperationException("the outer unit fails afterwards");
+        }));
+        Assert.Equal(2, db.Scalar<long>("SELECT COUNT(*) FROM t"));   // ...and went with the outer one
+    }
+
+    [Fact]
     public void Settings_and_sets_written_by_anyone_are_seen_at_once()
     {
         using var store = new Store(TempDb());
