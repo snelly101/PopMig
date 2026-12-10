@@ -12,16 +12,17 @@ Microsoft sign-in or Exchange Online, and the MSI has not been built. Every item
 | `tests/MailBridge.Tests` | 176 passed | 176 passed | Engine: acceptance, edge cases, fault injection, concurrency, schema upgrade (synthetic accounts) |
 | `tests/MailBridge.IntegrationTests` | 59 passed | 22 passed, 37 skipped (need the Linux test server) | Real IMAP/POP3 connectors and destination against Dovecot |
 | `tests/MailBridge.Host.Tests` | 144 passed | 144 passed | Agent, control channel, command line, sign-in rules, DPAPI and pipe security (Windows only), licences |
-| `tests/MailBridge.App.Tests` | 83 passed | see note | View models against a real in-process agent; static XAML checks |
-| `tests/MailBridge.App.UiTests` | not runnable (WPF) | see note | Renders the real main window: guide, every page, both themes, two sizes |
+| `tests/MailBridge.App.Tests` | 83 passed | 83 passed | View models against a real in-process agent; static XAML checks |
+| `tests/MailBridge.App.UiTests` | not runnable (WPF) | 1 passed (76 screen states) | Renders the real main window: guide, every page, both themes, two sizes |
 | `tests/MailBridge.Reporting.Tests` | 72 passed | 72 passed | PDF/CSV/JSON, redaction, formula injection |
 | `tests/MailBridge.Pst.Tests` | 68 passed, 2 skipped | 68 passed, 2 skipped | PST connector against a fake reader; the 2 skipped need a real PST |
 | `tests/MailBridge.Outlook.Tests` | 118 passed | 118 passed | Outlook connector against a fake helper; on Windows also the real x64 and x86 helper executables without Outlook |
 | `deploy/tests/Test-DeployLogic.ps1` | 32 passed, 3 skipped (PowerShell 7.6) | 35 passed (Windows PowerShell 5.1) | Deployment kit decisions, exit codes, health script, link-safe data removal |
 
-Linux total: 720 passed, 2 skipped. Note: the Windows figures are from the run on commit `9d6eb2e`, before the
-desktop rework was merged; there `App.Tests` had 42 tests and the rendering test covered 41 states, all passing.
-The Windows results for the reworked desktop application are recorded in [docs/test-matrix.md](docs/test-matrix.md).
+Linux total: 720 passed, 2 skipped. The Windows figures for `App.Tests` and `App.UiTests` are: 83 passed, and the
+rendering test passed with 76 states (first-launch guide, every page in both themes, the new screens, each at
+1366×768 and at 1024×640) with no binding error and nothing cut off. All Windows figures are from the run on commit
+`6ed17f5` (2026-12-10), in which every step passed.
 
 The Windows run also performs a smoke test of the published application (start, agent, single instance, command
 line, reports, health snapshot and script, whole-application shutdown): passing.

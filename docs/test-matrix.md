@@ -85,8 +85,7 @@ two MSI packages and runs `scripts\ci\Smoke-Installer.ps1`. Totals are in
 `tests/MailBridge.App.UiTests` opens the real main window against a real in-process agent, walks the first-launch
 guide and every page in the light and dark themes at 1366×768 and at the minimum size 1024×640, and fails on any
 exception, any data-binding error and any visible element laid out beyond the window. It writes a picture of
-every state. On commit `9d6eb2e` it rendered 41 states and passed. The result for the reworked application is
-recorded in [TASKS.md](../TASKS.md). Passing this test shows that the screens load and fit; it does not show that
+every state. On commit `6ed17f5` it rendered 76 states and passed. Passing this test shows that the screens load and fit; it does not show that
 they are pleasant to use, and it does not cover keyboard use, drag and drop, display scaling or the sign-in window.
 
 `scripts/ci/Smoke-PublishedApp.ps1` starts the published `MailBridge.UI.exe`, which starts the agent; drives the
