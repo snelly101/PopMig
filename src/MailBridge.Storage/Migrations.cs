@@ -13,6 +13,7 @@ public static class Migrations
         (2, "pending moves, departure causes, listing schedule, operation ordering", V2),
         (3, "upload queue bounded per set and mailbox", V3),
         (4, "evidence for deletion proposals", V4),
+        (5, "cause recorded on operations blocked by earlier versions", V5),
     ];
 
     public static int Apply(Database db)
@@ -293,5 +294,19 @@ public static class Migrations
 
         -- Departed occurrences per set by time: the candidates for a proposal are read without reading the inventory.
         CREATE INDEX ix_item_departed ON tracked_item(set_id, departed_at) WHERE state = 2;
+        """;
+
+    private const string V5 = """
+        -- Operations are released from 'blocked' by the cause recorded in error_class (ErrorClass.Fixable). The
+        -- first version of the schema recorded the cause of a missing destination folder and of a missing
+        -- Deleted Items folder only as text. Such operations get their cause now, so that Retry and saving the
+        -- mapping release them like any other. The texts are the ones that version wrote.
+        UPDATE operation SET error_class = 'folder-missing'
+         WHERE state = 5 AND error_class IS NULL
+           AND reason IN ('destination folder missing', 'destination folder missing and automatic creation is off');
+        UPDATE operation SET error_class = 'trash-missing'
+         WHERE state = 5 AND error_class IS NULL AND reason = 'Deleted Items folder could not be identified';
+        UPDATE operation SET error_class = 'move-unsupported'
+         WHERE state = 5 AND error_class IS NULL AND reason = 'server-side MOVE unavailable';
         """;
 }

@@ -41,12 +41,17 @@ public sealed class Rig : IAsyncDisposable
         return (store, engine);
     }
 
-    /// <summary>Simulate process exit and restart on the same database; the synthetic accounts live on.</summary>
-    public async Task RestartAsync(bool deleteDatabase = false)
+    /// <summary>
+    /// Simulate process exit and restart on the same database; the synthetic accounts live on.
+    /// <paramref name="whileStopped"/> is given the path of the database file while nothing has it open, for
+    /// tests that change the file as another version of the product, or a restore, would.
+    /// </summary>
+    public async Task RestartAsync(bool deleteDatabase = false, Action<string>? whileStopped = null)
     {
         await Engine.DisposeAsync();
         Store.Dispose();
         if (deleteDatabase) foreach (var f in Directory.GetFiles(Dir, "state.db*")) File.Delete(f);
+        whileStopped?.Invoke(Path.Combine(Dir, "state.db"));
         (Store, Engine) = Open();
     }
 
