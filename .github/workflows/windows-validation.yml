@@ -65,6 +65,33 @@ jobs:
         shell: powershell
         run: .\scripts\ci\Smoke-PublishedApp.ps1
 
+      # The MSI is built with WiX 7, whose licence terms (the Open Source Maintenance Fee EULA) must be accepted by
+      # whoever owns the build. That is the repository owner's decision: these two steps run only when the owner
+      # has created the repository variable MAILBRIDGE_WIX_ACCEPT_EULA with the value wix7
+      # (Settings > Secrets and variables > Actions > Variables). See installer/README.md.
+      - name: Build two MSI packages (needs the WiX licence terms accepted by the repository owner)
+        if: ${{ (success() || failure()) && vars.MAILBRIDGE_WIX_ACCEPT_EULA == 'wix7' }}
+        shell: powershell
+        env:
+          MAILBRIDGE_WIX_ACCEPT_EULA: ${{ vars.MAILBRIDGE_WIX_ACCEPT_EULA }}
+        run: |
+          New-Item -ItemType Directory -Force artifacts\msi | Out-Null
+          foreach ($version in @('0.9.1', '0.9.2')) {
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -SkipTests -Version $version
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=MSI build::build.ps1 -Version $version exited with $LASTEXITCODE"; exit 1 }
+            Copy-Item artifacts\installer\*.msi artifacts\msi\
+          }
+          Get-ChildItem artifacts\msi | ForEach-Object { '{0}  {1:N0} bytes' -f $_.Name, $_.Length }
+
+      - name: Install, upgrade and uninstall with the deployment kit
+        if: ${{ (success() || failure()) && vars.MAILBRIDGE_WIX_ACCEPT_EULA == 'wix7' }}
+        shell: powershell
+        run: |
+          $old = (Get-ChildItem artifacts\msi\*0.9.1*.msi | Select-Object -First 1).FullName
+          $new = (Get-ChildItem artifacts\msi\*0.9.2*.msi | Select-Object -First 1).FullName
+          if (-not $old -or -not $new) { Write-Host '::error title=Installer smoke::the two MSI packages were not built'; exit 1 }
+          .\scripts\ci\Smoke-Installer.ps1 -Old $old -New $new
+
       - name: Upload screenshots, test results and smoke output
         if: always()
         uses: actions/upload-artifact@v4
@@ -76,6 +103,7 @@ jobs:
             artifacts/ui-screenshots/
             artifacts/test-results/
             artifacts/smoke/
+            artifacts/installer-smoke/
             !artifacts/smoke/user-data/state.db*
             !artifacts/smoke/user-data/identity/
             !artifacts/smoke/user-data/secrets/
