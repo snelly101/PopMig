@@ -209,6 +209,66 @@ public class MappingAndMatchingTests
         Assert.Equal(0, dst.MoveCalls);
     }
 
+    [Theory]
+    [InlineData(false)]   // the mapping of the folder that holds the twin was removed
+    [InlineData(true)]    // it is paused
+    public async Task Message_whose_twin_is_in_a_folder_that_is_not_read_any_more_is_migrated_on_its_own_after_the_settlement_window(bool paused)
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        var bytes = Mime.Build("in two folders");
+        src.Deliver("A", bytes);
+        await rig.SyncAsync();
+        Assert.Equal(1, dst.Count("A"));
+        if (paused) rig.Engine.Pause("engineer", mappingId: $"s:{S}:A");
+        else
+        {
+            var without = rig.Store.Mappings().Where(x => x.SetId == "s" && x.SourcePath != "A").ToList();
+            rig.Store.SaveSetWithMappings(rig.Store.Set("s")!, without, "edit", "engineer");
+            rig.Engine.ConfigurationChanged();
+        }
+
+        src.Deliver("Inbox", bytes);                             // copied into the Inbox, or moved there: with A unread, MailBridge cannot tell which
+        await rig.SyncAsync();
+        Assert.Equal(0, dst.Count("INBOX"));                     // not before the settlement window has passed
+        Assert.StartsWith("Deferred: The folder that held the same message is not read any more",
+            rig.Store.Db.Scalar<string>("SELECT decision || ': ' || reason FROM tracked_item WHERE classified=0"));
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM source_folder WHERE hint=1"));   // no scan is asked for that cannot happen
+
+        await rig.SettleAsync();
+        Assert.Equal(["in two folders"], dst.Subjects("INBOX"));   // it does not wait for ever
+        Assert.Equal(["in two folders"], dst.Subjects("A"));       // and the earlier copy is not touched: no move was inferred
+        Assert.Equal(0, dst.MoveCalls);
+        Assert.Equal(Core.Correlation.Correlator.UnknownPeer, rig.Store.Db.Scalar<string>("SELECT reason FROM tracked_item WHERE decision='Copy'"));   // why is on record
+        Assert.Equal(0, rig.Engine.Status().AwaitingCorrelation);
+    }
+
+    [Fact]
+    public async Task Twin_in_a_folder_that_is_still_read_is_waited_for_however_long_the_scan_takes()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        var bytes = Mime.Build("moved, and the old folder is slow to answer");
+        var m = src.Deliver("A", bytes);
+        await rig.SyncAsync();
+        src.Move("A", m, "Inbox");
+        var account = rig.Store.SourceAccounts().Single();
+        // Only the Inbox has been listed since; A is mapped and running, so its scan is what decides.
+        await rig.Engine.Scanner.ScanFolderAsync(account, rig.Store.Folders().Single(f => f.Path == "Inbox"), "test", default);
+        rig.Time.Advance(TimeSpan.FromHours(1));                 // far beyond the settlement window
+        await rig.Engine.CorrelateAsync(default);
+        await rig.ExecuteAsync(D);
+        Assert.Equal(1, dst.AppendCalls);                        // nothing was uploaded on half the evidence
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM source_folder WHERE hint=1 AND path='A'"));
+
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        Assert.Equal(["moved, and the old folder is slow to answer"], dst.Subjects("INBOX"));
+        Assert.Empty(dst.Subjects("A"));
+        Assert.Equal(1, dst.AppendCalls);
+        Assert.Equal(1, dst.MoveCalls);
+    }
+
     [Fact]
     public async Task One_of_two_identical_messages_reappearing_elsewhere_is_held_as_ambiguous_and_nothing_is_moved()
     {

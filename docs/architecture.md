@@ -81,6 +81,13 @@ appears, the pure function `Correlator.Decide` compares it with occurrences that
    for review), nobody knows yet whether a destination copy exists. The decision is **deferred** until the
    upload has an outcome: deciding sooner would either upload a second copy or miss the move.
 
+6. If a peer's folder is not read any more (its mapping was removed or is paused, or its account is
+   disabled or removed), the fresh scan of rule 3 will never come. The candidate is not held for ever:
+   once it has been known for the settlement window, that peer counts as *unknown*. No move is inferred
+   from it and its destination copy is not touched; the candidate is migrated on its own as a copy, and
+   the reason is recorded on the item. The folder of an account that is merely unreachable is still
+   waited for, because it will be read again.
+
 Freshness is decided by a global sequence number, not by clocks, so tied or frozen timestamps cannot
 produce a wrong answer. Keys are strong when the provider gives an identity that survives moves (MAPI
 search key, IMAP EMAILID) or a Message-ID; a weak key (header fingerprint and size) additionally needs a

@@ -137,6 +137,10 @@ public sealed class CorrelationService(EngineContext ctx)
         if (candidates.Count == 0) return;
         var newestCandidate = candidates.Max(i => i.ObservedSeq);
         var mapping = ctx.Mapping;
+        // Once every candidate has been known for the settlement window, a peer in a folder that is not read any
+        // more is no longer waited for: its state is unknown and will stay unknown.
+        var settled = ctx.Now - candidates.Max(i => i.ObservedAt) >= TimeSpan.FromSeconds(set.SettlementSeconds);
+        var notRead = new HashSet<long>();
 
         var corr = group.Select(i =>
         {
@@ -151,9 +155,13 @@ public sealed class CorrelationService(EngineContext ctx)
                 var sameFolder = candidates.All(cand => cand.FolderId == i.FolderId);
                 fresh = sameFolder ? f.FinishSeq >= newestCandidate : f.StartSeq > newestCandidate;
             }
+            // The fresh scan that would confirm this peer will not come: nothing lists its folder any more.
+            var cannotBeConfirmed = i.Classified && i.State == ItemState.Present && !fresh && !WillBeReadAgain(f, target);
+            if (cannotBeConfirmed) notRead.Add(i.FolderId);
             return new CorrItem
             {
                 Id = i.Id, FolderId = i.FolderId, State = i.State, Classified = i.Classified,
+                LocationUnknown = settled && cannotBeConfirmed,
                 TargetKey = target == null ? null : $"{target.TargetMailboxId}|{target.TargetPath.ToLowerInvariant()}",
                 // A message the user has since moved at the destination still continues its lineage, so it is never re-created.
                 OwnedBinding = b is { Ownership: Ownership.Created or Ownership.UserModified } && b.State != BindingState.SoftDeleted,
@@ -166,7 +174,9 @@ public sealed class CorrelationService(EngineContext ctx)
         }).ToList();
 
         var result = Correlator.Decide(corr, candidates.All(i => i.CorrStrong));
-        foreach (var folderId in result.FoldersNeedingScan) Db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folderId);
+        foreach (var folderId in result.FoldersNeedingScan.Where(id => !notRead.Contains(id))) Db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folderId);
+        // Held only by folders that are not read any more: what the candidate waits for is the settlement window, not a scan.
+        var waitsForSettlement = result.FoldersNeedingScan.Count > 0 && result.FoldersNeedingScan.All(notRead.Contains);
         foreach (var id in result.NeedContentFingerprint) ctx.ContentRequests.TryAdd(id, 0);
 
         foreach (var id in result.Superseded)
@@ -211,12 +221,22 @@ public sealed class CorrelationService(EngineContext ctx)
                     pass.Ambiguous++;
                     break;
                 case Decision.Deferred:
-                    Db.Exec("UPDATE tracked_item SET decision='Deferred', reason=? WHERE id=?", o.Reason, item.Id);
+                    Db.Exec("UPDATE tracked_item SET decision='Deferred', reason=? WHERE id=?", waitsForSettlement
+                        ? "The folder that held the same message is not read any more (its mapping was removed or is paused, or its account is disabled). Once the settlement window has passed, this occurrence is migrated on its own."
+                        : o.Reason, item.Id);
                     pass.Deferred++;
                     break;
             }
         }
     }
+
+    /// <summary>
+    /// Whether a scan can still be expected to list a folder for this set: the folder is there, a mapping of the
+    /// set that is not paused covers it, and its account is configured and enabled. An account that is merely
+    /// unreachable at the moment is read again when it returns, so its folders are waited for.
+    /// </summary>
+    private bool WillBeReadAgain(FolderRow? folder, ResolvedTarget? target) =>
+        folder is { Present: true, Selectable: true } && target is { Mapping.Paused: false } && Store.SourceAccount(folder.AccountId) is { Enabled: true };
 
     private void Classify(ItemRow item, string decision, string reason) =>
         Db.Exec("UPDATE tracked_item SET classified=1, decision=?, reason=? WHERE id=?", decision, reason, item.Id);
