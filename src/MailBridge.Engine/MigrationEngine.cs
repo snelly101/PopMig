@@ -476,6 +476,35 @@ public sealed class MigrationEngine : IAsyncDisposable
     }
 
     /// <summary>
+    /// Save the engine settings as they were edited. The safety stop is not something an editor changes by
+    /// saving: it keeps the value it has at the moment of the save, whatever the edited copy says (the copy may
+    /// have been read before the stop was engaged). Only <see cref="SetSafetyStop"/> changes it. Returns the
+    /// settings as stored.
+    /// </summary>
+    public EngineSettings SaveSettings(EngineSettings edited, string actor)
+    {
+        var stored = Store.Db.Tx(() =>
+        {
+            var kept = edited with { SafetyStop = Store.Settings.SafetyStop };
+            Store.Settings = kept;
+            Store.Audit(actor, "settings.change", null);
+            return kept;
+        });
+        ConfigurationChanged();
+        return stored;
+    }
+
+    /// <summary>
+    /// True while nothing may be written to Microsoft 365: the safety stop is engaged or everything is paused.
+    /// Anything that writes outside the operation queue asks this first.
+    /// </summary>
+    public bool WritesHalted(out string why)
+    {
+        why = Context.Settings.SafetyStop ? "The safety stop is engaged" : Store.GlobalPause ? "MailBridge is paused" : "";
+        return why.Length > 0;
+    }
+
+    /// <summary>
     /// The safety stop halts every write to Microsoft 365: uploads, folder creation, moves, soft deletions and
     /// flag changes. Operations wait without failing and without using their retry budget; scanning and
     /// correlation continue, so status stays current. Releasing it lets the waiting work run straight away.

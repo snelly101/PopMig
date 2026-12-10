@@ -300,6 +300,12 @@ write. The last look is taken in the transaction that journals the write, so not
 the write but the write itself. An operation caught this way is put aside, not failed, and runs again as
 soon as the stop is released or work is resumed.
 
+Nothing else writes around them. The consented write test of a mailbox, the one write to Microsoft 365
+outside the operation queue, is refused while the safety stop or the pause is engaged. The safety stop is
+changed only by its own control call (`control.safetyStop`), which is audited: saving the settings keeps
+the stop as it is at that moment, whatever the saved copy says, so a settings page that was opened before
+the stop was engaged cannot release it.
+
 ### ADR-12 Technology
 
 C# on .NET 10 LTS, WPF with MVVM (CommunityToolkit.Mvvm), SQLite (Microsoft.Data.Sqlite), MailKit/MimeKit,
