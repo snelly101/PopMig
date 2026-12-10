@@ -22,7 +22,7 @@ Microsoft sign-in or Exchange Online, and the MSI has not been built. Every item
 Linux total: 724 passed, 2 skipped. The Windows figures for `App.Tests` and `App.UiTests` are: 83 passed, and the
 rendering test passed with 76 states (first-launch guide, every page in both themes, the new screens, each at
 1366×768 and at 1024×640) with no binding error and nothing cut off. All Windows figures are from the run on commit
-`6ed17f5` (2026-12-10), in which every step passed.
+`be0b7e9` (2026-12-10), in which every step passed.
 
 The Windows run also performs a smoke test of the published application (start, agent, single instance, command
 line, reports, health snapshot and script, whole-application shutdown): passing.
