@@ -261,3 +261,32 @@ sources checked are in [compatibility.md](compatibility.md) and
   `KnownChildFolderIds` (those that existed when it was saved) are in scope.
 - The same source folder arriving in the same destination folder through two replication sets is a
   blocking validation error: each set would upload its own copy of every message.
+
+### ADR-14 Lock order
+
+The engine has few locks, and they are always taken in one order. A thread may take a lock further down
+the list while it holds one further up, never the other way round.
+
+1. **The correlation gate** (`MigrationEngine`): one correlation pass at a time.
+2. **Named engine locks** (`EngineContext.LockFor`): one folder discovery per account, one scan per source
+   folder, one writer per destination folder. They are held across network calls. When an operation needs
+   two destination folders (a move), it takes them in the ordinal order of their names.
+3. **A place among the tenant's writes** (`EngineContext.EnterTenantWriteAsync`), taken after the
+   destination-folder lock, so that a place is only ever held by work that is ready to write.
+4. **The database gate** (`Database`): held for one statement, or for one synchronous transaction. It is
+   re-entrant for the thread that holds it. Nothing waits for a lock of levels 1 to 3 and nothing calls a
+   provider while holding it: a transaction is a synchronous unit of work and cannot await.
+
+Everything else is a leaf: a lock that is released again without anything being called while it is held
+(the counter of a concurrency limit, the bandwidth meter, the retry jitter).
+
+The **mapping cache** (`EngineContext.Mapping`, `Mappings`, `Coverage`) has no lock at all. A snapshot of
+the mapping engine is immutable; when it is out of date the reader reads the folder catalogue and the
+mappings from the store first, which takes the database gate like any other statement, and then publishes
+the finished snapshot with one atomic exchange. A snapshot carries the version of the configuration it was
+read under, taken before the rows were read, so one that missed a change is never taken for current.
+Code inside a transaction (deciding a correlation group, planning an upload, the sweep) and code outside
+one (a scan, folder discovery, status, a worker) can therefore read the mapping at any time without ever
+waiting for each other. An earlier version held a cache lock while it queried the store; with the mapping
+also being read inside transactions that was a lock-order inversion, and the reason this rule is written
+down.
