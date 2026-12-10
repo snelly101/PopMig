@@ -21,6 +21,8 @@ public sealed partial class ActivityViewModel(AppServices services) : PageViewMo
     [ObservableProperty] private string _account = All;
     [ObservableProperty] private string _action = All;
     [ObservableProperty] private string _outcome = All;
+    /// <summary>A source or destination folder path. Empty shows every folder.</summary>
+    [ObservableProperty] private string _folder = "";
     [ObservableProperty] private bool _showSubjects;
     [ObservableProperty] private string _summary = "";
     public ObservableCollection<string> Accounts { get; } = [All];
@@ -33,10 +35,35 @@ public sealed partial class ActivityViewModel(AppServices services) : PageViewMo
         ? "Subject logging is on (Settings). Subjects are shown for entries recorded while it was on."
         : "Message subjects are not recorded. They can be switched on in Settings; consider the privacy of the mailbox owner first.";
 
+    public string FolderHelp =>
+        "Type a folder path, for example Customers/ABC Ltd. Entries are shown when they concern that folder or one beneath it, at the source or in Microsoft 365. Letter case is ignored.";
+
     partial void OnRangeMinutesChanged(int value) => _ = RefreshAsync();
-    partial void OnAccountChanged(string value) => _ = RefreshAsync();
-    partial void OnActionChanged(string value) => _ = RefreshAsync();
-    partial void OnOutcomeChanged(string value) => _ = RefreshAsync();
+
+    // A drop-down whose list is being refilled reports "nothing selected" as null. That means "All".
+    partial void OnAccountChanged(string value)
+    {
+        if (value == null) { Account = All; return; }
+        _ = RefreshAsync();
+    }
+
+    partial void OnActionChanged(string value)
+    {
+        if (value == null) { Action = All; return; }
+        _ = RefreshAsync();
+    }
+
+    partial void OnOutcomeChanged(string value)
+    {
+        if (value == null) { Outcome = All; return; }
+        _ = RefreshAsync();
+    }
+
+    partial void OnFolderChanged(string value)
+    {
+        if (value == null) { Folder = ""; return; }
+        _ = RefreshAsync();
+    }
     partial void OnShowSubjectsChanged(bool value) => OnPropertyChanged(nameof(SubjectNote));
 
     private static string? Filter(string? value) => string.IsNullOrWhiteSpace(value) || value == All ? null : value;
@@ -46,18 +73,25 @@ public sealed partial class ActivityViewModel(AppServices services) : PageViewMo
         var settings = await Agent.CallAsync<EngineSettings>(Api.SettingsGet);
         ShowSubjects = settings.LogSubjects;
         var sources = await Agent.CallAsync<List<SourceView>>(Api.SourcesList);
-        foreach (var name in sources.Select(s => s.Account.Name)) if (!Accounts.Contains(name)) Accounts.Add(name);
+        var listsChanged = false;
+        foreach (var name in sources.Select(s => s.Account.Name)) if (!Accounts.Contains(name)) { Accounts.Add(name); listsChanged = true; }
         DateTimeOffset? since = RangeMinutes > 0 ? Services.Clock.Now.AddMinutes(-RangeMinutes) : null;
-        var rows = await Agent.CallAsync<List<ActivityRow>>(Api.ActivityList, new ActivityArgs(1000, since, Filter(Account), Filter(Action), Filter(Outcome)));
-        foreach (var a in rows.Select(r => r.Action).Distinct()) if (!Actions.Contains(a)) Actions.Add(a);
-        foreach (var o in rows.Select(r => r.Outcome).Distinct()) if (!Outcomes.Contains(o)) Outcomes.Add(o);
+        var folder = Folder.Trim();
+        var rows = await Agent.CallAsync<List<ActivityRow>>(Api.ActivityList, new ActivityArgs(1000, since, Filter(Account), Filter(Action), Filter(Outcome), folder.Length > 0 ? folder : null));
+        foreach (var a in rows.Select(r => r.Action).Distinct()) if (!Actions.Contains(a)) { Actions.Add(a); listsChanged = true; }
+        foreach (var o in rows.Select(r => r.Outcome).Distinct()) if (!Outcomes.Contains(o)) { Outcomes.Add(o); listsChanged = true; }
+        if (listsChanged)
+        {
+            // The lists grew: let the drop-downs select their value again.
+            OnPropertyChanged(nameof(Account)); OnPropertyChanged(nameof(Action)); OnPropertyChanged(nameof(Outcome));
+        }
         Items.Sync(rows.Select(r => new ActivityItem(r.Id, Format.DateSeconds(r.At), r.Account ?? "", r.Folder ?? "", r.Action, r.Outcome, Format.Duration(r.DurationMs),
             Format.Bytes(r.Size), settings.LogSubjects ? r.Subject ?? "" : "", r.Detail ?? "")).ToList());
-        Summary = rows.Count == 0 ? "No activity matches these filters." : rows.Count >= 1000 ? "Showing the newest 1,000 entries; narrow the filters to see older ones." : $"{rows.Count:N0} entries.";
+        Summary = rows.Count == 0 ? "No activity matches these filters." : rows.Count >= 1000 ? "Showing the newest 1,000 entries; narrow the filters to see older ones." : Format.Plural(rows.Count, "entry", "entries") + ".";
     }
 
     [RelayCommand]
-    private void ClearFilters() { Account = All; Action = All; Outcome = All; }
+    private void ClearFilters() { Account = All; Action = All; Outcome = All; Folder = ""; }
 }
 
 public sealed partial class IssueItem : ObservableObject
@@ -163,7 +197,8 @@ public sealed partial class IssuesViewModel(AppServices services) : PageViewMode
         if (keepConflict != null && SelectedConflict?.Row.Id != keepConflict) SelectedConflict = Conflicts.FirstOrDefault(c => c.Row.Id == keepConflict);
         var open = _all.Count(i => i.IsOpen);
         var accepted = _all.Count(i => i.Row.Acknowledged && !i.Row.Resolved);
-        Summary = $"{open} open, {accepted} accepted exception(s) (not migrated), {Conflicts.Count(c => c.IsOpen)} open conflict(s).";
+        var openConflicts = Conflicts.Count(c => c.IsOpen);
+        Summary = $"{open} open, {Format.Plural(accepted, "accepted exception")} (not migrated), {Format.Plural(openConflicts, "open conflict")}.";
     }
 
     private void ShowItems() => Items.Sync(_all.Where(i => SelectedGroup == null || i.Code == SelectedGroup.Code).ToList());
@@ -183,7 +218,7 @@ public sealed partial class IssuesViewModel(AppServices services) : PageViewMode
         {
             var n = await Agent.CallAsync<CountResult>(Api.QueueRetry, new IdsArgs(ids));
             await LoadAsync();
-            Notice = $"{n.Count} operation(s) queued for another attempt.";
+            Notice = $"{Format.Plural(n.Count, "operation")} queued for another attempt.";
         });
     }
 
@@ -192,7 +227,7 @@ public sealed partial class IssuesViewModel(AppServices services) : PageViewMode
     {
         var n = await Agent.CallAsync<CountResult>(Api.QueueRetry);
         await LoadAsync();
-        Notice = $"{n.Count} failed or retrying operation(s) queued for another attempt.";
+        Notice = $"{Format.Plural(n.Count, "failed or retrying operation")} queued for another attempt.";
     });
 
     [RelayCommand]
@@ -201,20 +236,23 @@ public sealed partial class IssuesViewModel(AppServices services) : PageViewMode
         var ticked = Ticked().Where(i => i.IsOpen).ToList();
         if (ticked.Count == 0) { Error = "Tick the open issues to acknowledge."; return; }
         var reason = await Services.Dialogs.AskReasonAsync("Acknowledge as accepted exception",
-            $"{ticked.Count} issue(s) will be recorded as accepted exceptions. The affected mail is NOT migrated and stays reported as such.\n\nEnter the reason; it is recorded in the audit trail and printed on reports.");
+            $"{Format.Plural(ticked.Count, "issue")} will be recorded as {Format.Word(ticked.Count, "an accepted exception", "accepted exceptions")}. The affected mail is NOT migrated and stays reported as such.\n\nEnter the reason; it is recorded in the audit trail and printed on reports.");
         if (reason == null) return;
         await RunAsync(async () =>
         {
             foreach (var i in ticked) await Agent.CallAsync(Api.IssuesAcknowledge, new AcknowledgeArgs(i.Id, reason));
             await LoadAsync();
-            Notice = $"{ticked.Count} issue(s) recorded as accepted exceptions — not migrated.";
+            Notice = $"{Format.Plural(ticked.Count, "issue")} recorded as {Format.Word(ticked.Count, "an accepted exception", "accepted exceptions")} — not migrated.";
         });
     }
 
-    /// <summary>The CSV text of what is listed. Cells that a spreadsheet would treat as a formula are neutralised.</summary>
-    public string BuildCsv() => Csv.Document(
-        new[] { new[] { "Code", "Severity", "Status", "First seen", "Last seen", "Occurrences", "Scope", "Message", "Remediation", "Acknowledgement reason" } }
-            .Concat(_all.Select(i => new[] { i.Code, i.Severity, i.Status, i.FirstSeen, i.LastSeen, i.Occurrences.ToString(), i.Scope, i.Message, i.Remediation, i.AckReason })));
+    /// <summary>
+    /// The CSV text of what is listed, written with the same formula-safe CSV code as the reports
+    /// (<see cref="CsvText"/>): a cell that a spreadsheet would treat as a formula is neutralised.
+    /// </summary>
+    public string BuildCsv() => CsvText.Document(
+        new[] { new string?[] { "Code", "Severity", "Status", "First seen", "Last seen", "Occurrences", "Scope", "Message", "Remediation", "Acknowledgement reason" } }
+            .Concat(_all.Select(i => new string?[] { i.Code, i.Severity, i.Status, i.FirstSeen, i.LastSeen, i.Occurrences.ToString(System.Globalization.CultureInfo.InvariantCulture), i.Scope, i.Message, i.Remediation, i.AckReason })));
 
     [RelayCommand]
     private async Task ExportCsvAsync()
@@ -224,7 +262,7 @@ public sealed partial class IssuesViewModel(AppServices services) : PageViewMode
         await RunAsync(async () =>
         {
             await File.WriteAllTextAsync(path, BuildCsv(), new UTF8Encoding(true));
-            Notice = $"{_all.Count} issue(s) exported to {path}";
+            Notice = $"{Format.Plural(_all.Count, "issue")} exported to {path}";
         });
     }
 

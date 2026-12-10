@@ -17,8 +17,12 @@ namespace MailBridge.App.UiTests;
 /// <summary>
 /// Opens the real main window against the real agent host (synthetic mail accounts behind it), walks the
 /// first-launch guide and every page in the light and dark themes, and fails on any exception, any data
-/// binding error or a page whose view did not load. A PNG of every state is written to
-/// artifacts/ui-screenshots for a person to look at; passing does not prove that the layout is good.
+/// binding error or a page whose view did not load. It then walks the screens added later (the safety stop,
+/// the queue tabs, the folder filter, Microsoft sign-in for a source, the write test, what an edit changes,
+/// the cutover wizard step by step, local state removal, and the guide again in the smallest window with a
+/// page chosen meanwhile) along <see cref="NewScreens.WalkAsync"/>, the path the view-model tests also walk.
+/// A PNG of every state is written to artifacts/ui-screenshots for a person to look at; passing does not
+/// prove that the layout is good.
 /// </summary>
 public class RenderTests(ITestOutputHelper output)
 {
@@ -136,7 +140,10 @@ public class RenderTests(ITestOutputHelper output)
             var theme = global::MailBridge.App.App.LoadResources(app, "Light");
 
             await using var f = new HostFixture();
-            foreach (var p in new[] { "Inbox", "Sent Items", "Customers", "Customers/ABC Ltd", "Customers/Old leads", "Deleted Items" }) f.Source.Folder(p);
+            // The synthetic mailboxes also offer the consented write test, as a real destination does.
+            var probed = new List<string>();
+            f.WrapDestination = inner => new ProbingDestination(inner, probed, moveWorks: true);
+            foreach (var p in new[] { "Inbox", "Sent Items", "Customers", "Customers/ABC Ltd", "Customers/Old leads", "Deleted Items", "Projects" }) f.Source.Folder(p);
             f.Accounts.Folder("Inbox");
             for (var i = 0; i < 12; i++) f.Source.Deliver("Inbox", Mime.Build($"History {i}"));
             var services = new AppServices(f.Gateway, f.Kit.Dialogs, f.Kit.Files, f.Kit.SignIn, new SystemClock(), f.Kit.Shell, f.Kit.Notifier, theme, f.Kit.UiState);
@@ -299,6 +306,21 @@ public class RenderTests(ITestOutputHelper output)
             shell.Mappings.CancelEditCommand.Execute(null);
             window.Width = 1366; window.Height = 768;
 
+            // ---- the screens and states added since: every stop at both sizes, or only in the smallest window ----
+            await foreach (var state in NewScreens.WalkAsync(f, shell))
+            {
+                if (state.BothSizes)
+                {
+                    window.Width = 1366; window.Height = 768;
+                    await Snap(state.Name);
+                }
+                window.Width = window.MinWidth; window.Height = window.MinHeight;
+                await Snap(state.Name + "-minimum-size");
+            }
+            window.Width = 1366; window.Height = 768;
+            Assert.Null(shell.Guide);
+            Assert.Equal([MailBridge.Ipc.ProbeArgs.DefaultTestFolder], probed);
+
             // ---- prompt window and the notification-area icon ----
             var prompt = new PromptWindow("Approve 600 moves", "600 moves were detected at once. Type the reason for approving them.", "Record and continue", askReason: true) { ShowActivated = false };
             prompt.Show();
@@ -322,6 +344,6 @@ public class RenderTests(ITestOutputHelper output)
         var bindingErrors = trace.Where(t => t.Contains("System.Windows.Data Error", StringComparison.Ordinal)).Distinct().ToList();
         Assert.True(bindingErrors.Count == 0, "Data binding errors:\n" + string.Join("\n", bindingErrors));
         Assert.True(problems.Count == 0, string.Join("\n", problems));
-        Assert.True(taken.Count >= 30, $"Only {taken.Count} states were rendered.");
+        Assert.True(taken.Count >= 70, $"Only {taken.Count} states were rendered.");
     }
 }

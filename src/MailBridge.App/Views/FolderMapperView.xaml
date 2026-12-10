@@ -10,39 +10,42 @@
         <Border Style="{StaticResource Card}">
             <StackPanel>
                 <TextBlock Text="Choose folders" Style="{StaticResource SectionTitle}" />
-                <Grid Height="330">
+                <Grid Height="372">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" MinWidth="230" />
                         <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" MinWidth="230" />
                     </Grid.ColumnDefinitions>
 
                     <!-- Source tree -->
                     <DockPanel Grid.Column="0">
-                        <TextBlock DockPanel.Dock="Top" Text="Source account" Style="{StaticResource Muted}" />
-                        <DockPanel DockPanel.Dock="Top" Margin="0,2,0,4">
+                        <TextBlock DockPanel.Dock="Top" Text="Source account" Style="{StaticResource Caption}" />
+                        <!-- The account selector has the full width of its column, so a mail address fits. -->
+                        <ComboBox DockPanel.Dock="Top" ItemsSource="{Binding SourceAccounts, Mode=OneWay}" SelectedItem="{Binding SelectedSource, Mode=TwoWay}" DisplayMemberPath="Name"
+                                  Margin="0,0,0,6" AutomationProperties.Name="Source account" ToolTip="{Binding SelectedSource.Name, Mode=OneWay}" />
+                        <TextBlock DockPanel.Dock="Top" Text="Find a source folder by name" Style="{StaticResource Caption}" />
+                        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
                             <Button DockPanel.Dock="Right" Content="Refresh" Command="{Binding RefreshSourceFoldersCommand}" Margin="6,0,0,0"
                                     ToolTip="List the source folders again (read-only)" AutomationProperties.Name="Refresh source folders" />
-                            <ComboBox ItemsSource="{Binding SourceAccounts, Mode=OneWay}" SelectedItem="{Binding SelectedSource, Mode=TwoWay}" DisplayMemberPath="Name"
-                                      AutomationProperties.Name="Source account" />
+                            <TextBox Text="{Binding SourceSearch, UpdateSourceTrigger=PropertyChanged}"
+                                     AutomationProperties.Name="Find a source folder by name" ToolTip="Type part of a folder name; the tree then shows only matching folders and their parents" />
                         </DockPanel>
-                        <TextBox DockPanel.Dock="Top" Text="{Binding SourceSearch, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4"
-                                 AutomationProperties.Name="Search source folders" ToolTip="Type to find source folders by name" />
                         <TextBlock DockPanel.Dock="Bottom" Text="{Binding SourceTreeNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
-                        <TreeView x:Name="SourceTreeView" ItemsSource="{Binding SourceTree, Mode=OneWay}" AutomationProperties.Name="Source folders. Space ticks or unticks the selected folder."
+                        <TreeView x:Name="SourceTreeView" ItemsSource="{Binding SourceTree, Mode=OneWay}"
+                                  AutomationProperties.Name="Source folders. Space ticks or unticks the selected folder; Shift and Space ticks the range from the folder ticked last."
                                   PreviewKeyDown="OnSourceTreeKeyDown" PreviewMouseLeftButtonDown="OnSourceTreeMouseDown" PreviewMouseMove="OnSourceTreeMouseMove">
                             <TreeView.Resources>
                                 <Style TargetType="TreeViewItem" BasedOn="{StaticResource {x:Type TreeViewItem}}">
                                     <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
                                     <Setter Property="Visibility" Value="{Binding IsVisible, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
-                                    <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName, Mode=OneWay}" />
+                                    <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName, Mode=OneWay, TargetNullValue=''}" />
                                 </Style>
                             </TreeView.Resources>
                             <TreeView.ItemTemplate>
                                 <HierarchicalDataTemplate DataType="{x:Type vm:FolderNode}" ItemsSource="{Binding Children, Mode=OneWay}">
                                     <StackPanel Orientation="Horizontal" ToolTip="{Binding Note, Mode=OneWay}">
                                         <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay}" IsEnabled="{Binding Exists, Mode=OneWay}" Focusable="False" VerticalAlignment="Center"
-                                                  MinWidth="0" Margin="0,0,4,0" AutomationProperties.Name="{Binding AccessibleName, Mode=OneWay}" />
+                                                  MinWidth="0" Margin="0,0,4,0" AutomationProperties.Name="{Binding AccessibleName, Mode=OneWay, TargetNullValue=''}" />
                                         <TextBlock Text="{Binding Caption, Mode=OneWay}" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </HierarchicalDataTemplate>
@@ -51,37 +54,38 @@
                     </DockPanel>
 
                     <!-- Actions -->
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0" Width="170">
-                        <Button Content="Map selected →" Command="{Binding MapSelectedCommand}" Style="{StaticResource PrimaryButton}"
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="10,0" Width="150">
+                        <Button Content="Map selected →" Command="{Binding MapSelectedCommand}" Style="{StaticResource PrimaryButton}" Padding="6,6"
                                 AutomationProperties.Name="Map the ticked source folders to the chosen destination"
                                 ToolTip="Same as dragging the ticked folders onto the destination folder" />
                         <TextBlock Text="or drag folders across" Style="{StaticResource Muted}" HorizontalAlignment="Center" Margin="0,4,0,14" />
-                        <TextBlock Text="Bulk mapping" Style="{StaticResource Muted}" Margin="0,0,0,4" />
-                        <Button Content="Whole mailbox" Command="{Binding MapWholeMailboxCommand}" Margin="0,0,0,4"
+                        <TextBlock Text="Bulk mapping" Style="{StaticResource Caption}" Margin="0,0,0,4" />
+                        <Button Content="Whole mailbox" Command="{Binding MapWholeMailboxCommand}" Margin="0,0,0,4" HorizontalAlignment="Stretch"
                                 ToolTip="Every top-level folder with its subfolders, except Deleted Items, Junk and Outbox" />
-                        <Button Content="By special folder" Command="{Binding MapSpecialFoldersCommand}" Margin="0,0,0,4"
+                        <Button Content="By special folder" Command="{Binding MapSpecialFoldersCommand}" Margin="0,0,0,4" HorizontalAlignment="Stretch"
                                 ToolTip="Inbox to Inbox, Sent to Sent Items, Drafts to Drafts, Archive to Archive" />
-                        <Button Content="By same name" Command="{Binding MapSameNameCommand}"
+                        <Button Content="By same name" Command="{Binding MapSameNameCommand}" HorizontalAlignment="Stretch"
                                 ToolTip="Each ticked folder goes to a destination folder with the same path" />
                     </StackPanel>
 
                     <!-- Destination tree -->
                     <DockPanel Grid.Column="2">
-                        <TextBlock DockPanel.Dock="Top" Text="Microsoft 365 mailbox" Style="{StaticResource Muted}" />
-                        <DockPanel DockPanel.Dock="Top" Margin="0,2,0,4">
+                        <TextBlock DockPanel.Dock="Top" Text="Microsoft 365 mailbox" Style="{StaticResource Caption}" />
+                        <ComboBox DockPanel.Dock="Top" ItemsSource="{Binding Mailboxes, Mode=OneWay}" SelectedItem="{Binding SelectedMailbox, Mode=TwoWay}" DisplayMemberPath="Address"
+                                  Margin="0,0,0,6" AutomationProperties.Name="Microsoft 365 mailbox" ToolTip="{Binding SelectedMailbox.Address, Mode=OneWay}" />
+                        <TextBlock DockPanel.Dock="Top" Text="Find a destination folder by name" Style="{StaticResource Caption}" />
+                        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
                             <Button DockPanel.Dock="Right" Content="Refresh" Command="{Binding RefreshDestFoldersCommand}" Margin="6,0,0,0"
-                                    AutomationProperties.Name="Refresh destination folders" />
-                            <ComboBox ItemsSource="{Binding Mailboxes, Mode=OneWay}" SelectedItem="{Binding SelectedMailbox, Mode=TwoWay}" DisplayMemberPath="Address"
-                                      AutomationProperties.Name="Microsoft 365 mailbox" />
+                                    ToolTip="List the mailbox's folders again" AutomationProperties.Name="Refresh destination folders" />
+                            <TextBox Text="{Binding DestSearch, UpdateSourceTrigger=PropertyChanged}"
+                                     AutomationProperties.Name="Find a destination folder by name" ToolTip="Type part of a folder name; the tree then shows only matching folders and their parents" />
                         </DockPanel>
-                        <TextBox DockPanel.Dock="Top" Text="{Binding DestSearch, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,4"
-                                 AutomationProperties.Name="Search destination folders" ToolTip="Type to find destination folders by name" />
                         <TextBlock DockPanel.Dock="Bottom" Text="{Binding DestTreeNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
-                        <DockPanel DockPanel.Dock="Bottom" Margin="0,4,0,0">
-                            <TextBlock DockPanel.Dock="Left" Text="Or type a target path" Style="{StaticResource FieldLabel}" />
+                        <StackPanel DockPanel.Dock="Bottom" Margin="0,4,0,0">
+                            <TextBlock Text="Or type a target path (used instead of the folder selected above)" Style="{StaticResource Caption}" />
                             <TextBox Text="{Binding CustomTargetPath, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="Custom target path, for example Archive/2019"
                                      ToolTip="A path typed here is used instead of the folder selected above, for example Archive/2019" />
-                        </DockPanel>
+                        </StackPanel>
                         <TreeView x:Name="DestTreeView" ItemsSource="{Binding DestTree, Mode=OneWay}" AllowDrop="True" DragOver="OnDestDragOver" Drop="OnDestDrop"
                                   AutomationProperties.Name="Destination folders">
                             <TreeView.Resources>
@@ -89,7 +93,7 @@
                                     <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
                                     <Setter Property="IsSelected" Value="{Binding IsSelected, Mode=TwoWay}" />
                                     <Setter Property="Visibility" Value="{Binding IsVisible, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
-                                    <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName, Mode=OneWay}" />
+                                    <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName, Mode=OneWay, TargetNullValue=''}" />
                                 </Style>
                             </TreeView.Resources>
                             <TreeView.ItemTemplate>
@@ -101,40 +105,47 @@
                     </DockPanel>
                 </Grid>
                 <TextBlock Text="{Binding MappingRuleHelpText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,8,0,0" />
+                <TextBlock Text="{Binding MultiSelectHelpText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
             </StackPanel>
         </Border>
 
         <!-- Options: for the next mappings, or for the selected mapping -->
         <Border Style="{StaticResource Card}">
             <StackPanel>
-                <TextBlock Text="{Binding OptionsHeading, Mode=OneWay}" Style="{StaticResource SectionTitle}" />
+                <TextBlock Text="{Binding OptionsHeading, Mode=OneWay}" Style="{StaticResource SectionTitle}" TextWrapping="Wrap" />
                 <StackPanel DataContext="{Binding OptionsTarget, Mode=OneWay}">
-                    <DockPanel Margin="0,0,0,6" Visibility="{Binding DataContext.HasSelectedDraft, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVis}}">
-                        <TextBlock DockPanel.Dock="Left" Text="Destination path" Style="{StaticResource FieldLabel}" />
+                    <StackPanel Margin="0,0,0,6" Visibility="{Binding DataContext.HasSelectedDraft, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVis}}">
+                        <TextBlock Text="Destination path" Style="{StaticResource Caption}" />
                         <TextBox Text="{Binding TargetPath, Mode=TwoWay}" AutomationProperties.Name="Destination path of the selected mapping" />
-                    </DockPanel>
+                    </StackPanel>
                     <WrapPanel>
                         <CheckBox Content="Include subfolders" IsChecked="{Binding IncludeChildren, Mode=TwoWay}" Margin="0,0,18,4" />
                         <CheckBox Content="Discover new subfolders" IsChecked="{Binding DiscoverNewChildren, Mode=TwoWay}" Margin="0,0,18,4"
-                                  ToolTip="Subfolders created later at the source are included automatically" />
+                                  ToolTip="{Binding DataContext.DiscoverHelpText, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}" />
                         <CheckBox Content="Flatten into one folder" IsChecked="{Binding Flatten, Mode=TwoWay}" Margin="0,0,18,4"
                                   ToolTip="Mail from all subfolders goes directly into the destination folder" />
                         <CheckBox Content="Create missing folders" IsChecked="{Binding AutoCreateFolders, Mode=TwoWay}" Margin="0,0,18,4" />
                     </WrapPanel>
                     <WrapPanel Margin="0,6,0,0">
-                        <TextBlock Text="History" Style="{StaticResource FieldLabel}" />
-                        <ComboBox ItemsSource="{Binding DataContext.HistoryOptions, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                  DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding History, Mode=TwoWay}" Width="170" Margin="0,0,18,4"
-                                  AutomationProperties.Name="History mode" />
-                        <CheckBox Content="Keep monitoring afterwards" IsChecked="{Binding Monitor, Mode=TwoWay}" IsEnabled="{Binding MonitorApplies, Mode=OneWay}" Margin="0,0,18,4" VerticalAlignment="Center"
+                        <StackPanel Margin="0,0,18,4">
+                            <TextBlock Text="History" Style="{StaticResource Caption}" />
+                            <ComboBox ItemsSource="{Binding DataContext.HistoryOptions, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                      DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding History, Mode=TwoWay}" Width="170"
+                                      AutomationProperties.Name="History mode" />
+                        </StackPanel>
+                        <CheckBox Content="Keep monitoring afterwards" IsChecked="{Binding Monitor, Mode=TwoWay}" IsEnabled="{Binding MonitorApplies, Mode=OneWay}" Margin="0,0,18,4" VerticalAlignment="Bottom"
                                   ToolTip="After the first pass, keep copying new mail. 'New mail only' always monitors; 'Historical only' never does." />
-                        <TextBlock Text="Duplicates" Style="{StaticResource FieldLabel}" />
-                        <ComboBox ItemsSource="{Binding DataContext.DuplicateOptions, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                  DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Duplicates, Mode=TwoWay}" Width="230" Margin="0,0,18,4"
-                                  AutomationProperties.Name="Duplicate policy" />
-                        <TextBlock Text="Priority" Style="{StaticResource FieldLabel}" />
-                        <TextBox Text="{Binding Priority, Mode=TwoWay}" Width="60" Margin="0,0,0,4" AutomationProperties.Name="Priority, higher is handled first"
-                                 ToolTip="Higher numbers are handled first" />
+                        <StackPanel Margin="0,0,18,4">
+                            <TextBlock Text="Duplicates" Style="{StaticResource Caption}" />
+                            <ComboBox ItemsSource="{Binding DataContext.DuplicateOptions, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                      DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Duplicates, Mode=TwoWay}" Width="240"
+                                      AutomationProperties.Name="Duplicate policy" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,0,4">
+                            <TextBlock Text="Priority (higher first)" Style="{StaticResource Caption}" />
+                            <TextBox Text="{Binding Priority, Mode=TwoWay}" Width="90" HorizontalAlignment="Left" AutomationProperties.Name="Priority of the mapping; a higher number is handled first, a lower one is never starved"
+                                     ToolTip="{Binding DataContext.PriorityHelpText, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}" />
+                        </StackPanel>
                     </WrapPanel>
                     <WrapPanel Margin="0,6,0,0">
                         <TextBlock Text="Date range presets" Style="{StaticResource FieldLabel}" />
@@ -144,44 +155,50 @@
                         <Button Content="Last 12 months" Command="{Binding PresetCommand}" CommandParameter="12m" Margin="0,0,18,4" />
                     </WrapPanel>
                     <WrapPanel Margin="0,2,0,0" Visibility="{Binding IsDateRange, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-                        <TextBlock Text="From" Style="{StaticResource FieldLabel}" />
-                        <DatePicker SelectedDate="{Binding RangeFrom, Mode=TwoWay}" Margin="0,0,18,4" AutomationProperties.Name="Range from, inclusive" />
-                        <TextBlock Text="To" Style="{StaticResource FieldLabel}" />
-                        <DatePicker SelectedDate="{Binding RangeTo, Mode=TwoWay}" Margin="0,0,18,4" AutomationProperties.Name="Range to, inclusive; empty means no end" />
-                        <TextBlock Text="Time zone" Style="{StaticResource FieldLabel}" />
-                        <ComboBox ItemsSource="{Binding DataContext.TimeZones, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                  DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding TimeZoneId, Mode=TwoWay}" Width="320" Margin="0,0,0,4"
-                                  AutomationProperties.Name="Time zone for the date range" />
+                        <StackPanel Margin="0,0,18,4">
+                            <TextBlock Text="From (inclusive)" Style="{StaticResource Caption}" />
+                            <DatePicker SelectedDate="{Binding RangeFrom, Mode=TwoWay}" AutomationProperties.Name="Range from, inclusive" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,18,4">
+                            <TextBlock Text="To (inclusive; empty = no end)" Style="{StaticResource Caption}" />
+                            <DatePicker SelectedDate="{Binding RangeTo, Mode=TwoWay}" AutomationProperties.Name="Range to, inclusive; empty means no end" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,0,4">
+                            <TextBlock Text="Time zone of the dates" Style="{StaticResource Caption}" />
+                            <ComboBox ItemsSource="{Binding DataContext.TimeZones, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                      DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding TimeZoneId, Mode=TwoWay}" Width="320"
+                                      AutomationProperties.Name="Time zone for the date range" />
+                        </StackPanel>
                     </WrapPanel>
                 </StackPanel>
-                <TextBlock Text="{Binding NewMailOnlyHelpText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" />
+                <TextBlock Text="{Binding DiscoverHelpText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" />
+                <TextBlock Text="{Binding PriorityHelpText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
+                <TextBlock Text="{Binding NewMailOnlyHelpText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
             </StackPanel>
         </Border>
 
         <!-- Mapping grid -->
         <Border Style="{StaticResource Card}">
             <StackPanel>
-                <DockPanel Margin="0,0,0,6">
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <Button Content="Apply history options to all" Command="{Binding ApplyHistoryToAllCommand}" Margin="0,0,6,0"
-                                ToolTip="Copies history, date range, monitoring and duplicate options of the template above to every mapping" />
-                        <Button Content="Edit template options" Command="{Binding ClearSelectionCommand}" Margin="0,0,6,0"
-                                ToolTip="Deselects the mapping so the options above apply to mappings created next" />
-                        <Button Content="Remove mapping" Command="{Binding RemoveMappingCommand}" IsEnabled="{Binding HasSelectedDraft, Mode=OneWay}" />
-                    </StackPanel>
-                    <TextBlock Text="Mappings in this set" Style="{StaticResource SectionTitle}" />
-                </DockPanel>
+                <TextBlock Text="Mappings in this set" Style="{StaticResource SectionTitle}" />
+                <WrapPanel Margin="0,0,0,2">
+                    <Button Content="Apply history options to all" Command="{Binding ApplyHistoryToAllCommand}" Margin="0,0,6,4"
+                            ToolTip="Copies history, date range, monitoring and duplicate options of the template above to every mapping" />
+                    <Button Content="Edit template options" Command="{Binding ClearSelectionCommand}" Margin="0,0,6,4"
+                            ToolTip="Deselects the mapping so the options above apply to mappings created next" />
+                    <Button Content="Remove mapping" Command="{Binding RemoveMappingCommand}" IsEnabled="{Binding HasSelectedDraft, Mode=OneWay}" Margin="0,0,0,4"
+                            ToolTip="Takes the selected mapping out of this set. No mail is removed anywhere." />
+                </WrapPanel>
                 <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Drafts, Mode=OneWay}" SelectedItem="{Binding SelectedDraft, Mode=TwoWay}" MaxHeight="260" MinHeight="90"
                           AutomationProperties.Name="Mappings in this replication set">
                     <DataGrid.Columns>
-                        <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="2*" />
-                        <DataGridTextColumn Header="Mailbox" Binding="{Binding MailboxAddress, Mode=OneWay}" Width="1.5*" />
-                        <DataGridTextColumn Header="Destination path" Binding="{Binding TargetPath, Mode=OneWay}" Width="1.7*" />
-                        <DataGridTextColumn Header="History" Binding="{Binding ScopeText, Mode=OneWay}" Width="1.5*" />
-                        <DataGridCheckBoxColumn Header="Subfolders" Binding="{Binding IncludeChildren, Mode=OneWay}" Width="80" />
-                        <DataGridCheckBoxColumn Header="Flatten" Binding="{Binding Flatten, Mode=OneWay}" Width="64" />
-                        <DataGridTextColumn Header="Priority" Binding="{Binding Priority, Mode=OneWay}" Width="64" />
-                        <DataGridTextColumn Header="Exclusions" Binding="{Binding ExcludedText, Mode=OneWay}" Width="1.5*" ElementStyle="{StaticResource WrapCell}" />
+                        <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="2*" MinWidth="190" ElementStyle="{StaticResource Cell}" />
+                        <DataGridTextColumn Header="Destination" Binding="{Binding Destination, Mode=OneWay}" Width="2*" MinWidth="190" ElementStyle="{StaticResource Cell}" />
+                        <DataGridTextColumn Header="History" Binding="{Binding ScopeText, Mode=OneWay}" Width="170" ElementStyle="{StaticResource Cell}" />
+                        <DataGridCheckBoxColumn Header="Subfolders" Binding="{Binding IncludeChildren, Mode=OneWay}" Width="100" ElementStyle="{StaticResource CellCheck}" />
+                        <DataGridCheckBoxColumn Header="Flatten" Binding="{Binding Flatten, Mode=OneWay}" Width="80" ElementStyle="{StaticResource CellCheck}" />
+                        <DataGridTextColumn Header="Priority" Binding="{Binding Priority, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn Header="Exclusions" Binding="{Binding ExcludedText, Mode=OneWay}" Width="1.4*" MinWidth="140" ElementStyle="{StaticResource WrapCell}" />
                     </DataGrid.Columns>
                 </DataGrid>
             </StackPanel>

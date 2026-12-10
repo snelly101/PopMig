@@ -76,6 +76,8 @@ public partial class App : Application
         var services = new AppServices(_gateway, new DialogService(() => _window), new FilePicker(() => _window), new SignInService(_paths, () => _window),
             new SystemClock(), new ShellService(), notifier, theme, uiState);
         _shell = new ShellViewModel(services);
+        // The local migration state was removed: the agent has stopped for good, so the application closes without asking.
+        _shell.ExitRequested += () => Dispatcher.BeginInvoke(CloseAfterStateRemoval);
         _window = new MainWindow(_shell, HideToTray);
         MainWindow = _window;
         _tray = new TrayIcon(_shell, ShowWindow, page => { ShowWindow(); _ = _shell.NavigateAsync(page); }, ExitAsync);
@@ -130,6 +132,22 @@ public partial class App : Application
         if (!await _shell.ConfirmExitAsync()) return;
         _exiting = true;
         _timer?.Stop();
+        _window?.AllowClose();
+        _window?.Close();
+        Shutdown(0);
+    }
+
+    /// <summary>
+    /// After confirmed local state removal. The agent has already stopped itself and is not started again; the
+    /// notification icon is removed and the application exits. Nothing is asked: the engineer confirmed by typing.
+    /// </summary>
+    private void CloseAfterStateRemoval()
+    {
+        if (_exiting) return;
+        _exiting = true;
+        _timer?.Stop();
+        _tray?.Dispose();
+        _tray = null;
         _window?.AllowClose();
         _window?.Close();
         Shutdown(0);

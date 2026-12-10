@@ -5,6 +5,7 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
         xmlns:v="clr-namespace:MailBridge.App.Views"
+        xmlns:local="clr-namespace:MailBridge.App"
         mc:Ignorable="d"
         d:DataContext="{d:DesignInstance Type=vm:ShellViewModel}"
         Title="{Binding WindowTitle, Mode=OneWay}"
@@ -52,26 +53,36 @@
                     <StackPanel>
                         <StackPanel Orientation="Horizontal">
                             <Ellipse Width="10" Height="10" Margin="0,0,8,0" VerticalAlignment="Center"
-                                     Fill="{Binding Summary.Category, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
+                                     local:StateColour.Fill="{Binding Summary.Category, Mode=OneWay}" />
                             <TextBlock Text="Status" Foreground="{DynamicResource SidebarMutedBrush}" FontSize="11" />
                         </StackPanel>
                         <TextBlock Text="{Binding Summary.Headline, Mode=OneWay}" Foreground="White" TextWrapping="Wrap" Margin="0,4,0,0"
-                                   AutomationProperties.Name="{Binding Summary.Headline, Mode=OneWay}" AutomationProperties.LiveSetting="Polite" />
+                                   AutomationProperties.Name="{Binding Summary.Headline, Mode=OneWay, TargetNullValue=''}" AutomationProperties.LiveSetting="Polite" />
                     </StackPanel>
                 </Border>
 
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">
-                    <ItemsControl ItemsSource="{Binding Pages, Mode=OneWay}" Focusable="False" KeyboardNavigation.TabNavigation="Continue"
-                                  KeyboardNavigation.DirectionalNavigation="Cycle" AutomationProperties.Name="Pages">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate DataType="{x:Type vm:NavItem}">
-                                <Button Style="{StaticResource NavButton}" Content="{Binding AccessText, Mode=OneWay}"
-                                        Command="{Binding DataContext.NavigateToCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                        CommandParameter="{Binding Key, Mode=OneWay}"
-                                        AutomationProperties.Name="{Binding AccessibleName, Mode=OneWay}" />
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                    <StackPanel>
+                        <!--
+                            The set-up guide has its own entry while a guide exists. It is the current entry while the
+                            guide is on screen; no page is marked current then (ShellViewModel.GuideRule).
+                        -->
+                        <Button Style="{StaticResource NavButton}" DataContext="{Binding GuideNav, Mode=OneWay}" Content="{Binding AccessText, Mode=OneWay}"
+                                Command="{Binding DataContext.ResumeGuideCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                Visibility="{Binding DataContext.HasGuide, Mode=OneWay, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVis}}"
+                                AutomationProperties.Name="{Binding AccessibleName, Mode=OneWay, TargetNullValue=''}" />
+                        <ItemsControl ItemsSource="{Binding Pages, Mode=OneWay}" Focusable="False" KeyboardNavigation.TabNavigation="Continue"
+                                      KeyboardNavigation.DirectionalNavigation="Cycle" AutomationProperties.Name="Pages">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="{x:Type vm:NavItem}">
+                                    <Button Style="{StaticResource NavButton}" Content="{Binding AccessText, Mode=OneWay}"
+                                            Command="{Binding DataContext.NavigateToCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                            CommandParameter="{Binding Key, Mode=OneWay}"
+                                            AutomationProperties.Name="{Binding AccessibleName, Mode=OneWay, TargetNullValue=''}" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
                 </ScrollViewer>
             </DockPanel>
         </Border>
@@ -94,22 +105,37 @@
                                 Visibility="{Binding IsPaused, Mode=OneWay, Converter={StaticResource NotBoolToVis}}" ToolTip="Pause everything; nothing is copied or moved until resumed" />
                         <Button Content="Delta _now" Command="{Binding DeltaNowCommand}" Margin="6,0,0,0" MinWidth="86" ToolTip="Rescan every mapped folder now" />
                     </StackPanel>
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse Width="10" Height="10" Margin="0,0,8,0" VerticalAlignment="Center"
-                                 Fill="{Binding Summary.Category, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
-                        <TextBlock Text="{Binding Summary.Headline, Mode=OneWay}" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}" />
-                    </StackPanel>
+                    <DockPanel VerticalAlignment="Center">
+                        <Ellipse DockPanel.Dock="Left" Width="10" Height="10" Margin="0,0,8,0" VerticalAlignment="Center"
+                                 local:StateColour.Fill="{Binding Summary.Category, Mode=OneWay}" />
+                        <TextBlock Text="{Binding Summary.Headline, Mode=OneWay}" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimaryBrush}"
+                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Summary.Detail, Mode=OneWay}" />
+                    </DockPanel>
                 </DockPanel>
             </Border>
 
-            <!-- Told once: closing keeps MailBridge running -->
-            <Border Grid.Row="1" Style="{StaticResource NoticeBanner}" Margin="20,10,20,0"
-                    Visibility="{Binding CloseNoticeText, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
-                <DockPanel>
-                    <Button DockPanel.Dock="Right" Content="OK" Command="{Binding DismissCloseNoticeCommand}" Margin="10,0,0,0" MinWidth="60" />
-                    <TextBlock Text="{Binding CloseNoticeText, Mode=OneWay}" Style="{StaticResource Body}" VerticalAlignment="Center" />
-                </DockPanel>
-            </Border>
+            <StackPanel Grid.Row="1">
+                <!-- Told once: closing keeps MailBridge running -->
+                <Border Style="{StaticResource NoticeBanner}" Margin="20,10,20,0"
+                        Visibility="{Binding CloseNoticeText, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="OK" Command="{Binding DismissCloseNoticeCommand}" Margin="10,0,0,0" MinWidth="60" VerticalAlignment="Top" />
+                        <TextBlock Text="{Binding CloseNoticeText, Mode=OneWay}" Style="{StaticResource Body}" VerticalAlignment="Center" />
+                    </DockPanel>
+                </Border>
+                <!-- A page is shown while the set-up guide has not been finished or left: say so, and offer the way back. -->
+                <Border Style="{StaticResource NoticeBanner}" Margin="20,10,20,0"
+                        Visibility="{Binding GuideWaiting, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top" Margin="10,0,0,0">
+                            <Button Content="Return to the guide" Command="{Binding ResumeGuideCommand}" Style="{StaticResource PrimaryButton}" />
+                            <Button Content="Leave the guide" Command="{Binding LeaveGuideCommand}" Margin="6,0,0,0"
+                                    ToolTip="Closes the guide. Accounts that were added stay; folder mappings that were not saved are discarded." />
+                        </StackPanel>
+                        <TextBlock Text="{Binding GuideWaitingText, Mode=OneWay}" Style="{StaticResource Body}" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+                    </DockPanel>
+                </Border>
+            </StackPanel>
 
             <!-- Pages -->
             <ContentControl Grid.Row="2" Content="{Binding CurrentPage, Mode=OneWay}" Margin="20,14,20,14" Focusable="False" IsEnabled="{Binding IsConnected, Mode=OneWay}"

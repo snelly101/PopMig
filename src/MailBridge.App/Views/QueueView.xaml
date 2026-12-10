@@ -5,88 +5,151 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
              xmlns:v="clr-namespace:MailBridge.App.Views"
+             xmlns:local="clr-namespace:MailBridge.App"
              mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:QueueViewModel}">
     <DockPanel>
         <TextBlock DockPanel.Dock="Top" Text="Migration Queue" Style="{StaticResource PageTitle}" Margin="0,0,0,8" />
         <v:Banners DockPanel.Dock="Top" />
 
-        <!-- Approvals -->
-        <Border DockPanel.Dock="Bottom" Style="{StaticResource Card}" Margin="0,10,0,0">
-            <DockPanel>
-                <DockPanel DockPanel.Dock="Top">
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <CheckBox Content="Show decided" IsChecked="{Binding ShowDecidedApprovals, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,14,0" />
-                        <Button Content="Approve…" Command="{Binding ApproveCommand}" IsEnabled="{Binding SelectedApproval.IsPending, Mode=OneWay, FallbackValue=False}" Style="{StaticResource ToolbarButton}" />
-                        <Button Content="Reject…" Command="{Binding RejectCommand}" IsEnabled="{Binding SelectedApproval.IsPending, Mode=OneWay, FallbackValue=False}" Style="{StaticResource ToolbarButton}" Margin="0" />
+        <!-- Fills the page; scrolls as a whole when the window is too low for the tabs, the list and the approvals together. -->
+        <ScrollViewer Style="{StaticResource PageScroll}">
+            <local:FillGrid>
+                <local:FillGrid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" MinHeight="140" />
+                    <RowDefinition Height="Auto" />
+                </local:FillGrid.RowDefinitions>
+
+                <!-- Tabs -->
+                <ListBox Grid.Row="0" ItemsSource="{Binding Tabs, Mode=OneWay}" SelectedItem="{Binding Tab, Mode=TwoWay}" DisplayMemberPath="Label"
+                         BorderThickness="0" Background="Transparent" AutomationProperties.Name="Kind of work shown" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                    <ListBox.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <WrapPanel />
+                        </ItemsPanelTemplate>
+                    </ListBox.ItemsPanel>
+                </ListBox>
+                <TextBlock Grid.Row="1" Text="{Binding Tab.Help, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,6" />
+                <Border Grid.Row="2" Style="{StaticResource WarnBanner}" Visibility="{Binding HoldText, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                    <TextBlock Text="{Binding HoldText, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Polite" />
+                </Border>
+
+                <!-- Toolbar -->
+                <DockPanel Grid.Row="3" Margin="0,0,0,2">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                        <TextBlock Text="{Binding PageText, Mode=OneWay}" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                        <Button Content="Previous" Command="{Binding PreviousPageCommand}" Style="{StaticResource ToolbarButton}" AutomationProperties.Name="Previous page" />
+                        <Button Content="Next" Command="{Binding NextPageCommand}" Style="{StaticResource ToolbarButton}" Margin="0" AutomationProperties.Name="Next page" />
                     </StackPanel>
-                    <TextBlock Text="Approvals" Style="{StaticResource SectionTitle}" />
+                    <WrapPanel>
+                        <Button Content="Tick all" Command="{Binding SelectAllCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                        <Button Content="Untick all" Command="{Binding SelectNoneCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4" />
+                        <Button Content="Retry ticked" Command="{Binding RetrySelectedCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Queues the ticked operations for another attempt. A copy that an engineer cancelled is requested again." />
+                        <Button Content="Retry all failed…" Command="{Binding RetryAllCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4" />
+                        <Button Content="Cancel ticked…" Command="{Binding CancelSelectedCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,0,4"
+                                ToolTip="A cancelled copy stays cancelled and is listed as an exception at cutover; Retry ticked on the Cancelled tab undoes it. In-progress and uncertain writes cannot be cancelled." />
+                    </WrapPanel>
                 </DockPanel>
-                <TextBlock DockPanel.Dock="Top" Text="{Binding ApprovalHelp, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,0,0,6" />
-                <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Approvals, Mode=OneWay}" SelectedItem="{Binding SelectedApproval, Mode=TwoWay}"
-                          Height="120" AutomationProperties.Name="Approvals">
+
+                <DataGrid Grid.Row="4" x:Name="OperationsGrid" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" FrozenColumnCount="2" AutomationProperties.Name="Operations">
                     <DataGrid.Columns>
-                        <DataGridTextColumn Header="Kind" Binding="{Binding Kind, Mode=OneWay}" Width="1.2*" />
-                        <DataGridTextColumn Header="Replication set" Binding="{Binding Set, Mode=OneWay}" Width="1.2*" />
-                        <DataGridTextColumn Header="What" Binding="{Binding Summary, Mode=OneWay}" Width="3*" ElementStyle="{StaticResource WrapCell}" />
-                        <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="70" />
-                        <DataGridTextColumn Header="Raised" Binding="{Binding Created, Mode=OneWay}" Width="1.2*" />
-                        <DataGridTextColumn Header="Status" Binding="{Binding Status, Mode=OneWay}" Width="1.4*" />
-                        <DataGridTextColumn Header="Decided" Binding="{Binding Decided, Mode=OneWay}" Width="1.6*" />
+                        <DataGridTemplateColumn Header="Tick" Width="56" CanUserResize="False">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource CellTick}"
+                                              AutomationProperties.Name="Tick this operation" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="Operation" Width="108" SortMemberPath="Kind">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Kind, Mode=OneWay}" />
+                                        <TextBlock Text="{Binding Lane, Mode=OneWay}" Style="{StaticResource CellSub}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="134" ElementStyle="{StaticResource WrapCell}" />
+                        <DataGridTemplateColumn Header="Source" Width="1.3*" MinWidth="160" SortMemberPath="Source">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Source, Mode=OneWay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Source, Mode=OneWay}" />
+                                        <TextBlock Text="{Binding SourceFolder, Mode=OneWay}" Style="{StaticResource CellSub}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="Destination folder" Width="1.3*" MinWidth="156" SortMemberPath="ToPath">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding ToPath, Mode=OneWay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding ToPath, Mode=OneWay}" />
+                                        <TextBlock Text="{Binding FromPath, Mode=OneWay, StringFormat='from {0}'}" Style="{StaticResource CellSub}"
+                                                   Visibility="{Binding FromPath, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="82" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn Header="Age" Binding="{Binding Age, Mode=OneWay}" Width="82" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn x:Name="SubjectColumn" Header="Subject" Binding="{Binding Subject, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
+                        <!-- What happens next and when, and why the operation is in this state. -->
+                        <DataGridTemplateColumn Header="Next action and reason" Width="2.6*" MinWidth="250" SortMemberPath="NextAction">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding NextAction, Mode=OneWay}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Reason, Mode=OneWay, StringFormat='Reason: {0}'}" FontSize="12" Opacity="0.75" TextWrapping="Wrap"
+                                                   Visibility="{Binding Reason, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
                     </DataGrid.Columns>
                 </DataGrid>
-            </DockPanel>
-        </Border>
 
-        <!-- Tabs and toolbar -->
-        <ListBox DockPanel.Dock="Top" ItemsSource="{Binding Tabs, Mode=OneWay}" SelectedItem="{Binding Tab, Mode=TwoWay}" DisplayMemberPath="Label"
-                 BorderThickness="0" Background="Transparent" AutomationProperties.Name="Queue filter" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-            <ListBox.ItemsPanel>
-                <ItemsPanelTemplate>
-                    <WrapPanel />
-                </ItemsPanelTemplate>
-            </ListBox.ItemsPanel>
-        </ListBox>
-        <TextBlock DockPanel.Dock="Top" Text="{Binding Tab.Help, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,6" />
-        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <TextBlock Text="{Binding PageText, Mode=OneWay}" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                <Button Content="Previous" Command="{Binding PreviousPageCommand}" Style="{StaticResource ToolbarButton}" AutomationProperties.Name="Previous page" />
-                <Button Content="Next" Command="{Binding NextPageCommand}" Style="{StaticResource ToolbarButton}" Margin="0" AutomationProperties.Name="Next page" />
-            </StackPanel>
-            <WrapPanel>
-                <Button Content="Tick all" Command="{Binding SelectAllCommand}" Style="{StaticResource ToolbarButton}" />
-                <Button Content="Untick all" Command="{Binding SelectNoneCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,0" />
-                <Button Content="Retry ticked" Command="{Binding RetrySelectedCommand}" Style="{StaticResource ToolbarButton}" />
-                <Button Content="Retry all failed…" Command="{Binding RetryAllCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,0" />
-                <Button Content="Cancel ticked…" Command="{Binding CancelSelectedCommand}" Style="{StaticResource ToolbarButton}"
-                        ToolTip="In-progress and uncertain writes cannot be cancelled" />
-            </WrapPanel>
-        </DockPanel>
-
-        <DataGrid x:Name="OperationsGrid" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" AutomationProperties.Name="Operations" MinHeight="120">
-            <DataGrid.Columns>
-                <DataGridTemplateColumn Header="Tick" Width="46" CanUserResize="False">
-                    <DataGridTemplateColumn.CellTemplate>
-                        <DataTemplate>
-                            <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                      AutomationProperties.Name="Tick this operation" />
-                        </DataTemplate>
-                    </DataGridTemplateColumn.CellTemplate>
-                </DataGridTemplateColumn>
-                <DataGridTextColumn Header="Operation" Binding="{Binding Kind, Mode=OneWay}" Width="90" />
-                <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="1.3*" />
-                <DataGridTextColumn Header="Lane" Binding="{Binding Lane, Mode=OneWay}" Width="80" />
-                <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="1.2*" />
-                <DataGridTextColumn Header="Source folder" Binding="{Binding SourceFolder, Mode=OneWay}" Width="1.4*" />
-                <DataGridTextColumn Header="From" Binding="{Binding FromPath, Mode=OneWay}" Width="1.2*" />
-                <DataGridTextColumn Header="To" Binding="{Binding ToPath, Mode=OneWay}" Width="1.4*" />
-                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="70" />
-                <DataGridTextColumn Header="Attempts" Binding="{Binding Attempts, Mode=OneWay}" Width="70" />
-                <DataGridTextColumn Header="Next attempt" Binding="{Binding NextAttempt, Mode=OneWay}" Width="100" />
-                <DataGridTextColumn Header="Age" Binding="{Binding Age, Mode=OneWay}" Width="80" />
-                <DataGridTextColumn x:Name="SubjectColumn" Header="Subject" Binding="{Binding Subject, Mode=OneWay}" Width="1.6*" />
-                <DataGridTextColumn Header="Reason" Binding="{Binding Reason, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
-            </DataGrid.Columns>
-        </DataGrid>
+                <!-- Approvals -->
+                <Border Grid.Row="5" Style="{StaticResource Card}" Margin="0,10,0,0" Padding="14,10">
+                    <StackPanel>
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+                                <CheckBox Content="Show decided" IsChecked="{Binding ShowDecidedApprovals, Mode=TwoWay}" VerticalAlignment="Center" Margin="0,0,14,0" />
+                                <Button Content="Approve…" Command="{Binding ApproveCommand}" IsEnabled="{Binding SelectedApproval.IsPending, Mode=OneWay, FallbackValue=False}" Style="{StaticResource ToolbarButton}" />
+                                <Button Content="Reject…" Command="{Binding RejectCommand}" IsEnabled="{Binding SelectedApproval.IsPending, Mode=OneWay, FallbackValue=False}" Style="{StaticResource ToolbarButton}" Margin="0" />
+                            </StackPanel>
+                            <TextBlock Text="Approvals" Style="{StaticResource SectionTitle}" />
+                        </DockPanel>
+                        <TextBlock Text="{Binding ApprovalHelp, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,0,0,6" />
+                        <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Approvals, Mode=OneWay}" SelectedItem="{Binding SelectedApproval, Mode=TwoWay}"
+                                  Height="100" AutomationProperties.Name="Approvals">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Kind" Binding="{Binding Kind, Mode=OneWay}" Width="150" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Replication set" Binding="{Binding Set, Mode=OneWay}" Width="1.1*" MinWidth="136" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="What" Binding="{Binding Summary, Mode=OneWay}" Width="3*" MinWidth="220" ElementStyle="{StaticResource WrapCell}" />
+                                <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="76" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Raised" Binding="{Binding Created, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="Status" Width="1.4*" MinWidth="190" SortMemberPath="Status">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Status, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="{Binding Decided, Mode=OneWay}" Style="{StaticResource CellSub}" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </StackPanel>
+                </Border>
+            </local:FillGrid>
+        </ScrollViewer>
     </DockPanel>
 </UserControl>

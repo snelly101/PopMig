@@ -8,191 +8,329 @@
              mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:SettingsViewModel}">
     <UserControl.Resources>
         <Style x:Key="Num" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
-            <Setter Property="Width" Value="90" />
+            <Setter Property="Width" Value="100" />
             <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="VerticalAlignment" Value="Top" />
             <Setter Property="Margin" Value="0,3" />
         </Style>
         <Style x:Key="Label" TargetType="TextBlock" BasedOn="{StaticResource FieldLabel}">
-            <Setter Property="Width" Value="300" />
+            <Setter Property="Width" Value="320" />
             <Setter Property="TextWrapping" Value="Wrap" />
         </Style>
         <Style x:Key="Row" TargetType="StackPanel">
             <Setter Property="Orientation" Value="Horizontal" />
         </Style>
+        <Style x:Key="Help" TargetType="TextBlock" BasedOn="{StaticResource Muted}">
+            <Setter Property="Margin" Value="0,0,0,6" />
+        </Style>
     </UserControl.Resources>
     <DockPanel>
-        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock Text="Unsaved changes" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,10,0"
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+            <TextBlock DockPanel.Dock="Left" Text="Settings and About" Style="{StaticResource PageTitle}" VerticalAlignment="Top" Margin="0,0,12,2" />
+            <WrapPanel HorizontalAlignment="Right" Visibility="{Binding IsRemoving, Mode=OneWay, Converter={StaticResource NotBoolToVis}}">
+                <TextBlock Text="Unsaved changes" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,10,4"
                            Visibility="{Binding IsDirty, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
-                <Button Content="Save" Command="{Binding SaveCommand}" Style="{StaticResource PrimaryButton}" MinWidth="96" />
-                <Button Content="Discard changes" Command="{Binding DiscardCommand}" IsEnabled="{Binding IsDirty, Mode=OneWay}" Margin="8,0,0,0" />
-                <Button Content="Restore defaults…" Command="{Binding RestoreDefaultsCommand}" Margin="8,0,0,0" />
-            </StackPanel>
-            <TextBlock Text="Settings and About" Style="{StaticResource PageTitle}" />
+                <Button Content="Save" Command="{Binding SaveCommand}" Style="{StaticResource PrimaryButton}" MinWidth="96" Margin="0,0,8,4" />
+                <Button Content="Discard changes" Command="{Binding DiscardCommand}" IsEnabled="{Binding IsDirty, Mode=OneWay}" Margin="0,0,8,4" />
+                <Button Content="Restore defaults…" Command="{Binding RestoreDefaultsCommand}" Margin="0,0,0,4" />
+            </WrapPanel>
         </DockPanel>
         <v:Banners DockPanel.Dock="Top" />
-        <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">
-            <StackPanel Margin="0,0,6,0">
-
-                <Border Style="{StaticResource Card}">
+        <Grid>
+            <!-- ================= Confirmed removal of the local migration state ================= -->
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False" Visibility="{Binding IsRemoving, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                <Border Style="{StaticResource Card}" Margin="0,0,6,12">
                     <StackPanel>
-                        <TextBlock Text="General" Style="{StaticResource SectionTitle}" />
-                        <CheckBox Content="Start MailBridge when I sign in to Windows" IsChecked="{Binding StartAtSignIn, Mode=TwoWay}" />
-                        <TextBlock Text="{Binding StartAtSignInNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,8" />
-                        <CheckBox Content="Show notifications for sign-in required, failures, recovery, quota and completion" IsChecked="{Binding Notifications, Mode=TwoWay}" Margin="0,0,0,8" />
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Theme" Style="{StaticResource Label}" />
-                            <ComboBox ItemsSource="{Binding Themes, Mode=OneWay}" SelectedItem="{Binding Theme, Mode=TwoWay}" Width="140" AutomationProperties.Name="Theme" />
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
-
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="Job details (printed on reports)" Style="{StaticResource SectionTitle}" />
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="312" />
-                                <ColumnDefinition Width="*" MaxWidth="520" />
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
-                            </Grid.RowDefinitions>
-                            <TextBlock Grid.Row="0" Text="Customer" Style="{StaticResource FieldLabel}" />
-                            <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Customer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Customer" />
-                            <TextBlock Grid.Row="1" Text="Engineer" Style="{StaticResource FieldLabel}" />
-                            <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Engineer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Engineer" />
-                            <TextBlock Grid.Row="2" Text="Ticket or reference" Style="{StaticResource FieldLabel}" />
-                            <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Reference, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Ticket or reference" />
-                            <TextBlock Grid.Row="3" Text="Notes" Style="{StaticResource FieldLabel}" VerticalAlignment="Top" Margin="0,8,12,0" />
-                            <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding Notes, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="54"
-                                     VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Notes" />
-                        </Grid>
-                    </StackPanel>
-                </Border>
-
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="Monitoring intervals" Style="{StaticResource SectionTitle}" />
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Check for new mail every (seconds)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding IncrementalPollSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Check for new mail every, seconds" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Look for new folders every (seconds)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding FolderDiscoverySeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Look for new folders every, seconds" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Light reconciliation every (seconds)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding LightReconcileSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Light reconciliation every, seconds" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Full reconciliation every (hours)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding FullReconcileHours, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Full reconciliation every, hours" />
-                        </StackPanel>
-                    </StackPanel>
-                </Border>
-
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="Retry and limits" Style="{StaticResource SectionTitle}" />
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Attempts before an operation is marked failed" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding MaxAttempts, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Attempts before giving up" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="First retry delay (seconds)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding BackoffBaseSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="First retry delay, seconds" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Longest retry delay (seconds)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding BackoffMaxSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Longest retry delay, seconds" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Connections per Microsoft 365 mailbox" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding PerMailboxConcurrency, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Connections per Microsoft 365 mailbox" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Connections per source account" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding PerSourceConcurrency, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Connections per source account" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Bandwidth limit (kB per second, 0 = unlimited)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding BandwidthKilobytesPerSecond, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Bandwidth limit, kilobytes per second" />
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Import history only during (HH:mm-HH:mm, empty = always)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding BackfillHours, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource Num}" Width="120" AutomationProperties.Name="Backfill working hours" />
-                        </StackPanel>
-                        <CheckBox Content="Pause the import of history on battery power" IsChecked="{Binding PauseOnBattery, Mode=TwoWay}" Margin="0,6,0,0" />
-                        <CheckBox Content="Pause the import of history on a metered connection" IsChecked="{Binding PauseOnMetered, Mode=TwoWay}" Margin="0,4,0,0" />
-                    </StackPanel>
-                </Border>
-
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="Privacy and logging" Style="{StaticResource SectionTitle}" />
-                        <CheckBox Content="Record message subjects in the activity log (off by default)" IsChecked="{Binding LogSubjects, Mode=TwoWay}" />
-                        <Border Style="{StaticResource WarnBanner}" Margin="0,6,0,8">
-                            <TextBlock Text="{Binding SubjectPrivacyWarningText, Mode=OneWay}" Style="{StaticResource Body}" />
+                        <TextBlock Text="Remove the local migration state of this Windows user" Style="{StaticResource SectionTitle}" FontSize="17" TextWrapping="Wrap" />
+                        <!-- The agent's own warning, in full. -->
+                        <Border Style="{StaticResource ErrorBanner}">
+                            <TextBlock Text="{Binding RemovalWarning, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Assertive" />
                         </Border>
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Keep activity entries for (days)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding ActivityRetentionDays, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Keep activity entries for, days" />
-                        </StackPanel>
-                        <CheckBox Content="Write the health snapshot file for monitoring tools (no addresses, subjects or secrets)" IsChecked="{Binding HealthSnapshotEnabled, Mode=TwoWay}" Margin="0,6,0,0" />
-                    </StackPanel>
-                </Border>
-
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="Safety" Style="{StaticResource SectionTitle}" />
-                        <CheckBox Content="Safety stop: halt every write to Microsoft 365" IsChecked="{Binding SafetyStop, Mode=TwoWay}" />
-                        <TextBlock Text="{Binding SafetyStopNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,0" />
-                    </StackPanel>
-                </Border>
-
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="Microsoft sign-in" Style="{StaticResource SectionTitle}" />
-                        <StackPanel Style="{StaticResource Row}">
-                            <TextBlock Text="Entra application (client) id for this user (empty = installation default)" Style="{StaticResource Label}" />
-                            <TextBox Text="{Binding ClientId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="320" Margin="0,3" AutomationProperties.Name="Entra application client id override" />
-                        </StackPanel>
-                        <TextBlock Text="{Binding ClientIdStatus, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,0" />
-                    </StackPanel>
-                </Border>
-
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="Export and support" Style="{StaticResource SectionTitle}" />
-                        <WrapPanel>
-                            <Button Content="Export configuration (no secrets)…" Command="{Binding ExportConfigurationCommand}" Margin="0,0,8,4" />
-                            <Button Content="Export diagnostics…" Command="{Binding ExportDiagnosticsCommand}" Margin="0,0,8,4" />
-                            <Button Content="Open data folder" Command="{Binding OpenDataFolderCommand}" Margin="0,0,8,4" />
+                        <TextBlock Text="What would be deleted" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,6,0,2" />
+                        <ItemsControl ItemsSource="{Binding RemovalItems, Mode=OneWay}" Focusable="False" AutomationProperties.Name="What would be deleted">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate DataType="{x:Type vm:StorageRow}">
+                                    <StackPanel Margin="0,2">
+                                        <TextBlock Style="{StaticResource Body}">
+                                            <Run Text="•  " /><Run Text="{Binding What, Mode=OneWay}" /><Run Text="  (" /><Run Text="{Binding Size, Mode=OneWay}" /><Run Text=")" />
+                                        </TextBlock>
+                                        <TextBlock Text="{Binding Path, Mode=OneWay}" Style="{StaticResource Muted}" Margin="14,0,0,0" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="What is kept" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,10,0,2" />
+                        <ItemsControl ItemsSource="{Binding RemovalKept, Mode=OneWay}" Focusable="False" AutomationProperties.Name="What is kept">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Mode=OneWay, StringFormat='•  {0}'}" Style="{StaticResource Body}" Margin="0,1" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="{Binding RemovalAfterwards, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,10,0,0" />
+                        <TextBlock Text="{Binding RemovalPrompt, Mode=OneWay}" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,12,0,4" />
+                        <TextBox Text="{Binding RemovalConfirmation, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="320" HorizontalAlignment="Left"
+                                 AutomationProperties.Name="Type the confirmation text exactly to enable the removal" />
+                        <WrapPanel Margin="0,12,0,0">
+                            <Button Content="Remove the local migration state and close MailBridge" Command="{Binding ConfirmRemovalCommand}" IsEnabled="{Binding CanConfirmRemoval, Mode=OneWay}"
+                                    Margin="0,0,8,4" ToolTipService.ShowOnDisabled="True" ToolTip="Enabled only when the confirmation text above has been typed exactly" />
+                            <Button Content="Cancel: remove nothing" Command="{Binding CancelRemovalCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,0,4" />
                         </WrapPanel>
-                        <TextBlock Text="{Binding DataDirectory, Mode=OneWay, StringFormat='Data folder: {0}'}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
-                        <TextBlock Text="Local migration state" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,10,0,2" />
-                        <TextBlock Text="{Binding RemoveStateGuidanceText, Mode=OneWay}" Style="{StaticResource Muted}" />
                     </StackPanel>
                 </Border>
+            </ScrollViewer>
 
-                <Border Style="{StaticResource Card}">
-                    <StackPanel>
-                        <TextBlock Text="About" Style="{StaticResource SectionTitle}" />
-                        <TextBlock Text="{Binding VersionText, Mode=OneWay}" Style="{StaticResource Body}" FontWeight="SemiBold" />
-                        <TextBlock Text="Microsoft 365 Email Migration" Style="{StaticResource Body}" />
-                        <TextBlock Text="{Binding AgentText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
-                        <TextBlock Text="One-way migration into Exchange Online. The source is only ever read; nothing is deleted automatically."
-                                   Style="{StaticResource Muted}" Margin="0,4,0,8" />
-                        <Button Content="Third-party licences" Command="{Binding OpenLicencesCommand}" HorizontalAlignment="Left" />
-                    </StackPanel>
-                </Border>
-            </StackPanel>
-        </ScrollViewer>
+            <!-- ================= Settings ================= -->
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False" Visibility="{Binding IsRemoving, Mode=OneWay, Converter={StaticResource NotBoolToVis}}">
+                <StackPanel Margin="0,0,6,0">
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Start-up and appearance" Style="{StaticResource SectionTitle}" />
+                            <CheckBox Content="Start MailBridge when I sign in to Windows" IsChecked="{Binding StartAtSignIn, Mode=TwoWay}" />
+                            <TextBlock Text="{Binding StartAtSignInNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,8" />
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Theme" Style="{StaticResource Label}" />
+                                <ComboBox ItemsSource="{Binding Themes, Mode=OneWay}" SelectedItem="{Binding Theme, Mode=TwoWay}" Width="140" AutomationProperties.Name="Theme" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Notification area (tray)" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Text="{Binding TrayExplanationText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,0,0,8" />
+                            <CheckBox Content="Show notifications for sign-in required, failures, recovery, quota and completion" IsChecked="{Binding Notifications, Mode=TwoWay}" Margin="0,0,0,8" />
+                            <Button Content="Show the closing reminder again" Command="{Binding ShowCloseReminderAgainCommand}" HorizontalAlignment="Left"
+                                    ToolTip="The reminder that closing the window keeps MailBridge running is shown again the next time the window is closed" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Job details (printed on reports)" Style="{StaticResource SectionTitle}" />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="332" />
+                                    <ColumnDefinition Width="*" MaxWidth="520" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <TextBlock Grid.Row="0" Text="Customer" Style="{StaticResource FieldLabel}" />
+                                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Customer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Customer" />
+                                <TextBlock Grid.Row="1" Text="Engineer" Style="{StaticResource FieldLabel}" />
+                                <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Engineer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Engineer" />
+                                <TextBlock Grid.Row="2" Text="Ticket or reference" Style="{StaticResource FieldLabel}" />
+                                <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Reference, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Ticket or reference" />
+                                <TextBlock Grid.Row="3" Text="Notes" Style="{StaticResource FieldLabel}" VerticalAlignment="Top" Margin="0,8,12,0" />
+                                <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding Notes, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="54"
+                                         VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Notes" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Monitoring intervals" Style="{StaticResource SectionTitle}" />
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Check for new mail every (seconds)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding IncrementalPollSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Check for new mail every, seconds" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Look for new folders every (seconds)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding FolderDiscoverySeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Look for new folders every, seconds" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Light reconciliation every (seconds)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding LightReconcileSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Light reconciliation every, seconds" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Full reconciliation every (hours)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding FullReconcileHours, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Full reconciliation every, hours" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Retry" Style="{StaticResource SectionTitle}" />
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Attempts before an operation is marked failed (attempts)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding MaxAttempts, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Attempts before an operation is marked failed" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="First retry delay (seconds)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding BackoffBaseSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="First retry delay, seconds" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Longest retry delay (seconds)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding BackoffMaxSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Longest retry delay, seconds" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Failures in a row before an account is rested (failures)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding CircuitBreakerFailures, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Failures in a row before an account is rested" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Rest after repeated failures (seconds)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding CircuitBreakerCooldownSeconds, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Rest after repeated failures, seconds" />
+                            </StackPanel>
+                            <TextBlock Style="{StaticResource Help}" Text="An account that keeps failing is left alone for the rest period, so that other accounts are not held up; MailBridge then tries it again by itself." />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Limits" Style="{StaticResource SectionTitle}" />
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Connections per Microsoft 365 mailbox (1 to 8)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding PerMailboxConcurrency, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Connections per Microsoft 365 mailbox, 1 to 8" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Writes at once across all mailboxes of one Microsoft 365 tenant (1 to 16)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding PerTenantConcurrency, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Writes at once per Microsoft 365 tenant, 1 to 16" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Connections per source account (1 to 8)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding PerSourceConcurrency, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Connections per source account, 1 to 8" />
+                            </StackPanel>
+                            <TextBlock Style="{StaticResource Help}" Text="{Binding SourceConnectionsHelpText, Mode=OneWay}" />
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Uploads waiting per replication set, at most (messages)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding MaxQueuedUploadsPerSet, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Uploads waiting per replication set at most, messages" />
+                            </StackPanel>
+                            <TextBlock Style="{StaticResource Help}" Text="{Binding QueueBoundHelpText, Mode=OneWay}" />
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="New-mail operations in a row before one history operation gets its turn (operations)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding LiveBurst, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="New-mail operations in a row before one history operation" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Bandwidth limit (kB per second, 0 = unlimited)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding BandwidthKilobytesPerSecond, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Bandwidth limit, kilobytes per second" />
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Stop copying when free disk space falls below (MB)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding MinFreeDiskMegabytes, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Free disk space to keep, megabytes" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Working hours and power (import of history)" Style="{StaticResource SectionTitle}" />
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Import history only during (HH:mm-HH:mm, empty = always)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding BackfillHours, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource Num}" Width="130" AutomationProperties.Name="Hours in which history is imported, for example 18:00-07:00" />
+                            </StackPanel>
+                            <TextBlock Style="{StaticResource Help}" Text="{Binding BackfillHoursNote, Mode=OneWay}" />
+                            <CheckBox Content="Pause the import of history on battery power" IsChecked="{Binding PauseOnBattery, Mode=TwoWay}" Margin="0,2,0,0" />
+                            <CheckBox Content="Pause the import of history on a metered connection" IsChecked="{Binding PauseOnMetered, Mode=TwoWay}" Margin="0,4,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Privacy and logging" Style="{StaticResource SectionTitle}" />
+                            <CheckBox Content="Record message subjects in the activity log (off by default)" IsChecked="{Binding LogSubjects, Mode=TwoWay}" />
+                            <Border Style="{StaticResource WarnBanner}" Margin="0,6,0,8">
+                                <TextBlock Text="{Binding SubjectPrivacyWarningText, Mode=OneWay}" Style="{StaticResource Body}" />
+                            </Border>
+                            <StackPanel Style="{StaticResource Row}">
+                                <TextBlock Text="Keep activity entries for (days)" Style="{StaticResource Label}" />
+                                <TextBox Text="{Binding ActivityRetentionDays, Mode=TwoWay}" Style="{StaticResource Num}" AutomationProperties.Name="Keep activity entries for, days" />
+                            </StackPanel>
+                            <CheckBox Content="Write the health snapshot file for monitoring tools (no addresses, subjects or secrets)" IsChecked="{Binding HealthSnapshotEnabled, Mode=TwoWay}" Margin="0,6,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Safety" Style="{StaticResource SectionTitle}" />
+                            <CheckBox Content="Safety stop: halt every write to Microsoft 365 (scanning continues)" IsChecked="{Binding SafetyStop, Mode=TwoWay}" />
+                            <TextBlock Text="{Binding SafetyStopNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,0" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Microsoft 365 sign-in" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Text="Entra application (client) id of this Windows user (empty = the one installed for this computer)" Style="{StaticResource Caption}" />
+                            <TextBox Text="{Binding ClientId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="330" HorizontalAlignment="Left" Margin="0,0,0,4"
+                                     AutomationProperties.Name="Entra application client id of this Windows user; empty uses the one installed for this computer" />
+                            <TextBlock Text="{Binding ClientIdStatus, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,0" />
+                            <TextBlock Style="{StaticResource Muted}" Margin="0,2,0,8"
+                                       Text="The id is a public identifier, not a secret. It is kept by the background agent for this Windows user and takes effect when Save is chosen." />
+                            <Button Content="Sign out of Microsoft everywhere…" Command="{Binding SignOutEverywhereCommand}" HorizontalAlignment="Left"
+                                    ToolTip="Removes the cached Microsoft sign-in of every mailbox and source account from this computer. A single account is signed out on its own page." />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Where MailBridge keeps its data, and how it is protected" Style="{StaticResource SectionTitle}" TextWrapping="Wrap" />
+                            <TextBlock Text="{Binding DataDirectory, Mode=OneWay, StringFormat='Data folder: {0}'}" Style="{StaticResource Body}" />
+                            <TextBlock Text="{Binding DatabaseLocationNoteText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,6" />
+                            <Button Content="Open data folder" Command="{Binding OpenDataFolderCommand}" HorizontalAlignment="Left" Margin="0,0,0,8" />
+                            <TextBlock Text="{Binding StorageNote, Mode=OneWay}" Style="{StaticResource Muted}" Visibility="{Binding StorageNote, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                            <ItemsControl ItemsSource="{Binding Storage, Mode=OneWay}" Focusable="False" AutomationProperties.Name="What MailBridge keeps on this computer">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate DataType="{x:Type vm:StorageRow}">
+                                        <DockPanel Margin="0,3">
+                                            <Button DockPanel.Dock="Right" Content="Open folder" VerticalAlignment="Top" Margin="10,0,0,0"
+                                                    Command="{Binding DataContext.OpenStorageCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" CommandParameter="{Binding Mode=OneWay}"
+                                                    AutomationProperties.Name="{Binding What, Mode=OneWay, StringFormat='Open the folder of: {0}', TargetNullValue=''}" />
+                                            <StackPanel>
+                                                <TextBlock Style="{StaticResource Body}">
+                                                    <Run Text="{Binding What, Mode=OneWay}" /><Run Text="  (" /><Run Text="{Binding Size, Mode=OneWay}" /><Run Text=")" />
+                                                </TextBlock>
+                                                <TextBlock Text="{Binding Path, Mode=OneWay}" Style="{StaticResource Muted}" />
+                                            </StackPanel>
+                                        </DockPanel>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                            <TextBlock Text="How passwords and sign-ins are protected" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,10,0,2" />
+                            <TextBlock Text="{Binding SecureStorageText, Mode=OneWay}" Style="{StaticResource Body}" />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Export and support" Style="{StaticResource SectionTitle}" />
+                            <WrapPanel>
+                                <Button Content="Export configuration (no secrets)…" Command="{Binding ExportConfigurationCommand}" Margin="0,0,8,4" />
+                                <Button Content="Export diagnostics…" Command="{Binding ExportDiagnosticsCommand}" Margin="0,0,8,4" />
+                            </WrapPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="Local migration state" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Style="{StaticResource Body}"
+                                       Text="The state records which messages were copied and which messages in Microsoft 365 MailBridge created and owns. Removing it is rarely right: a later migration of the same mailboxes then starts from nothing. Removing a source account, a mailbox or a replication set never needs it, and never deletes mail." />
+                            <Button Content="Remove local migration state…" Command="{Binding PreviewRemovalCommand}" HorizontalAlignment="Left" Margin="0,8,0,0"
+                                    ToolTip="Shows exactly what would be deleted and the full warning first. Nothing is removed until you type the confirmation text." />
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel>
+                            <TextBlock Text="About" Style="{StaticResource SectionTitle}" />
+                            <TextBlock Text="{Binding VersionText, Mode=OneWay}" Style="{StaticResource Body}" FontWeight="SemiBold" />
+                            <TextBlock Text="Microsoft 365 Email Migration" Style="{StaticResource Body}" />
+                            <TextBlock Text="{Binding AgentText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
+                            <TextBlock Text="One-way migration into Exchange Online. The source is only ever read; nothing is deleted automatically."
+                                       Style="{StaticResource Muted}" Margin="0,4,0,8" />
+                            <TextBlock Text="{Binding LicencesText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,0,0,6" />
+                            <Button Content="Open the third-party licences" Command="{Binding OpenLicencesCommand}" HorizontalAlignment="Left" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
     </DockPanel>
 </UserControl>

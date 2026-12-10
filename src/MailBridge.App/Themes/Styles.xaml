@@ -7,7 +7,6 @@
     <local:InverseBoolToVisibilityConverter x:Key="NotBoolToVis" />
     <local:EmptyToCollapsedConverter x:Key="EmptyToCollapsed" />
     <local:InverseBoolConverter x:Key="NotBool" />
-    <local:StateToBrushConverter x:Key="StateToBrush" />
 
     <!-- Icon font: Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10 (same glyph codes). -->
     <FontFamily x:Key="IconFont">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
@@ -167,13 +166,6 @@
         </Setter>
     </Style>
 
-    <!-- Small status pill: Tag carries the state key -->
-    <Style x:Key="StatePill" TargetType="Border">
-        <Setter Property="CornerRadius" Value="9" />
-        <Setter Property="Padding" Value="8,1" />
-        <Setter Property="HorizontalAlignment" Value="Left" />
-        <Setter Property="VerticalAlignment" Value="Center" />
-    </Style>
     <!-- Read-only operational table. Based on the control theme's DataGrid so it follows light and dark. -->
     <Style x:Key="Table" TargetType="DataGrid" BasedOn="{StaticResource {x:Type DataGrid}}">
         <Setter Property="AutoGenerateColumns" Value="False" />
@@ -186,16 +178,73 @@
         <Setter Property="SelectionUnit" Value="FullRow" />
         <Setter Property="GridLinesVisibility" Value="Horizontal" />
         <Setter Property="HorizontalGridLinesBrush" Value="{DynamicResource CardBorderBrush}" />
-        <Setter Property="MinRowHeight" Value="28" />
+        <Setter Property="MinRowHeight" Value="30" />
         <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
         <Setter Property="HorizontalScrollBarVisibility" Value="Auto" />
         <Setter Property="EnableRowVirtualization" Value="True" />
     </Style>
+
+    <!--
+        Cell text. Every text column names one of these as its ElementStyle, so all cells of a row sit on the
+        same line (vertically centred, the same side margins) whatever kind of column they are in.
+        Cell:      one line; what does not fit ends in an ellipsis and is shown in full as a tooltip.
+        WrapCell:  long text that may take several lines.
+        NumCell:   figures, right-aligned.
+        StateCell: a state in its colour (local:StateColour.Key); while the row is selected it takes the row's own
+                   text colour instead, so it stays readable on the selection colour in both themes.
+    -->
+    <Style x:Key="Cell" TargetType="TextBlock">
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Margin" Value="6,3" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+        <Setter Property="ToolTip" Value="{Binding Text, Mode=OneWay, RelativeSource={RelativeSource Self}}" />
+        <Style.Triggers>
+            <Trigger Property="Text" Value="">
+                <Setter Property="ToolTip" Value="{x:Null}" />
+            </Trigger>
+        </Style.Triggers>
+    </Style>
     <Style x:Key="WrapCell" TargetType="TextBlock">
         <Setter Property="TextWrapping" Value="Wrap" />
         <Setter Property="VerticalAlignment" Value="Center" />
-        <Setter Property="Margin" Value="6,4" />
+        <Setter Property="Margin" Value="6,3" />
     </Style>
+    <Style x:Key="NumCell" TargetType="TextBlock">
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="HorizontalAlignment" Value="Right" />
+        <Setter Property="Margin" Value="6,3,10,3" />
+    </Style>
+    <Style x:Key="CellSub" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Opacity" Value="0.75" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+        <Setter Property="ToolTip" Value="{Binding Text, Mode=OneWay, RelativeSource={RelativeSource Self}}" />
+    </Style>
+    <Style x:Key="StateCell" TargetType="TextBlock">
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Margin" Value="6,3" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+        <Setter Property="ToolTip" Value="{Binding Text, Mode=OneWay, RelativeSource={RelativeSource Self}}" />
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding IsSelected, Mode=OneWay, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="False">
+                <Setter Property="Foreground" Value="{Binding Path=(local:StateColour.Brush), Mode=OneWay, RelativeSource={RelativeSource Self}}" />
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+    <!-- Tick box in a table cell (the theme's check box reserves room for a caption that is not there). -->
+    <Style x:Key="CellTick" TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}">
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="HorizontalAlignment" Value="Center" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <!-- The same, for a column that only shows a yes/no value. -->
+    <Style x:Key="CellCheck" TargetType="CheckBox" BasedOn="{StaticResource CellTick}">
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="Focusable" Value="False" />
+    </Style>
+
     <!-- Explicit alignment: the theme's default binds to the owning list, which a container being recycled no longer has. -->
     <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -205,5 +254,25 @@
     <Style x:Key="ToolbarButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
         <Setter Property="Margin" Value="0,0,6,0" />
         <Setter Property="MinWidth" Value="72" />
+        <Setter Property="ToolTipService.ShowOnDisabled" Value="True" />
+    </Style>
+
+    <!-- Label above a field or a filter: every input has a visible caption. -->
+    <Style x:Key="Caption" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Margin" Value="0,0,0,2" />
+    </Style>
+
+    <!-- A line of key and value in a detail card. -->
+    <Style x:Key="Fact" TargetType="TextBlock" BasedOn="{StaticResource Body}">
+        <Setter Property="Margin" Value="0,2,0,0" />
+    </Style>
+
+    <!-- The scroll viewer around a page body (a local:FillGrid): vertical only, never a tab stop. -->
+    <Style x:Key="PageScroll" TargetType="ScrollViewer" BasedOn="{StaticResource {x:Type ScrollViewer}}">
+        <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+        <Setter Property="HorizontalScrollBarVisibility" Value="Disabled" />
+        <Setter Property="Focusable" Value="False" />
     </Style>
 </ResourceDictionary>

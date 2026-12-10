@@ -5,67 +5,136 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
              xmlns:v="clr-namespace:MailBridge.App.Views"
+             xmlns:local="clr-namespace:MailBridge.App"
              mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:MailboxesViewModel}">
     <DockPanel>
         <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-            <TextBlock Text="Microsoft 365 Accounts" Style="{StaticResource PageTitle}" />
+            <!-- Inside the set-up guide (Tag="guide") the guide's own title is enough. -->
+            <TextBlock Text="Microsoft 365 Accounts">
+                <TextBlock.Style>
+                    <Style TargetType="TextBlock" BasedOn="{StaticResource PageTitle}">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Tag, Mode=OneWay, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="guide">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
             <TextBlock Text="{Binding NoProfileNote, Mode=OneWay}" Style="{StaticResource Muted}" />
             <TextBlock Text="{Binding ClientIdStatus, Mode=OneWay}" Style="{StaticResource Muted}" />
         </StackPanel>
         <v:Banners DockPanel.Dock="Top" />
 
         <Grid>
-            <!-- List -->
-            <DockPanel Visibility="{Binding IsEditing, Mode=OneWay, Converter={StaticResource NotBoolToVis}}">
-                <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-                    <Button Content="Add mailbo_x…" Command="{Binding AddCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,18,4" />
-                    <Button Content="Edit…" Command="{Binding EditCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
-                    <Button Content="Sign _in / Reauthenticate" Command="{Binding SignInCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
-                            ToolTip="Opens the Microsoft sign-in window. Use it after a password change, an expired session or a new Conditional Access requirement." />
-                    <Button Content="Sign out" Command="{Binding SignOutCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
-                    <Button Content="Test _connection" Command="{Binding TestCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
-                    <Button Content="Remove…" Command="{Binding RemoveCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
-                            ToolTip="Removes the mailbox from MailBridge only. Refused while folder mappings use it." />
-                </WrapPanel>
+            <!-- List: fills the page; scrolls as a whole when the window is too low for the toolbar, the table and the detail card together. -->
+            <ScrollViewer Style="{StaticResource PageScroll}" Visibility="{Binding IsEditing, Mode=OneWay, Converter={StaticResource NotBoolToVis}}">
+                <local:FillGrid>
+                    <local:FillGrid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" MinHeight="124" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </local:FillGrid.RowDefinitions>
+                    <WrapPanel Grid.Row="0" Margin="0,0,0,4">
+                        <Button Content="Add mailbo_x…" Command="{Binding AddCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,18,4" />
+                        <Button Content="Edit…" Command="{Binding EditCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                        <Button Content="Sign _in / Reauthenticate" Command="{Binding SignInCommand}" IsEnabled="{Binding CanSignIn, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Opens the Microsoft sign-in window for the identity this mailbox is bound to. Use it after a password change, an expired session or a new Conditional Access requirement. Not available for certificate sign-in." />
+                        <Button Content="Sign in as a different identity…" Command="{Binding SignInAsOtherCommand}" IsEnabled="{Binding CanSignIn, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Sign in with any work account, in any tenant. A different identity or tenant is only recorded after you confirm the change. Not available for certificate sign-in." />
+                        <Button Content="Sign out" Command="{Binding SignOutCommand}" IsEnabled="{Binding CanSignIn, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Removes the cached sign-in of this mailbox from this computer. Not available for certificate sign-in: there is no cached sign-in to remove." />
+                        <Button Content="{Binding EnableText, Mode=OneWay}" Command="{Binding ToggleEnabledCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Nothing is written to a disabled mailbox until it is enabled again. Nothing is removed." />
+                        <Button Content="Test _connection" Command="{Binding TestCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                        <Button Content="_Write test…" Command="{Binding RunProbeCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Asks for your consent, then tests in a separate test folder that MailBridge may create folders and store, change and move a message in this mailbox." />
+                        <Button Content="Remove…" Command="{Binding RemoveCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Removes the mailbox from MailBridge only. Refused while folder mappings use it." />
+                    </WrapPanel>
 
-                <Border DockPanel.Dock="Bottom" Style="{StaticResource Card}" Margin="0,8,0,0"
-                        Visibility="{Binding HasSelection, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-                    <StackPanel>
-                        <TextBlock Text="{Binding Selected.Name, Mode=OneWay}" Style="{StaticResource SectionTitle}" />
-                        <Border Style="{StaticResource NoticeBanner}" Visibility="{Binding TestResult, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
-                            <TextBlock Text="{Binding TestResult, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Polite" />
-                        </Border>
-                        <TextBlock Text="{Binding Selected.Capabilities, Mode=OneWay, StringFormat='Capabilities at last connection: {0}'}" Style="{StaticResource Body}" />
-                        <TextBlock Text="{Binding Selected.LastError, Mode=OneWay, StringFormat='Last error: {0}'}" Style="{StaticResource Body}" Foreground="{DynamicResource ErrorBrush}"
-                                   Visibility="{Binding Selected.LastError, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" Margin="0,4,0,0" />
-                        <TextBlock Text="Shared mailbox: the signed-in user is not the mailbox itself, so that user needs Full Access to it and IMAP must be enabled for the mailbox."
-                                   Style="{StaticResource Muted}" Margin="0,6,0,0" Visibility="{Binding Selected.IsShared, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
-                    </StackPanel>
-                </Border>
+                    <DataGrid Grid.Row="1" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" SelectedItem="{Binding Selected, Mode=TwoWay}"
+                              FrozenColumnCount="1" AutomationProperties.Name="Microsoft 365 mailboxes">
+                        <DataGrid.Columns>
+                            <DataGridTemplateColumn Header="Mailbox" Width="2*" MinWidth="170" SortMemberPath="Name">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Name, Mode=OneWay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name, Mode=OneWay}" />
+                                            <TextBlock Text="{Binding Address, Mode=OneWay}" Style="{StaticResource CellSub}" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Header="Type" Binding="{Binding MailboxType, Mode=OneWay}" Width="78" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Signed in as" Binding="{Binding SignIn, Mode=OneWay}" Width="1.7*" MinWidth="170" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTemplateColumn Header="State" Width="124" SortMemberPath="State">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding State, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding StateKey, Mode=OneWay}" />
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Folders" Binding="{Binding Folders, Mode=OneWay}" Width="78" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="76" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Copied" Binding="{Binding Copied, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Grid.Row="2" Style="{StaticResource Muted}" Margin="0,4,0,0"
+                               Text="Folders, Items and Size: what is mapped into the mailbox. Copied: the size of the copies MailBridge has made in it."
+                               ToolTip="Folders: destination folders the mappings to this mailbox resolve to. Items and Size: source messages destined for it. Copied: the size of the copies MailBridge created in it. All from MailBridge's own record." />
 
-                <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" SelectedItem="{Binding Selected, Mode=TwoWay}"
-                          AutomationProperties.Name="Microsoft 365 mailboxes">
-                    <DataGrid.Columns>
-                        <DataGridTextColumn Header="Name" Binding="{Binding Name, Mode=OneWay}" Width="1.3*" />
-                        <DataGridTextColumn Header="Mailbox address" Binding="{Binding Address, Mode=OneWay}" Width="1.6*" />
-                        <DataGridTextColumn Header="Mailbox type" Binding="{Binding MailboxType, Mode=OneWay}" Width="*" />
-                        <DataGridTextColumn Header="Signed-in identity" Binding="{Binding SignedIn, Mode=OneWay}" Width="1.6*" />
-                        <DataGridTextColumn Header="Tenant" Binding="{Binding Tenant, Mode=OneWay}" Width="1.4*" />
-                        <DataGridTextColumn Header="Sign-in mode" Binding="{Binding Auth, Mode=OneWay}" Width="1.3*" />
-                        <DataGridTemplateColumn Header="State" Width="1.1*" SortMemberPath="State">
-                            <DataGridTemplateColumn.CellTemplate>
-                                <DataTemplate>
-                                    <TextBlock Text="{Binding State, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
-                                               Foreground="{Binding StateKey, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
-                                </DataTemplate>
-                            </DataGridTemplateColumn.CellTemplate>
-                        </DataGridTemplateColumn>
-                        <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="1.1*" />
-                        <DataGridTextColumn Header="Capabilities" Binding="{Binding Capabilities, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
-                        <DataGridTextColumn Header="Mappings" Binding="{Binding MappingCount, Mode=OneWay}" Width="80" />
-                    </DataGrid.Columns>
-                </DataGrid>
-            </DockPanel>
+                    <!-- Selected mailbox: identity, tenant, capabilities, why sign-in is not offered, the write test -->
+                    <Border Grid.Row="3" Style="{StaticResource Card}" Margin="0,8,0,0" MaxHeight="192" Padding="14,10"
+                            Visibility="{Binding HasSelection, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">
+                            <StackPanel>
+                                <WrapPanel>
+                                    <TextBlock Text="{Binding Selected.Name, Mode=OneWay}" Style="{StaticResource SectionTitle}" Margin="0,0,12,4" />
+                                    <TextBlock Text="{Binding Selected.UsedBy, Mode=OneWay}" Style="{StaticResource Muted}" VerticalAlignment="Center" Margin="0,0,0,4" />
+                                </WrapPanel>
+                                <Border Style="{StaticResource NoticeBanner}" Visibility="{Binding TestResult, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
+                                    <TextBlock Text="{Binding TestResult, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Polite" />
+                                </Border>
+                                <TextBlock Text="{Binding Selected.LastError, Mode=OneWay, StringFormat='Last error: {0}'}" Style="{StaticResource Body}" Foreground="{DynamicResource ErrorBrush}"
+                                           Visibility="{Binding Selected.LastError, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" Margin="0,0,0,4" />
+                                <TextBlock Text="{Binding Selected.Address, Mode=OneWay, StringFormat='Mailbox: {0}'}" Style="{StaticResource Fact}" />
+                                <TextBlock Text="{Binding Selected.SignIn, Mode=OneWay, StringFormat='Signed in as: {0}'}" Style="{StaticResource Fact}" />
+                                <TextBlock Text="{Binding Selected.Tenant, Mode=OneWay, StringFormat='Tenant: {0}'}" Style="{StaticResource Fact}" />
+                                <TextBlock Text="{Binding Selected.Capabilities, Mode=OneWay, StringFormat='Capabilities at last connection: {0}'}" Style="{StaticResource Fact}" />
+                                <TextBlock Text="Shared mailbox: the signed-in user is not the mailbox itself, so that user needs Full Access to it and IMAP must be enabled for the mailbox."
+                                           Style="{StaticResource Muted}" Margin="0,4,0,0" Visibility="{Binding Selected.IsShared, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+                                <Border Style="{StaticResource NoticeBanner}" Margin="0,6,0,0" Visibility="{Binding HasSignInNote, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                                    <TextBlock Text="{Binding SignInNote, Mode=OneWay}" Style="{StaticResource Body}" />
+                                </Border>
+
+                                <!-- Write test -->
+                                <TextBlock Text="{Binding ProbeHeading, Mode=OneWay}" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,10,0,2" />
+                                <TextBlock Text="{Binding ProbeNote, Mode=OneWay}" Style="{StaticResource Muted}" />
+                                <WrapPanel Margin="0,6,0,0">
+                                    <TextBlock Text="Test folder" Style="{StaticResource FieldLabel}" Margin="0,0,8,4" />
+                                    <TextBox Text="{Binding ProbeFolder, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="220" Margin="0,0,6,4"
+                                             AutomationProperties.Name="Folder used by the write test"
+                                             ToolTip="A folder of its own, for example MailBridge Test. Never the Inbox and never a folder that mappings write to." />
+                                    <Button Content="Run the write test…" Command="{Binding RunProbeCommand}" Margin="0,0,0,4"
+                                            ToolTip="Asks for your consent first and says exactly what will be written." />
+                                </WrapPanel>
+                                <TextBlock Text="{Binding ProbeSummary, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,2,0,0" AutomationProperties.LiveSetting="Polite" />
+                                <ItemsControl ItemsSource="{Binding ProbeLines, Mode=OneWay}" Focusable="False" Margin="0,2,0,0" AutomationProperties.Name="Result of the write test">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Mode=OneWay, StringFormat='•  {0}'}" Style="{StaticResource Body}" Margin="0,1" />
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Border>
+                </local:FillGrid>
+            </ScrollViewer>
 
             <!-- Add / edit form -->
             <Border Style="{StaticResource Card}" Visibility="{Binding IsEditing, Mode=OneWay, Converter={StaticResource BoolToVis}}">
@@ -101,35 +170,35 @@
                             <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding AddressHelp, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,0,0,6" />
 
                             <TextBlock Grid.Row="3" Text="Sign-in mode" Style="{StaticResource FieldLabel}" />
-                            <StackPanel Grid.Row="3" Grid.Column="1" Orientation="Horizontal" Margin="0,3">
+                            <WrapPanel Grid.Row="3" Grid.Column="1" Margin="0,3">
                                 <RadioButton Content="Delegated (a person signs in)" GroupName="AuthMode" IsChecked="{Binding IsDelegated, Mode=OneWay}" Margin="0,0,18,0" />
                                 <RadioButton Content="Certificate (app-only)" GroupName="AuthMode" IsChecked="{Binding Certificate, Mode=TwoWay}" />
-                            </StackPanel>
+                            </WrapPanel>
 
                             <TextBlock Grid.Row="4" Text="Signed-in identity" Style="{StaticResource FieldLabel}" Visibility="{Binding HasSignIn, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
                             <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding SignedInIdentity, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,5"
                                        Visibility="{Binding HasSignIn, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
 
                             <TextBlock Grid.Row="5" Text="Tenant id (GUID)" Style="{StaticResource FieldLabel}" />
-                            <TextBox Grid.Row="5" Grid.Column="1" Text="{Binding TenantId, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Tenant id" />
-                            <TextBlock Grid.Row="6" Grid.Column="1" Style="{StaticResource Muted}" Margin="0,0,0,6"
-                                       Text="Optional for delegated sign-in: when given, a sign-in to any other tenant is refused; when empty, the tenant of the first sign-in is recorded. Required for certificate sign-in." />
+                            <TextBox Grid.Row="5" Grid.Column="1" Text="{Binding TenantId, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" IsEnabled="{Binding TenantEditable, Mode=OneWay}"
+                                     AutomationProperties.Name="Tenant id" />
+                            <TextBlock Grid.Row="6" Grid.Column="1" Style="{StaticResource Muted}" Margin="0,0,0,6" Text="{Binding TenantHelp, Mode=OneWay}" />
 
                             <TextBlock Grid.Row="7" Text="Certificate thumbprint" Style="{StaticResource FieldLabel}" Visibility="{Binding Certificate, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
                             <TextBox Grid.Row="7" Grid.Column="1" Text="{Binding CertThumbprint, UpdateSourceTrigger=PropertyChanged}" Margin="0,3"
                                      Visibility="{Binding Certificate, Mode=OneWay, Converter={StaticResource BoolToVis}}"
                                      AutomationProperties.Name="Thumbprint of the certificate in the Windows certificate store"
-                                     ToolTip="The certificate and its private key stay in the Windows certificate store; MailBridge never copies them." />
+                                     ToolTip="The certificate and its private key stay in the Windows certificate store; MailBridge never copies them. The key must not be exportable." />
 
                             <TextBlock Grid.Row="8" Text="Entra application (client) id" Style="{StaticResource FieldLabel}" />
-                            <TextBox Grid.Row="8" Grid.Column="1" Text="{Binding ClientId, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Entra application client id override" />
+                            <TextBox Grid.Row="8" Grid.Column="1" Text="{Binding ClientId, UpdateSourceTrigger=PropertyChanged}" Margin="0,3" AutomationProperties.Name="Entra application client id for this mailbox, optional" />
                             <TextBlock Grid.Row="9" Grid.Column="1" Style="{StaticResource Muted}"
-                                       Text="Leave empty to use the id supplied at installation. Fill in only when this customer uses its own app registration. It is a public identifier, not a secret." />
+                                       Text="Leave empty to use the id configured under Settings (this Windows user's own, otherwise the one installed for the computer). Fill in only when this customer uses its own app registration. It is a public identifier, not a secret." />
                         </Grid>
 
                         <CheckBox Content="Enabled (migrate into this mailbox)" IsChecked="{Binding Enabled, Mode=TwoWay}" Margin="220,10,0,0" />
 
-                        <StackPanel Orientation="Horizontal" Margin="220,16,0,0">
+                        <StackPanel Orientation="Horizontal" Margin="220,16,0,8">
                             <Button Content="{Binding SaveText, Mode=OneWay}" IsDefault="True" Style="{StaticResource PrimaryButton}" MinWidth="120"
                                     Command="{Binding DataContext.SaveCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" />
                             <Button Content="Cancel" IsCancel="True" Margin="8,0,0,0" MinWidth="86"

@@ -5,6 +5,7 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
              xmlns:v="clr-namespace:MailBridge.App.Views"
+             xmlns:local="clr-namespace:MailBridge.App"
              mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:IssuesViewModel}">
     <DockPanel>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
@@ -15,101 +16,141 @@
             </StackPanel>
         </DockPanel>
         <v:Banners DockPanel.Dock="Top" />
-        <Grid>
-            <Grid.RowDefinitions>
-                <RowDefinition Height="2*" MinHeight="90" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="3*" MinHeight="110" />
-                <RowDefinition Height="Auto" />
-                <RowDefinition Height="2*" MinHeight="90" />
-            </Grid.RowDefinitions>
+        <!-- Fills the page; scrolls as a whole when the window is too low for the three tables together. -->
+        <ScrollViewer Style="{StaticResource PageScroll}">
+            <local:FillGrid>
+                <local:FillGrid.RowDefinitions>
+                    <RowDefinition Height="2*" MinHeight="100" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="3*" MinHeight="120" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="2*" MinHeight="100" />
+                </local:FillGrid.RowDefinitions>
 
-            <!-- Groups by cause -->
-            <DataGrid Grid.Row="0" Style="{StaticResource Table}" ItemsSource="{Binding Groups, Mode=OneWay}" SelectedItem="{Binding SelectedGroup, Mode=TwoWay}"
-                      AutomationProperties.Name="Issues grouped by cause">
-                <DataGrid.Columns>
-                    <DataGridTemplateColumn Header="Severity" Width="90" SortMemberPath="Severity">
-                        <DataGridTemplateColumn.CellTemplate>
-                            <DataTemplate>
-                                <TextBlock Text="{Binding SeverityText, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
-                                           Foreground="{Binding Severity, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
-                            </DataTemplate>
-                        </DataGridTemplateColumn.CellTemplate>
-                    </DataGridTemplateColumn>
-                    <DataGridTextColumn Header="Cause (code)" Binding="{Binding Code, Mode=OneWay}" Width="170" />
-                    <DataGridTextColumn Header="Open" Binding="{Binding Open, Mode=OneWay}" Width="60" />
-                    <DataGridTextColumn Header="Accepted" Binding="{Binding Accepted, Mode=OneWay}" Width="80" />
-                    <DataGridTextColumn Header="Issues" Binding="{Binding Issues, Mode=OneWay}" Width="60" />
-                    <DataGridTextColumn Header="Occurrences" Binding="{Binding Occurrences, Mode=OneWay}" Width="100" />
-                    <DataGridTextColumn Header="Typical message" Binding="{Binding Message, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
-                    <DataGridTextColumn Header="What to do" Binding="{Binding Remediation, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
-                </DataGrid.Columns>
-            </DataGrid>
+                <!-- Groups by cause -->
+                <DataGrid Grid.Row="0" Style="{StaticResource Table}" ItemsSource="{Binding Groups, Mode=OneWay}" SelectedItem="{Binding SelectedGroup, Mode=TwoWay}"
+                          AutomationProperties.Name="Issues grouped by cause">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="Severity" Width="112" SortMemberPath="Severity">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding SeverityText, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Severity, Mode=OneWay}" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Cause (code)" Binding="{Binding Code, Mode=OneWay}" Width="190" ElementStyle="{StaticResource Cell}" />
+                        <DataGridTextColumn Header="Open" Binding="{Binding Open, Mode=OneWay}" Width="76" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn Header="Accepted" Binding="{Binding Accepted, Mode=OneWay}" Width="98" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn Header="Issues" Binding="{Binding Issues, Mode=OneWay}" Width="82" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn Header="Occurrences" Binding="{Binding Occurrences, Mode=OneWay}" Width="118" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTemplateColumn Header="Typical message and what to do" Width="3*" MinWidth="320" SortMemberPath="Message">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Message, Mode=OneWay}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Remediation, Mode=OneWay, StringFormat='What to do: {0}'}" FontSize="12" Opacity="0.75" TextWrapping="Wrap"
+                                                   Visibility="{Binding Remediation, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
 
-            <StackPanel Grid.Row="1" Margin="0,8,0,6">
-                <WrapPanel>
-                    <Button Content="Show all causes" Command="{Binding ShowAllGroupsCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4" />
-                    <Button Content="Retry ticked" Command="{Binding RetrySelectedCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
-                    <Button Content="Retry all failed" Command="{Binding RetryAllCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4" />
-                    <Button Content="Acknowledge ticked…" Command="{Binding AcknowledgeCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4"
-                            ToolTip="Records an accepted exception with a reason. The mail is not migrated and stays reported as such." />
-                    <Button Content="Export CSV…" Command="{Binding ExportCsvCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,0,4" />
-                </WrapPanel>
-                <TextBlock Text="{Binding AcknowledgeHelp, Mode=OneWay}" Style="{StaticResource Muted}" />
-            </StackPanel>
+                <StackPanel Grid.Row="1" Margin="0,8,0,6">
+                    <WrapPanel>
+                        <Button Content="Show all causes" Command="{Binding ShowAllGroupsCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4" />
+                        <Button Content="Retry ticked" Command="{Binding RetrySelectedCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                        <Button Content="Retry all failed" Command="{Binding RetryAllCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4" />
+                        <Button Content="Acknowledge ticked…" Command="{Binding AcknowledgeCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,18,4"
+                                ToolTip="Records an accepted exception with a reason. The mail is not migrated and stays reported as such." />
+                        <Button Content="Export CSV…" Command="{Binding ExportCsvCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,0,4"
+                                ToolTip="Writes what is listed as a CSV file. Cells that a spreadsheet would treat as a formula are neutralised, as in the reports." />
+                    </WrapPanel>
+                    <TextBlock Text="{Binding AcknowledgeHelp, Mode=OneWay}" Style="{StaticResource Muted}" />
+                </StackPanel>
 
-            <!-- Individual issues -->
-            <DataGrid Grid.Row="2" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" AutomationProperties.Name="Issues">
-                <DataGrid.Columns>
-                    <DataGridTemplateColumn Header="Tick" Width="46" CanUserResize="False">
-                        <DataGridTemplateColumn.CellTemplate>
-                            <DataTemplate>
-                                <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                          AutomationProperties.Name="Tick this issue" />
-                            </DataTemplate>
-                        </DataGridTemplateColumn.CellTemplate>
-                    </DataGridTemplateColumn>
-                    <DataGridTemplateColumn Header="Severity" Width="90" SortMemberPath="SeverityKey">
-                        <DataGridTemplateColumn.CellTemplate>
-                            <DataTemplate>
-                                <TextBlock Text="{Binding Severity, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
-                                           Foreground="{Binding SeverityKey, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
-                            </DataTemplate>
-                        </DataGridTemplateColumn.CellTemplate>
-                    </DataGridTemplateColumn>
-                    <DataGridTextColumn Header="Status" Binding="{Binding Status, Mode=OneWay}" Width="1.6*" ElementStyle="{StaticResource WrapCell}" />
-                    <DataGridTextColumn Header="Code" Binding="{Binding Code, Mode=OneWay}" Width="150" />
-                    <DataGridTextColumn Header="Where" Binding="{Binding Scope, Mode=OneWay}" Width="1.4*" />
-                    <DataGridTextColumn Header="Message" Binding="{Binding Message, Mode=OneWay}" Width="2.4*" ElementStyle="{StaticResource WrapCell}" />
-                    <DataGridTextColumn Header="What to do" Binding="{Binding Remediation, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
-                    <DataGridTextColumn Header="Times" Binding="{Binding Occurrences, Mode=OneWay}" Width="60" />
-                    <DataGridTextColumn Header="First seen" Binding="{Binding FirstSeen, Mode=OneWay}" Width="130" />
-                    <DataGridTextColumn Header="Last seen" Binding="{Binding LastSeen, Mode=OneWay}" Width="130" />
-                    <DataGridTextColumn Header="Acknowledgement reason" Binding="{Binding AckReason, Mode=OneWay}" Width="1.6*" ElementStyle="{StaticResource WrapCell}" />
-                </DataGrid.Columns>
-            </DataGrid>
+                <!-- Individual issues -->
+                <DataGrid Grid.Row="2" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" FrozenColumnCount="1" AutomationProperties.Name="Issues">
+                    <DataGrid.Columns>
+                        <DataGridTemplateColumn Header="Tick" Width="56" CanUserResize="False">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource CellTick}"
+                                              AutomationProperties.Name="Tick this issue" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="Severity and code" Width="176" SortMemberPath="SeverityKey">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Severity, Mode=OneWay}" Style="{StaticResource StateCell}" Margin="0" local:StateColour.Key="{Binding SeverityKey, Mode=OneWay}" />
+                                        <TextBlock Text="{Binding Code, Mode=OneWay}" Style="{StaticResource CellSub}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="Status" Width="1.3*" MinWidth="180" SortMemberPath="Status">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Status, Mode=OneWay}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding AckReason, Mode=OneWay, StringFormat='Reason: {0}'}" FontSize="12" Opacity="0.75" TextWrapping="Wrap"
+                                                   Visibility="{Binding AckReason, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTemplateColumn Header="Message, where and what to do" Width="3*" MinWidth="300" SortMemberPath="Message">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Message, Mode=OneWay}" TextWrapping="Wrap" />
+                                        <TextBlock Text="{Binding Scope, Mode=OneWay, StringFormat='Where: {0}'}" FontSize="12" Opacity="0.75" TextWrapping="Wrap"
+                                                   Visibility="{Binding Scope, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                                        <TextBlock Text="{Binding Remediation, Mode=OneWay, StringFormat='What to do: {0}'}" FontSize="12" Opacity="0.75" TextWrapping="Wrap"
+                                                   Visibility="{Binding Remediation, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                        <DataGridTextColumn Header="Times" Binding="{Binding Occurrences, Mode=OneWay}" Width="78" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTemplateColumn Header="Last and first seen" Width="166" SortMemberPath="LastSeen">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding LastSeen, Mode=OneWay}" />
+                                        <TextBlock Text="{Binding FirstSeen, Mode=OneWay, StringFormat='first {0}'}" Style="{StaticResource CellSub}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
 
-            <!-- Conflicts -->
-            <StackPanel Grid.Row="3" Margin="0,10,0,6">
-                <DockPanel>
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <Button Content="Resolve as copy…" Command="{Binding ResolveAsCopyCommand}" IsEnabled="{Binding SelectedConflict.CanResolve, Mode=OneWay, FallbackValue=False}" Style="{StaticResource ToolbarButton}" />
-                        <Button Content="Keep both…" Command="{Binding KeepBothCommand}" IsEnabled="{Binding SelectedConflict.CanResolve, Mode=OneWay, FallbackValue=False}" Style="{StaticResource ToolbarButton}" Margin="0" />
-                    </StackPanel>
-                    <TextBlock Text="Conflicts" Style="{StaticResource SectionTitle}" VerticalAlignment="Center" />
-                </DockPanel>
-                <TextBlock Text="{Binding ConflictHelp, Mode=OneWay}" Style="{StaticResource Muted}" />
-            </StackPanel>
-            <DataGrid Grid.Row="4" Style="{StaticResource Table}" ItemsSource="{Binding Conflicts, Mode=OneWay}" SelectedItem="{Binding SelectedConflict, Mode=TwoWay}"
-                      AutomationProperties.Name="Conflicts">
-                <DataGrid.Columns>
-                    <DataGridTextColumn Header="Kind" Binding="{Binding Kind, Mode=OneWay}" Width="1.4*" />
-                    <DataGridTextColumn Header="Summary" Binding="{Binding Summary, Mode=OneWay}" Width="2.4*" ElementStyle="{StaticResource WrapCell}" />
-                    <DataGridTextColumn Header="Detail" Binding="{Binding Detail, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
-                    <DataGridTextColumn Header="Raised" Binding="{Binding Created, Mode=OneWay}" Width="130" />
-                    <DataGridTextColumn Header="Status" Binding="{Binding Status, Mode=OneWay}" Width="1.8*" ElementStyle="{StaticResource WrapCell}" />
-                </DataGrid.Columns>
-            </DataGrid>
-        </Grid>
+                <!-- Conflicts -->
+                <StackPanel Grid.Row="3" Margin="0,10,0,6">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Content="Resolve as copy…" Command="{Binding ResolveAsCopyCommand}" IsEnabled="{Binding SelectedConflict.CanResolve, Mode=OneWay, FallbackValue=False}" Style="{StaticResource ToolbarButton}" />
+                            <Button Content="Keep both…" Command="{Binding KeepBothCommand}" IsEnabled="{Binding SelectedConflict.CanResolve, Mode=OneWay, FallbackValue=False}" Style="{StaticResource ToolbarButton}" Margin="0" />
+                        </StackPanel>
+                        <TextBlock Text="Conflicts" Style="{StaticResource SectionTitle}" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <TextBlock Text="{Binding ConflictHelp, Mode=OneWay}" Style="{StaticResource Muted}" />
+                </StackPanel>
+                <DataGrid Grid.Row="4" Style="{StaticResource Table}" ItemsSource="{Binding Conflicts, Mode=OneWay}" SelectedItem="{Binding SelectedConflict, Mode=TwoWay}"
+                          AutomationProperties.Name="Conflicts">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Kind" Binding="{Binding Kind, Mode=OneWay}" Width="1.3*" MinWidth="180" ElementStyle="{StaticResource WrapCell}" />
+                        <DataGridTextColumn Header="Summary" Binding="{Binding Summary, Mode=OneWay}" Width="2.4*" MinWidth="240" ElementStyle="{StaticResource WrapCell}" />
+                        <DataGridTextColumn Header="Detail" Binding="{Binding Detail, Mode=OneWay}" Width="2*" MinWidth="200" ElementStyle="{StaticResource WrapCell}" />
+                        <DataGridTextColumn Header="Raised" Binding="{Binding Created, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
+                        <DataGridTextColumn Header="Status" Binding="{Binding Status, Mode=OneWay}" Width="1.6*" MinWidth="200" ElementStyle="{StaticResource WrapCell}" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </local:FillGrid>
+        </ScrollViewer>
     </DockPanel>
 </UserControl>

@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Windows;
 using System.Windows.Data;
+using System.Windows.Documents;
 using System.Windows.Media;
+using System.Windows.Shapes;
 
 namespace MailBridge.App;
 
@@ -31,8 +33,12 @@ public sealed class EmptyToCollapsedConverter : IValueConverter
     public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => Binding.DoNothing;
 }
 
-/// <summary>Maps a state (account state, readiness, severity, step state, true/false) to the theme's ok / warning / error colour.</summary>
-public sealed class StateToBrushConverter : IValueConverter
+/// <summary>
+/// Colours an element by a state (account state, readiness, severity, step state, true/false) with the theme's
+/// ok, warning, error or accent brush. The brush is attached as a resource reference, not as a value, so it is
+/// looked up again when the theme is switched: nothing keeps the colour of the previous theme.
+/// </summary>
+public static class StateColour
 {
     public static string KeyFor(object? value) => (value?.ToString() ?? "") switch
     {
@@ -43,7 +49,29 @@ public sealed class StateToBrushConverter : IValueConverter
         _ => "TextSecondaryBrush",
     };
 
-    public object Convert(object? value, Type targetType, object? parameter, CultureInfo culture) =>
-        Application.Current?.TryFindResource(KeyFor(value)) as Brush ?? Brushes.Gray;
-    public object ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => Binding.DoNothing;
+    /// <summary>Text colour of a TextBlock (or any element with text) by state.</summary>
+    public static readonly DependencyProperty ForegroundProperty = DependencyProperty.RegisterAttached("Foreground", typeof(object), typeof(StateColour),
+        new PropertyMetadata(null, (d, e) => { if (d is FrameworkElement fe) fe.SetResourceReference(TextElement.ForegroundProperty, KeyFor(e.NewValue)); }));
+    public static object? GetForeground(DependencyObject d) => d.GetValue(ForegroundProperty);
+    public static void SetForeground(DependencyObject d, object? value) => d.SetValue(ForegroundProperty, value);
+
+    /// <summary>Fill of a shape (the state dots) by state.</summary>
+    public static readonly DependencyProperty FillProperty = DependencyProperty.RegisterAttached("Fill", typeof(object), typeof(StateColour),
+        new PropertyMetadata(null, (d, e) => { if (d is Shape shape) shape.SetResourceReference(Shape.FillProperty, KeyFor(e.NewValue)); }));
+    public static object? GetFill(DependencyObject d) => d.GetValue(FillProperty);
+    public static void SetFill(DependencyObject d, object? value) => d.SetValue(FillProperty, value);
+
+    /// <summary>
+    /// State of a table cell's text. The brush is put into <see cref="BrushProperty"/> and the "StateCell" style
+    /// applies it only while the row is not selected, so the text of a selected row is as readable as its neighbours.
+    /// </summary>
+    public static readonly DependencyProperty KeyProperty = DependencyProperty.RegisterAttached("Key", typeof(object), typeof(StateColour),
+        new PropertyMetadata(null, (d, e) => { if (d is FrameworkElement fe) fe.SetResourceReference(BrushProperty, KeyFor(e.NewValue)); }));
+    public static object? GetKey(DependencyObject d) => d.GetValue(KeyProperty);
+    public static void SetKey(DependencyObject d, object? value) => d.SetValue(KeyProperty, value);
+
+    /// <summary>Never null: a state without a key is drawn in a neutral grey, not invisibly.</summary>
+    public static readonly DependencyProperty BrushProperty = DependencyProperty.RegisterAttached("Brush", typeof(Brush), typeof(StateColour), new PropertyMetadata(Brushes.Gray));
+    public static Brush? GetBrush(DependencyObject d) => (Brush?)d.GetValue(BrushProperty);
+    public static void SetBrush(DependencyObject d, Brush? value) => d.SetValue(BrushProperty, value);
 }

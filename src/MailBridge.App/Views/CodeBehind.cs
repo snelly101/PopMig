@@ -25,14 +25,62 @@ public partial class GuideView : UserControl { public GuideView() => InitializeC
 
 public partial class SourcesView : UserControl
 {
-    public SourcesView() => InitializeComponent();
+    private SourcesViewModel? _attached;
+    /// <summary>The form the text in the form's password box was typed into.</summary>
+    private SourceEditorViewModel? _editorPasswordFor;
+    /// <summary>The account that was selected while the text in the "new password" box was typed.</summary>
+    private string? _replacePasswordFor;
+
+    public SourcesView()
+    {
+        InitializeComponent();
+        DataContextChanged += (_, _) => Attach();
+        Loaded += (_, _) => Attach();
+        Unloaded += (_, _) => { Detach(); ClearPasswords(); };
+    }
+
+    private void Attach()
+    {
+        if (ReferenceEquals(_attached, DataContext)) return;
+        Detach();
+        _attached = DataContext as SourcesViewModel;
+        if (_attached != null) _attached.PropertyChanged += OnViewModelChanged;
+        ClearPasswords();
+    }
+
+    private void Detach()
+    {
+        if (_attached != null) _attached.PropertyChanged -= OnViewModelChanged;
+        _attached = null;
+    }
+
+    /// <summary>The view model says when typed passwords must be thrown away: a form opened or closed, another account selected, a save.</summary>
+    private void OnViewModelChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(SourcesViewModel.PasswordEpoch)) ClearPasswords();
+    }
+
+    private void ClearPasswords()
+    {
+        EditorPassword.Clear();
+        ReplacePassword.Clear();
+        _editorPasswordFor = null;
+        _replacePasswordFor = null;
+    }
+
+    private void OnEditorPasswordChanged(object sender, RoutedEventArgs e) =>
+        _editorPasswordFor = EditorPassword.Password.Length > 0 ? (DataContext as SourcesViewModel)?.Editor : null;
+
+    private void OnReplacePasswordChanged(object sender, RoutedEventArgs e) =>
+        _replacePasswordFor = ReplacePassword.Password.Length > 0 ? (DataContext as SourcesViewModel)?.Selected?.Id : null;
 
     /// <summary>The password goes from the box straight to the agent call and is cleared; it is never held in a property.</summary>
     private async void OnSave(object sender, RoutedEventArgs e)
     {
         if (DataContext is not SourcesViewModel vm) return;
         var password = EditorPassword.Password;
-        if (await vm.SaveAsync(password.Length > 0 ? password : null)) EditorPassword.Clear();
+        var typedFor = _editorPasswordFor;
+        if (await vm.SaveAsync(password.Length > 0 ? password : null, typedFor)) ClearPasswords();
     }
 
     private async void OnReplacePassword(object sender, RoutedEventArgs e)
@@ -40,7 +88,9 @@ public partial class SourcesView : UserControl
         if (DataContext is not SourcesViewModel vm) return;
         var password = ReplacePassword.Password;
         if (password.Length == 0) { vm.Error = "Type the new password first."; return; }
-        if (await vm.SetPasswordAsync(password)) ReplacePassword.Clear();
+        var typedFor = _replacePasswordFor;
+        await vm.SetPasswordAsync(password, typedFor);
+        ClearPasswords();
     }
 }
 
@@ -107,11 +157,14 @@ public partial class FolderMapperView : UserControl
         return false;
     }
 
-    /// <summary>Space ticks or unticks the focused source folder, so mapping works without a mouse.</summary>
+    /// <summary>
+    /// Space ticks or unticks the focused source folder, so mapping works without a mouse; Shift+Space ticks the
+    /// range from the folder ticked last. The decisions are the view model's.
+    /// </summary>
     private void OnSourceTreeKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Space || SourceTreeView.SelectedItem is not FolderNode node || !node.Exists) return;
-        node.IsChecked = !node.IsChecked;
+        if (e.Key != Key.Space || Editor is not { } editor || SourceTreeView.SelectedItem is not FolderNode node || !node.Exists) return;
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) editor.TickRange(node); else editor.ToggleTick(node);
         e.Handled = true;
     }
 
@@ -119,7 +172,16 @@ public partial class FolderMapperView : UserControl
     {
         // A press on the tick box or the expander is not the start of a drag.
         if (IsInside<CheckBox>(e.OriginalSource) || IsInside<ToggleButton>(e.OriginalSource)) { _dragStart = null; _dragNode = null; return; }
-        _dragNode = NodeAt(e.OriginalSource);
+        var node = NodeAt(e.OriginalSource);
+        // Multi-select the way lists do it: Ctrl+click ticks or unticks, Shift+click ticks the range from the last tick.
+        if (node is { Exists: true } && Editor is { } editor && (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) != 0)
+        {
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0) editor.TickRange(node); else editor.ToggleTick(node);
+            _dragStart = null; _dragNode = null;
+            e.Handled = true;
+            return;
+        }
+        _dragNode = node;
         _dragStart = _dragNode == null ? null : e.GetPosition(SourceTreeView);
     }
 
