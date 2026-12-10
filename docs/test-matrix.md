@@ -32,8 +32,7 @@ pwsh -NoProfile -File deploy/tests/Test-DeployLogic.ps1
 On Windows the workflow runs `scripts\ci\Test-Scripts.ps1`, `deploy\tests\Test-DeployLogic.ps1`,
 `scripts\build.ps1 -SkipTests -SkipInstaller`, `scripts\ci\Invoke-Tests.ps1` and
 `scripts\ci\Smoke-PublishedApp.ps1`; with the WiX licence terms accepted by the repository owner it also builds
-two MSI packages and runs `scripts\ci\Smoke-Installer.ps1`. Do not run two copies of the integration tests on
-one machine at the same time (they share a test certificate authority name). Totals are in
+two MSI packages and runs `scripts\ci\Smoke-Installer.ps1`. Totals are in
 [TASKS.md](../TASKS.md#test-totals).
 
 ## Section 14 gates

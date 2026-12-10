@@ -47,7 +47,9 @@ public sealed class DovecotFixture : IAsyncLifetime
 
         // Throw-away CA and server certificate for "localhost". Validation in the product stays fully on.
         using var caKey = RSA.Create(2048);
-        var caReq = new CertificateRequest("CN=MailBridge Test CA", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        // A name of its own for every run: two runs on one machine at the same time each trust only their own authority,
+        // and a server certificate is never matched to the other run's authority by name.
+        var caReq = new CertificateRequest($"CN=MailBridge Test CA {Guid.NewGuid():N}", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         caReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
         caReq.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
         caReq.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(caReq.PublicKey, false));
@@ -58,6 +60,7 @@ public sealed class DovecotFixture : IAsyncLifetime
         san.AddDnsName("localhost");
         req.CertificateExtensions.Add(san.Build());
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+        req.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(caWithKey, includeKeyIdentifier: true, includeIssuerAndSerial: false));
         req.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyEncipherment, true));
         req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid("1.3.6.1.5.5.7.3.1")], false));
         using var cert = req.Create(caWithKey, DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(29), RandomNumberGenerator.GetBytes(8));

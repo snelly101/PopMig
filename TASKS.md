@@ -64,8 +64,6 @@ line, reports, health snapshot and script, whole-application shutdown): passing.
       folder; a folder chosen with "Change Folder" is not detected. All Outlook helper code is untested against Outlook.
 - [ ] After an interrupted upload, a copy whose size the server reports differently is treated as not provably
       MailBridge's own, so later moves do not follow it (safe; may be frequent on Exchange Online — measure live).
-- [ ] The test mail server fixture uses one certificate-authority name for every run, so two test runs on one
-      machine at the same time interfere.
 - [ ] Notifications are tray balloons, not Windows toasts. No configuration import.
 - [ ] Authenticode signing configuration and certificate; licence review before distribution (the Windows sign-in
       broker component is under Microsoft's own licence terms).
