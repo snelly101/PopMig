@@ -746,38 +746,48 @@ public class AcceptanceTests
     [Fact]
     public async Task Global_pause_stops_all_work_and_the_safety_stop_halts_every_write_to_microsoft_365()
     {
-        var (rig, src, dst) = Abc(set: s => s with { Switches = s.Switches with { ReadState = true } });
+        var (rig, src, dst) = Abc(ReplicationPolicy.FullMirror, s => s with { Switches = s.Switches with { ReadState = true, DeletionHandling = true }, SoftDeleteGraceHours = 24 });
         await using var _ = rig;
         rig.Engine.Pause("engineer");
         var m = src.Deliver("Inbox", Mime.Build("paused"));
         var read = src.Deliver("Inbox", Mime.Build("read later"));
+        var gone = src.Deliver("Inbox", Mime.Build("deleted at the source"));
         await rig.SyncAsync();
         Assert.Equal(0, dst.Total);
         rig.Engine.Resume("engineer");
         await rig.SyncAsync();
-        Assert.Equal(2, dst.Total);
+        Assert.Equal(3, dst.Total);
+        // A deletion at the source, past its grace period: the batch is proposed and waits for the engineer.
+        src.Delete("Inbox", gone);
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        rig.Time.Advance(TimeSpan.FromHours(25));
+        await rig.SyncAsync();
+        var softDelete = rig.Count("SELECT id FROM approval WHERE kind='soft-delete' AND status='pending'");
         var foldersBefore = dst.FoldersCreated;
 
-        // The safety stop halts every write: uploads, folder creation, moves and flag changes.
+        // The safety stop halts every write: uploads, folder creation, moves, flag changes and soft deletions.
         rig.Engine.SetSafetyStop(true, "engineer");
+        rig.Engine.Correlation.DecideApproval(softDelete, true, "engineer", "customer confirmed");   // approved: would move the copy to Deleted Items
         src.Move("Inbox", m, "A");                                // would be a move (and would create the folder A)
         src.Deliver("Inbox", Mime.Build("waits for the stop"));   // would be an upload
         src.Deliver("B", Mime.Build("needs a new folder"));       // would create the folder B
         read.Flags = MailFlags.Seen;                              // would be a flag change
         await rig.SyncAsync();
         await rig.SettleAsync();
-        Assert.Equal(2, dst.AppendCalls);
+        Assert.Equal(3, dst.AppendCalls);
         Assert.Equal(0, dst.MoveCalls);
         Assert.Equal(0, dst.FlagCalls);
         Assert.Equal(foldersBefore, dst.FoldersCreated);
-        Assert.Equal(["paused", "read later"], dst.Subjects("INBOX"));
+        Assert.Equal(["deleted at the source", "paused", "read later"], dst.Subjects("INBOX"));
+        Assert.Equal(0, dst.Count("Deleted Items"));
 
         // Scanning and correlation carried on, so status is current; the work waits and nothing has failed.
         var stopped = rig.Engine.Status();
         Assert.True(stopped.SafetyStop);
         Assert.False(stopped.UpToDate);
         Assert.Equal(3, stopped.QueueLive + stopped.QueueHistorical);   // the two uploads and the flag change
-        Assert.Equal(1, stopped.QueueMoves);
+        Assert.Equal(2, stopped.QueueMoves);                            // the move and the approved soft deletion
         Assert.Equal(0, stopped.Failed);
         Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE state IN (0,4) AND attempts>0"));   // no retry budget was used
         Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE state IN (5,6)"));
@@ -787,31 +797,118 @@ public class AcceptanceTests
         Assert.Equal(["paused"], dst.Subjects("A"));
         Assert.Equal(["read later", "waits for the stop"], dst.Subjects("INBOX"));
         Assert.Equal(["needs a new folder"], dst.Subjects("B"));
+        Assert.Equal(["deleted at the source"], dst.Subjects("Deleted Items"));
         Assert.Equal(MailFlags.Seen, dst.Folders["INBOX"].Messages.Single(x => Rigs.Subject(x) == "read later").Flags);
-        Assert.Equal(4, dst.AppendCalls);
-        Assert.Equal(1, dst.MoveCalls);
+        Assert.Equal(5, dst.AppendCalls);
+        Assert.Equal(2, dst.MoveCalls);
         Assert.Equal(1, dst.FlagCalls);
     }
 
-    [Fact]
-    public async Task Safety_stop_engaged_while_a_message_is_being_read_defers_the_upload_without_writing()
+    [Theory]
+    [InlineData(false)]   // the safety stop
+    [InlineData(true)]    // the global pause
+    public async Task Stop_or_pause_engaged_while_a_message_is_being_read_defers_the_upload_without_writing(bool pause)
     {
         var (rig, src, dst) = Abc();
         await using var _ = rig;
-        src.Deliver("Inbox", Mime.Build("caught mid-way"));
+        src.Deliver("B", Mime.Build("caught mid-way"));           // its destination folder does not exist yet
         await rig.ScanAndCorrelateAsync();
         src.FetchDelay = TimeSpan.FromMilliseconds(400);
         var mailbox = rig.Store.TargetMailboxes().Single();
+        var folders = dst.FoldersCreated;
         var upload = Task.Run(() => rig.Engine.Executor.ExecuteNextAsync(mailbox, default));
         await Rigs.UntilAsync(() => src.Fetches.Now == 1);        // the operation was picked before the stop
-        rig.Engine.SetSafetyStop(true, "engineer");
+        Halt(rig, pause, true);
         await upload;
 
         Assert.Equal(0, dst.AppendCalls);
-        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM operation WHERE state=? AND attempts=0 AND reason=?", OperationState.Retryable, Executor.SafetyStopReason));
-        rig.Engine.SetSafetyStop(false, "engineer");              // releasing it lets the deferred work run at once
+        Assert.Equal(folders, dst.FoldersCreated);                // creating its folder would have been a write too
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM operation WHERE state=? AND attempts=0 AND reason=?", OperationState.Retryable, pause ? Executor.PausedReason : Executor.SafetyStopReason));
+        Halt(rig, pause, false);                                  // releasing it lets the deferred work run at once
         await rig.SyncAsync();
-        Assert.Equal(["caught mid-way"], dst.Subjects("INBOX"));
+        Assert.Equal(["caught mid-way"], dst.Subjects("B"));
+    }
+
+    private static void Halt(Rig rig, bool pause, bool on)
+    {
+        if (!pause) rig.Engine.SetSafetyStop(on, "engineer");
+        else if (on) rig.Engine.Pause("engineer");
+        else rig.Engine.Resume("engineer");
+    }
+
+    public enum LateWrite { Upload, MoveIntoNewFolder, FlagUpdate, SoftDelete }
+
+    /// <summary>
+    /// The stop or the pause is engaged at the last moment before a write: the operation was picked, holds its
+    /// folder lock and a place among the tenant's writes, and is reading the destination to prove what it is
+    /// about to write to. Nothing may be written after that read.
+    /// </summary>
+    [Theory]
+    [InlineData(LateWrite.Upload, false)]
+    [InlineData(LateWrite.Upload, true)]
+    [InlineData(LateWrite.MoveIntoNewFolder, false)]
+    [InlineData(LateWrite.MoveIntoNewFolder, true)]
+    [InlineData(LateWrite.FlagUpdate, false)]
+    [InlineData(LateWrite.FlagUpdate, true)]
+    [InlineData(LateWrite.SoftDelete, false)]
+    [InlineData(LateWrite.SoftDelete, true)]
+    public async Task Stop_or_pause_engaged_after_the_destination_was_read_still_prevents_the_write(LateWrite write, bool pause)
+    {
+        var (rig, src, dst) = Abc(ReplicationPolicy.FullMirror, s => s with { Switches = s.Switches with { ReadState = true, DeletionHandling = true }, SoftDeleteGraceHours = 24 });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("the message"));
+        if (write != LateWrite.Upload) await rig.SyncAsync();
+        OperationKind kind;
+        string lastRead;
+        switch (write)
+        {
+            case LateWrite.Upload:
+                kind = OperationKind.Upload; lastRead = "FetchIndex";             // the folder's index, read under the folder lock just before the APPEND
+                break;
+            case LateWrite.MoveIntoNewFolder:
+                src.Move("Inbox", m, "A");                                        // the destination folder A does not exist yet
+                kind = OperationKind.Move; lastRead = "FetchOne";                 // the proof that the copy is still MailBridge's own
+                break;
+            case LateWrite.FlagUpdate:
+                m.Flags = MailFlags.Seen;
+                kind = OperationKind.SyncFlags; lastRead = "FetchOne";
+                break;
+            default:
+                src.Delete("Inbox", m);
+                await rig.SyncAsync();
+                await rig.SettleAsync();
+                rig.Time.Advance(TimeSpan.FromHours(25));
+                await rig.SyncAsync();
+                rig.Engine.Correlation.DecideApproval(rig.Count("SELECT id FROM approval WHERE kind='soft-delete' AND status='pending'"), true, "engineer", "customer confirmed");
+                kind = OperationKind.SoftDelete; lastRead = "FetchOne";
+                break;
+        }
+        if (write != LateWrite.SoftDelete) await rig.ScanAndCorrelateAsync();
+        Assert.Equal(1, rig.Ops(kind, OperationState.Planned));
+        var (appends, moves, flags, folders) = (dst.AppendCalls, dst.MoveCalls, dst.FlagCalls, dst.FoldersCreated);
+
+        var engaged = false;
+        dst.BeforeRead = read =>
+        {
+            if (read != lastRead || engaged) return;
+            engaged = true;
+            Halt(rig, pause, true);
+        };
+        await rig.ExecuteAsync(D);
+        dst.BeforeRead = null;
+
+        Assert.True(engaged);                                     // the operation had got as far as reading the destination
+        Assert.Equal((appends, moves, flags, folders), (dst.AppendCalls, dst.MoveCalls, dst.FlagCalls, dst.FoldersCreated));   // and wrote nothing
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM operation WHERE kind=? AND state=? AND attempts=0 AND reason=?", kind, OperationState.Retryable, pause ? Executor.PausedReason : Executor.SafetyStopReason));
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE state IN (1,2,5,6)"));   // waiting, not in flight, uncertain, blocked or failed
+
+        Halt(rig, pause, false);
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        Assert.Equal(1, rig.Ops(kind, OperationState.Verified));
+        Assert.Equal(1, dst.Total);
+        Assert.Equal(["the message"], dst.Subjects(write switch { LateWrite.MoveIntoNewFolder => "A", LateWrite.SoftDelete => "Deleted Items", _ => "INBOX" }));
+        if (write == LateWrite.FlagUpdate) Assert.Equal(MailFlags.Seen, dst.Folders["INBOX"].Messages.Single().Flags);
     }
 
     [Fact]

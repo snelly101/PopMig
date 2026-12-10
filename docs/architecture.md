@@ -293,6 +293,13 @@ The **safety stop** halts every write to Microsoft 365: uploads, folder creation
 and flag changes. Operations wait without failing and without using their retry budget. Scanning,
 correlation and the read-only inspection of uncertain writes continue, so status stays current.
 
+The safety stop and the global pause are looked at again **immediately before every one of those
+writes**: after the operation was picked, after anything was read from the source or the destination, and
+after it waited for a folder lock or a place among the tenant's writes. Creating a folder counts as a
+write. The last look is taken in the transaction that journals the write, so nothing lies between it and
+the write but the write itself. An operation caught this way is put aside, not failed, and runs again as
+soon as the stop is released or work is resumed.
+
 ### ADR-12 Technology
 
 C# on .NET 10 LTS, WPF with MVVM (CommunityToolkit.Mvvm), SQLite (Microsoft.Data.Sqlite), MailKit/MimeKit,

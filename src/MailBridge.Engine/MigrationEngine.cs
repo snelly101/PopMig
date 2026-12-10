@@ -374,7 +374,12 @@ public sealed class MigrationEngine : IAsyncDisposable
             var s = Store.Set(setId) ?? throw new ArgumentException($"Unknown replication set '{setId}'.");
             Store.Save(s with { Paused = paused });
         }
-        else Store.GlobalPause = paused;
+        else
+        {
+            Store.GlobalPause = paused;
+            // Operations that were caught by the pause on their way to a write run straight away again.
+            if (!paused) Store.Db.Exec("UPDATE operation SET next_attempt=0 WHERE state=4 AND reason=?", Executor.PausedReason);
+        }
         Store.Audit(actor, paused ? "pause" : "resume", mappingId ?? setId ?? "all");
         Context.InvalidateMapping();
         Wake();
@@ -477,9 +482,13 @@ public sealed class MigrationEngine : IAsyncDisposable
     /// </summary>
     public void SetSafetyStop(bool on, string actor)
     {
-        Store.Settings = Store.Settings with { SafetyStop = on };
-        if (!on) Store.Db.Exec("UPDATE operation SET next_attempt=0 WHERE state=4 AND reason=?", Executor.SafetyStopReason);
-        Store.Audit(actor, on ? "safety-stop.engage" : "safety-stop.release", null);
+        // Read and written as one unit: a settings save that happens at the same moment loses nothing and changes nothing here.
+        Store.Db.Tx(() =>
+        {
+            Store.Settings = Store.Settings with { SafetyStop = on };
+            if (!on) Store.Db.Exec("UPDATE operation SET next_attempt=0 WHERE state=4 AND reason=?", Executor.SafetyStopReason);
+            Store.Audit(actor, on ? "safety-stop.engage" : "safety-stop.release", null);
+        });
         Wake();
         Changed?.Invoke();
     }

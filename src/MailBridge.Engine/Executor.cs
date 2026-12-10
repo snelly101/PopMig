@@ -36,6 +36,8 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
     public const long DefaultAppendLimitBytes = 35L * 1024 * 1024;
     /// <summary>Reason recorded on an operation that was put aside because the safety stop is engaged.</summary>
     public const string SafetyStopReason = "safety stop is engaged; nothing is written to Microsoft 365";
+    /// <summary>Reason recorded on an operation that was put aside because everything was paused while it was being prepared.</summary>
+    public const string PausedReason = "MailBridge is paused; nothing is written to Microsoft 365";
     /// <summary>Every this many picks the longest-waiting operation of a lower-priority mapping goes first, so a low priority is slower but never starved.</summary>
     public const int AgeingInterval = 8;
 
@@ -250,6 +252,19 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
 
     private Deferred SafetyStopDeferral() => new(SafetyStopReason, TimeSpan.FromSeconds(60));
 
+    /// <summary>
+    /// The safety stop and the global pause, looked at again immediately before every write to the destination:
+    /// after the operation was picked, after anything was read from either side and after it waited for a lock,
+    /// either may have been engaged. The operation is then put aside without failing and without using its retry
+    /// budget. The last look is taken in the transaction that journals the write, so nothing lies between it
+    /// and the write but the write itself.
+    /// </summary>
+    private void ThrowIfWritesHalted()
+    {
+        if (ctx.Settings.SafetyStop) throw SafetyStopDeferral();
+        if (Store.GlobalPause) throw new Deferred(PausedReason, TimeSpan.FromSeconds(60));
+    }
+
     private async Task ExecuteAsync(OperationRow op, TargetMailbox mailbox, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -262,8 +277,8 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             if (op.State == OperationState.Uncertain) await ReconcileAsync(op, mailbox, conn, ct);
             else
             {
-                // The stop may have been engaged between picking the operation and reaching this point.
-                if (ctx.Settings.SafetyStop) throw SafetyStopDeferral();
+                // The stop or the pause may have been engaged between picking the operation and reaching this point.
+                ThrowIfWritesHalted();
                 switch (op.Kind)
                 {
                     case OperationKind.Upload: await UploadAsync(op, mailbox, conn, caps, sw, ct); break;
@@ -554,7 +569,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             // is only ever held by work that is ready to write.
             using var folderLock = await LockAsync(ct, $"dst:{mailbox.Id}|{path}");
             using var tenantSlot = await ctx.EnterTenantWriteAsync(mailbox, ct);
-            if (ctx.Settings.SafetyStop) throw SafetyStopDeferral();   // engaged while the message was being read; creating the folder is a write too
+            ThrowIfWritesHalted();   // engaged while the message was being read or the lock was waited for; creating the folder is a write too
             var indexed = await index.SyncAsync(conn, mailbox.Id, path, target.Mapping.AutoCreateFolders, ct);
             if (indexed == null) { BlockForMissingFolder(op, mailbox, path); return; }
             if (op.ErrorClass == ErrorClass.FolderMissing) Store.ResolveIssues("target-folder-missing", FolderIssueScope(mailbox, path));   // it waited for this folder, and here it is
@@ -612,6 +627,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             long attempt = 0;
             var begun = Db.Tx(() =>
             {
+                ThrowIfWritesHalted();   // engaged while the destination was being read
                 var current = Store.Item(item.Id);
                 if (Store.Operation(op.Id) is not { State: OperationState.Planned or OperationState.Retryable }) return false;
                 if (current is not { State: ItemState.Present, Classified: true, Disposition: Disposition.None } || current.FolderId != item.FolderId || current.ItemId != item.ItemId) return false;
@@ -888,11 +904,12 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
 
         using var locks = await LockAsync(ct, $"dst:{mailbox.Id}|{binding.Path}", $"dst:{mailbox.Id}|{toPath}");
         using var tenantSlot = await ctx.EnterTenantWriteAsync(mailbox, ct);
-        if (ctx.Settings.SafetyStop) throw SafetyStopDeferral();
+        ThrowIfWritesHalted();
         var proof = await ProveOwnedAsync(op, item, set, binding, mailbox, conn, softDelete ? "move it to Deleted Items" : $"follow the source to '{toPath}'", ct);
         if (proof == null) return;
         binding = proof.Value.Binding;
         var current = proof.Value.Current;
+        ThrowIfWritesHalted();   // engaged while ownership was being proven; creating the folder the copy moves to is a write too
         var to = await index.SyncAsync(conn, mailbox.Id, toPath, autoCreate, ct);
         if (to == null) { BlockForMissingFolder(op, mailbox, toPath); return; }
         if (op.ErrorClass == ErrorClass.FolderMissing) Store.ResolveIssues("target-folder-missing", FolderIssueScope(mailbox, toPath));
@@ -907,6 +924,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         long attempt = 0;
         var begun = Db.Tx(() =>
         {
+            ThrowIfWritesHalted();
             if (Store.Operation(op.Id) is not { State: OperationState.Planned or OperationState.Retryable }) return false;
             if (Store.Binding(binding.Id) is not { Ownership: Ownership.Created, State: BindingState.Active } b || b.Uid != binding.Uid || !PathUtil.Equal(b.Path, binding.Path)) return false;
             attempt = Store.BeginAttempt(op.Id, JsonSerializer.Serialize(journal, Store.Json));
@@ -990,7 +1008,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
 
         using var folderLock = await LockAsync(ct, $"dst:{mailbox.Id}|{binding.Path}");
         using var tenantSlot = await ctx.EnterTenantWriteAsync(mailbox, ct);
-        if (ctx.Settings.SafetyStop) throw SafetyStopDeferral();
+        ThrowIfWritesHalted();
         var proof = await ProveOwnedAsync(op, item, set, binding, mailbox, conn, "update its read or flagged state", ct);
         if (proof == null) return;
         binding = proof.Value.Binding;
@@ -1005,6 +1023,7 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         long attempt = 0;
         var begun = Db.Tx(() =>
         {
+            ThrowIfWritesHalted();   // engaged while ownership was being proven
             if (Store.Operation(op.Id) is not { State: OperationState.Planned or OperationState.Retryable }) return false;
             attempt = Store.BeginAttempt(op.Id, JsonSerializer.Serialize(journal, Store.Json));
             return true;

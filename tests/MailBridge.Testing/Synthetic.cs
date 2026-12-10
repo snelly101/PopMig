@@ -377,6 +377,12 @@ public sealed class SyntheticMailbox
     public ConcurrencyMeter TenantWrites { get; set; } = new();
     /// <summary>Makes every write take this long, so concurrent writes overlap observably.</summary>
     public TimeSpan WriteDelay { get; set; }
+    /// <summary>
+    /// Called, outside the mailbox's lock, whenever something is about to be read from the mailbox, with the name
+    /// of the read (GetFolder, FetchIndex, ListUids, FetchMime, FetchOne). A test uses it to change the world
+    /// between a read and the write that would follow it.
+    /// </summary>
+    public Action<string>? BeforeRead { get; set; }
     /// <summary>The recoverable Deleted Items folder as the server identifies it; null models a server that does not say which folder it is.</summary>
     public string? DeletedItemsPath { get; set; } = "Deleted Items";
     public TaskCompletionSource Hang { get; private set; } = new();
@@ -475,6 +481,7 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
     public Task<DestFolderState?> GetFolderAsync(string path, CancellationToken ct)
     {
         Guard();
+        box.BeforeRead?.Invoke("GetFolder");
         lock (box.Gate) return Task.FromResult(box.Folders.TryGetValue(path, out var f) ? State(f, false) : null);
     }
 
@@ -577,18 +584,21 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
     public Task<IReadOnlyList<DestItemMeta>> FetchIndexAsync(string path, uint minUid, CancellationToken ct)
     {
         Guard();
+        box.BeforeRead?.Invoke("FetchIndex");
         lock (box.Gate) return Task.FromResult<IReadOnlyList<DestItemMeta>>(box.Folders[path].Messages.Where(m => m.Uid >= minUid).Select(Meta).ToList());
     }
 
     public Task<IReadOnlyList<uint>> ListUidsAsync(string path, CancellationToken ct)
     {
         Guard();
+        box.BeforeRead?.Invoke("ListUids");
         lock (box.Gate) return Task.FromResult<IReadOnlyList<uint>>(box.Folders.TryGetValue(path, out var f) ? f.Messages.Select(m => m.Uid).ToList() : []);
     }
 
     public Task<Stream?> FetchMimeAsync(string path, uint uid, CancellationToken ct)
     {
         Guard();
+        box.BeforeRead?.Invoke("FetchMime");
         lock (box.Gate)
         {
             var m = box.Folders.TryGetValue(path, out var f) ? f.Messages.FirstOrDefault(x => x.Uid == uid) : null;
@@ -599,6 +609,7 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
     public Task<DestItemMeta?> FetchOneAsync(string path, uint uid, CancellationToken ct)
     {
         Guard();
+        box.BeforeRead?.Invoke("FetchOne");
         lock (box.Gate)
         {
             var m = box.Folders.TryGetValue(path, out var f) ? f.Messages.FirstOrDefault(x => x.Uid == uid) : null;
