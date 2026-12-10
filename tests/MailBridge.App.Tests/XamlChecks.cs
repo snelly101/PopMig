@@ -228,6 +228,59 @@ public class XamlChecks
         Assert.True(missing.Count == 0, string.Join(Environment.NewLine, missing));
     }
 
+    /// <summary>The access key of a caption: the character after the first single underscore, upper case; null when it has none.</summary>
+    private static char? AccessKey(string caption)
+    {
+        for (var i = 0; i + 1 < caption.Length; i++)
+        {
+            if (caption[i] != '_') continue;
+            if (caption[i + 1] == '_') { i++; continue; }
+            return char.ToUpperInvariant(caption[i + 1]);
+        }
+        return null;
+    }
+
+    private static List<(string Caption, char Key)> LiteralAccessKeys(string file) =>
+        XDocument.Load(file).Descendants().Select(e => e.Attribute("Content")?.Value)
+            .Where(c => c != null && !c.StartsWith('{')).Select(c => (c!, AccessKey(c!))).Where(c => c.Item2 != null).Select(c => (c.Item1, c.Item2!.Value)).ToList();
+
+    [Fact]
+    public void An_access_key_never_means_two_things_that_can_be_pressed_at_the_same_time()
+    {
+        // Two enabled, visible controls with the same access key only pass the focus to each other: neither is carried out.
+        var shell = new ShellViewModel(new Kit().Services(new FakeGateway()));
+        var navigation = shell.Pages.Append(shell.GuideNav).Select(n => (n.AccessText, Key: AccessKey(n.AccessText))).ToList();
+        Assert.All(navigation, n => Assert.True(n.Key != null, $"'{n.AccessText}' has no access key"));
+        var main = LiteralAccessKeys(Path.Combine(AppDir, "MainWindow.xaml"));
+        // "Try again" is only offered while the agent cannot be reached, and the guide's entry only while it can (ShellViewModel.ResumeGuideCommand).
+        var alwaysThere = navigation.Select(n => (Caption: n.AccessText, Key: n.Key!.Value)).Concat(main.Where(m => m.Caption != "Try a_gain")).ToList();
+        var problems = alwaysThere.GroupBy(k => k.Key).Where(g => g.Count() > 1).Select(g => $"window: {string.Join(" and ", g.Select(k => $"'{k.Caption}'"))} share Alt+{g.Key}").ToList();
+        var retry = Assert.Single(main, m => m.Caption == "Try a_gain");
+        Assert.Equal(AccessKey(shell.GuideNav.AccessText), retry.Key);
+        Assert.False(shell.ResumeGuideCommand.CanExecute(null));               // not connected and no guide: Alt+G is "Try again" alone
+        problems.AddRange(alwaysThere.Where(k => k.Key == retry.Key && k.Caption != shell.GuideNav.AccessText).Select(k => $"window: '{k.Caption}' and '{retry.Caption}' share Alt+{k.Key}"));
+
+        var global = alwaysThere.ToDictionary(k => k.Key, k => k.Caption);
+        foreach (var file in XamlFiles().Where(f => f.Contains(Path.DirectorySeparatorChar + "Views" + Path.DirectorySeparatorChar)))
+        {
+            var keys = LiteralAccessKeys(file);
+            foreach (var group in keys.GroupBy(k => k.Key).Where(g => g.Count() > 1))
+                problems.Add($"{Rel(file)}: {string.Join(" and ", group.Select(k => $"'{k.Caption}'"))} share Alt+{group.Key}");
+            foreach (var (caption, key) in keys)
+                if (global.TryGetValue(key, out var other)) problems.Add($"{Rel(file)}: '{caption}' takes Alt+{key} away from '{other}'");
+        }
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+    }
+
+    [Fact]
+    public void A_missing_client_id_is_explained_with_the_products_own_message_not_with_an_installer_property()
+    {
+        // The engineer in front of the window cannot reinstall with a property; the message says where the id is entered.
+        Assert.DoesNotContain("ENTRA_CLIENT_ID", AppCode);
+        Assert.Contains("EntraOptions.NoClientIdMessage", AppCode);
+        Assert.DoesNotContain("ENTRA_CLIENT_ID", MailBridge.Auth.EntraOptions.NoClientIdMessage);
+    }
+
     [Fact]
     public void Interactive_controls_without_visible_text_have_an_accessible_name()
     {

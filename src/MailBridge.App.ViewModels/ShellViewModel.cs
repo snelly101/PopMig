@@ -106,7 +106,8 @@ public sealed partial class ShellViewModel : ObservableObject
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(CurrentPage))] private NavItem _current;
     public PageViewModel CurrentPage => Current.Page!;
 
-    [ObservableProperty] [NotifyPropertyChangedFor(nameof(IsConnected), nameof(IsUnavailable), nameof(IsConnecting))] private AgentConnection _connection = AgentConnection.Connecting;
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(IsConnected), nameof(IsUnavailable), nameof(IsConnecting))] [NotifyCanExecuteChangedFor(nameof(ResumeGuideCommand))]
+    private AgentConnection _connection = AgentConnection.Connecting;
     [ObservableProperty] private string? _connectionError;
     public bool IsConnected => Connection == AgentConnection.Connected;
     public bool IsUnavailable => Connection == AgentConnection.Unavailable;
@@ -116,7 +117,8 @@ public sealed partial class ShellViewModel : ObservableObject
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(TrayTooltip), nameof(TrayStatusLine), nameof(WindowTitle))] private StatusSummary _summary = StatusSummary.From(null, AgentConnection.Connecting, null);
     [ObservableProperty] private bool _isPaused;
     [ObservableProperty] private string? _closeNoticeText;
-    [ObservableProperty] [NotifyPropertyChangedFor(nameof(GuideOpen), nameof(GuideWaiting), nameof(HasGuide), nameof(GuideWaitingText))] private GuideViewModel? _guide;
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(GuideOpen), nameof(GuideWaiting), nameof(HasGuide), nameof(GuideWaitingText))] [NotifyCanExecuteChangedFor(nameof(ResumeGuideCommand))]
+    private GuideViewModel? _guide;
     /// <summary>True while a page is shown although the guide has not been finished or left.</summary>
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(GuideOpen), nameof(GuideWaiting), nameof(GuideWaitingText))] private bool _guideHidden;
     public bool HasGuide => Guide != null;
@@ -227,9 +229,13 @@ public sealed partial class ShellViewModel : ObservableObject
         await Guide.RefreshAsync();
     }
 
-    /// <summary>Back to the guide that is waiting behind a page.</summary>
-    [RelayCommand]
+    /// <summary>
+    /// Back to the guide that is waiting behind a page. Not offered without a guide or while the agent cannot be
+    /// reached: the guide can do nothing then, and its access key (Alt+G) is the one of "Try again".
+    /// </summary>
+    [RelayCommand(CanExecute = nameof(CanResumeGuide))]
     private void ResumeGuide() { if (Guide != null) GuideHidden = false; }
+    private bool CanResumeGuide => Guide != null && IsConnected;
 
     /// <summary>Leaves the guide for good (the same as its own "Leave the guide" button).</summary>
     [RelayCommand]

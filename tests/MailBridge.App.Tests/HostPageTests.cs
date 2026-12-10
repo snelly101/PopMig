@@ -49,6 +49,7 @@ public class HostPageTests
         Assert.False(shell.GuideNav.IsCurrent);
 
         // Back to the guide: where it was, and again no page is current.
+        Assert.True(shell.ResumeGuideCommand.CanExecute(null));
         shell.ResumeGuideCommand.Execute(null);
         Assert.True(shell.GuideOpen);
         Assert.False(shell.GuideWaiting);
@@ -70,6 +71,7 @@ public class HostPageTests
         Assert.False(shell.GuideWaiting);
         Assert.Equal(["dashboard"], shell.Pages.Where(p => p.IsCurrent).Select(p => p.Key));
         Assert.False(shell.GuideNav.IsCurrent);
+        Assert.False(shell.ResumeGuideCommand.CanExecute(null));                       // no guide: its entry and its access key are not offered
     }
 
     // ---- preflight, dry run and what an edit changes ----

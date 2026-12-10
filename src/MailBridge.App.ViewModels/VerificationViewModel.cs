@@ -351,8 +351,19 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
     /// The queue and the final delta together. The step is not done while a rescan that was asked for is still
     /// outstanding (<c>status.monitoring</c>) or a monitoring gap is unresolved, however empty the queue looks:
     /// the rescan is what finds the last changes.
+    /// Reads never overlap: the wizard's own refresh and "Check again" wait for each other, so what is shown always
+    /// comes from one complete reading.
     /// </summary>
     private async Task RefreshDrainAsync()
+    {
+        await _drainGate.WaitAsync();
+        try { await ReadDrainAsync(); }
+        finally { _drainGate.Release(); }
+    }
+
+    private readonly SemaphoreSlim _drainGate = new(1, 1);
+
+    private async Task ReadDrainAsync()
     {
         var s = await Agent.CallAsync<EngineStatus>(Api.Status);
         var m = await Agent.CallAsync<MonitoringView>(Api.StatusMonitoring);

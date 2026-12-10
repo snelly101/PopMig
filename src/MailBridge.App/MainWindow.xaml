@@ -57,7 +57,7 @@
                             <TextBlock Text="Status" Foreground="{DynamicResource SidebarMutedBrush}" FontSize="11" />
                         </StackPanel>
                         <TextBlock Text="{Binding Summary.Headline, Mode=OneWay}" Foreground="White" TextWrapping="Wrap" Margin="0,4,0,0"
-                                   AutomationProperties.Name="{Binding Summary.Headline, Mode=OneWay}" AutomationProperties.LiveSetting="Polite" />
+                                   AutomationProperties.Name="{Binding Summary.Headline, Mode=OneWay, TargetNullValue=''}" AutomationProperties.LiveSetting="Polite" />
                     </StackPanel>
                 </Border>
 

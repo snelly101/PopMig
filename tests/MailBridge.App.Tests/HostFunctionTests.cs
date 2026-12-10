@@ -23,7 +23,7 @@ internal static class Scenario
         return shell;
     }
 
-    public static async Task<(ShellViewModel Shell, SynItem Item)> ConfiguredAsync(HostFixture f)
+    public static async Task<(ShellViewModel Shell, SynItem Item)> ConfiguredAsync(HostFixture f, bool includeChildren = false)
     {
         f.Source.Folder("Inbox"); f.Source.Folder("Filed");
         await f.AddSourceAsync();
@@ -34,7 +34,7 @@ internal static class Scenario
         var editor = shell.Mappings.Editor!;
         await editor.Pending;
         editor.Name = "Main";
-        editor.Defaults.IncludeChildren = false;
+        editor.Defaults.IncludeChildren = includeChildren;
         foreach (var n in editor.SourceTree) n.IsChecked = true;
         editor.MapSameNameCommand.Execute(null);
         editor.Drafts.Single(d => d.SourcePath == "Inbox").TargetPath = "INBOX";
@@ -172,6 +172,15 @@ public class HostFunctionTests
         await shell.Sources.SignOutCommand.ExecuteAsync(null);
         Assert.Null(shell.Sources.Error);
         Assert.Contains(row.Id, f.Kit.SignIn.SignedOut);
+
+        // "Sign out of Microsoft everywhere" under Settings covers sources that sign in with Microsoft as well as mailboxes.
+        f.Kit.SignIn.SignedOut.Clear();
+        await shell.NavigateAsync("settings");
+        await shell.Settings.SignOutEverywhereCommand.ExecuteAsync(null);
+        Assert.Null(shell.Settings.Error);
+        Assert.Contains("every mailbox and every source account", f.Kit.Dialogs.Confirms.Last());
+        Assert.Equal([row.Id], f.Kit.SignIn.SignedOut);
+        Assert.Contains("0 mailboxes and 1 source account.", shell.Settings.Notice);
     }
 
     [Fact]
@@ -388,6 +397,69 @@ public class HostFunctionTests
         Assert.Equal(1, f.Mailbox.Count("INBOX"));                                      // the migrated message is still in the mailbox
         await f.Host!.Service.ShutdownRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.True(f.Gateway.StopRequested);                                           // and the agent is not started again
+    }
+
+    // ---- reports: what the redaction note promises ----
+
+    [Fact]
+    public async Task The_redaction_note_says_what_a_redacted_report_really_hides_and_what_it_keeps()
+    {
+        await using var f = new HostFixture();
+        f.Source.Folder("Filed/Zebra crossing");
+        await f.Gateway.CallAsync(Api.JobSet, new JobDetails { Customer = "Example Ltd", Engineer = "R. Jones", Reference = "MIG-1042" });
+        var (shell, _) = await Scenario.ConfiguredAsync(f, includeChildren: true);
+        f.Source.Deliver("Filed/Zebra crossing", Mime.Build("Zanzibar invoice 4471"), notify: true);
+        await shell.DeltaNowCommand.ExecuteAsync(null);
+        await HostFixture.WaitAsync(() => f.Mailbox.Count("Filed/Zebra crossing") == 1, "the copy in the folder below the top level");
+
+        await shell.NavigateAsync("verification");
+        var v = shell.Verification;
+        v.ExportKind = "verification";
+        v.ExportFormat = "json";
+        await v.ExportCommand.ExecuteAsync(null);
+        Assert.Null(v.Error);
+        Assert.StartsWith("Redacted report", v.Notice);
+        var redacted = File.ReadAllText(v.LastExport!);
+
+        // Hidden: the part of an address before the @, and every folder name below the top level.
+        var note = VerificationViewModel.RedactionNoteText;
+        Assert.Contains("the part of every mail address before the @", note);
+        Assert.DoesNotContain("sales@old.example", redacted);
+        Assert.DoesNotContain("sales@new.example", redacted);
+        Assert.Contains("every folder name below the top level", note);
+        Assert.DoesNotContain("Zebra crossing", redacted);
+        // Kept: mail domains, top-level folder names, the customer, engineer, reference and set names.
+        Assert.Contains("Mail domains, top-level folder names, the customer, engineer, reference and replication set names", note);
+        Assert.Contains("@old.example", redacted);
+        Assert.Contains("@new.example", redacted);
+        Assert.Contains("Filed/Folder-", redacted);
+        Assert.Contains("Example Ltd", redacted);
+        Assert.Contains("R. Jones", redacted);
+        Assert.Contains("MIG-1042", redacted);
+        Assert.Contains("Main", redacted);
+        // The device and the Windows user are tokens too.
+        Assert.Contains("the device name and the Windows user", note);
+        Assert.Contains("Device-", redacted);
+        Assert.Contains("User-", redacted);
+        // Subjects are in no report at all.
+        Assert.Contains("Message subjects and message identifiers are left out of every report", note);
+        Assert.DoesNotContain("Zanzibar", redacted);
+        // The note does not promise secrecy it cannot give.
+        Assert.Contains("pseudonymisation for sharing, not encryption", note);
+
+        // The full report is only written after the confirmation, and shows what the redacted one hides (still no subjects).
+        v.ExportFull = true;
+        f.Kit.Dialogs.ConfirmAnswer = false;
+        var before = v.LastExport;
+        await v.ExportCommand.ExecuteAsync(null);
+        Assert.Equal(before, v.LastExport);
+        f.Kit.Dialogs.ConfirmAnswer = true;
+        await v.ExportCommand.ExecuteAsync(null);
+        Assert.StartsWith("Full (unredacted) report", v.Notice);
+        var full = File.ReadAllText(v.LastExport!);
+        Assert.Contains("sales@old.example", full);
+        Assert.Contains("Zebra crossing", full);
+        Assert.DoesNotContain("Zanzibar", full);
     }
 
     // ---- settings against the real agent ----

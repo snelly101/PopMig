@@ -48,7 +48,7 @@
                         <Button Content="{Binding EnableText, Mode=OneWay}" Command="{Binding ToggleEnabledCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
                                 ToolTip="Nothing is written to a disabled mailbox until it is enabled again. Nothing is removed." />
                         <Button Content="Test _connection" Command="{Binding TestCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
-                        <Button Content="Write _test…" Command="{Binding RunProbeCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                        <Button Content="_Write test…" Command="{Binding RunProbeCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
                                 ToolTip="Asks for your consent, then tests in a separate test folder that MailBridge may create folders and store, change and move a message in this mailbox." />
                         <Button Content="Remove…" Command="{Binding RemoveCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
                                 ToolTip="Removes the mailbox from MailBridge only. Refused while folder mappings use it." />
