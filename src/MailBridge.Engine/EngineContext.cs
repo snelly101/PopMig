@@ -163,6 +163,31 @@ public sealed class EngineContext : IAsyncDisposable
     /// <summary>Folders whose listing is being fetched right now (folder row id to number of scans).</summary>
     public ConcurrentDictionary<long, int> ScansInProgress { get; } = new();
 
+    private readonly ConcurrentDictionary<long, (int Failures, DateTimeOffset Until)> _unreadable = new();
+
+    /// <summary>
+    /// A source folder could not be listed although its account answers. The folder backs off by itself: it is
+    /// tried again after one poll interval, then two, four and so on, up to the reconciliation interval. Like
+    /// the circuit breakers this is kept in memory; after a restart the folder is simply tried again.
+    /// Returns when the next attempt is due.
+    /// </summary>
+    public DateTimeOffset FolderFailed(long folderId)
+    {
+        var s = Settings;
+        var failures = _unreadable.TryGetValue(folderId, out var known) ? known.Failures + 1 : 1;
+        var longest = Math.Max(s.LightReconcileSeconds, s.IncrementalPollSeconds);
+        var wait = Math.Min(longest, Math.Max(1, s.IncrementalPollSeconds) * Math.Pow(2, Math.Min(failures - 1, 16)));
+        var until = Now.AddSeconds(wait);
+        _unreadable[folderId] = (failures, until);
+        return until;
+    }
+
+    /// <summary>The folder answered: it is no longer backing off. Returns true when it had been.</summary>
+    public bool FolderListed(long folderId) => _unreadable.TryRemove(folderId, out _);
+
+    /// <summary>True while a folder that could not be listed is waiting for its next attempt.</summary>
+    public bool FolderBackingOff(long folderId, DateTimeOffset now) => _unreadable.TryGetValue(folderId, out var known) && now < known.Until;
+
     /// <summary>
     /// Ask for the next correlation pass to look through the whole inventory for in-scope items that have
     /// neither a destination copy nor an operation. Raised by anything that can leave such an item behind.

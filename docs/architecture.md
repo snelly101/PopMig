@@ -311,6 +311,16 @@ sources checked are in [compatibility.md](compatibility.md) and
 - **Incomplete listings prove nothing about absence.** What was listed is migrated; the folder is listed
   again at the reconciliation interval (with a change notification, not more often than the poll
   interval), and issue `listing-incomplete` stays open until a complete listing succeeds.
+- **A folder that cannot be listed does not stop its account.** A listing that fails for a reason that may
+  be the folder's own (no permission any more, a damaged folder) is the outcome of that one scan: the cycle
+  goes on to the other folders, and a failure in a folder that is served between the pages of a long
+  inventory does not end that inventory. Sign-in failures and throttling are always the account's and end
+  the cycle. When two folders in a row fail, or nothing else of the account answered in the whole cycle,
+  the account is asked once (a folder discovery): if it does not answer either, the account is reported as
+  unavailable and no folder is blamed. Otherwise the folder is reported (issue `source-folder-unreadable`,
+  an error that blocks cutover until a listing succeeds or the engineer acknowledges it), keeps its scan
+  request, and backs off by itself: it is tried again after one poll interval, then two, four and so on, up
+  to the reconciliation interval. Nothing is concluded about its mail in the meantime.
 - **The reconciliation listing is due by the last listing that was really fetched.** A poll answered by an
   unchanged change token confirms presence but does not postpone it.
 - **A folder that cannot hold mail** (a calendar folder, an IMAP container that cannot be selected) is

@@ -136,6 +136,8 @@ public sealed class MigrationEngine : IAsyncDisposable
         var targets = Context.TargetsFor(folder);
         if (targets.Count == 0) return null;
         if (force) return "delta";
+        // A folder that could not be listed waits for its own next attempt, notified or not.
+        if (Context.FolderBackingOff(folder.Id, now)) return null;
         var s = Context.Settings;
         var sinceAttempt = now - (folder.LastScanStarted ?? DateTimeOffset.MinValue);
         if (folder.IncompleteSince != null)
@@ -165,9 +167,35 @@ public sealed class MigrationEngine : IAsyncDisposable
         try
         {
             var now = Context.Now;
+            // One folder that cannot be listed must not keep the others from being read. A failed listing is
+            // noted, the cycle goes on, and the folder is reported and backs off by itself once it is clear
+            // that the account answers. Whether it does is asked once (a folder discovery) when two folders in a
+            // row fail, or when nothing else answered in the whole cycle: if it does not, the failure is the
+            // account's, and is handled as one below.
+            var answered = false;
+            var askedAccount = false;
+            var failedInARow = 0;
+            var unreadable = new Dictionary<long, (FolderRow Folder, string Error)>();
+            async Task NoteAsync(FolderRow scanned, ScanOutcome outcome)
+            {
+                if (outcome.Error == null)
+                {
+                    if (outcome.Ran) { answered = true; failedInARow = 0; unreadable.Remove(scanned.Id); }
+                    return;
+                }
+                unreadable[scanned.Id] = (scanned, outcome.Error);
+                if (++failedInARow < 2 || askedAccount) return;
+                askedAccount = true;
+                await Scanner.DiscoverAsync(account, ct);
+                answered = true;
+            }
+
             var discovered = long.TryParse(Store.GetMeta("discovered:" + account.Id), out var d) ? DateTimeOffset.FromUnixTimeMilliseconds(d) : (DateTimeOffset?)null;
             if (forceAll || discovered == null || Store.GetMeta("rediscover:" + account.Id) == "1" || now - discovered.Value >= TimeSpan.FromSeconds(s.FolderDiscoverySeconds))
+            {
                 await Scanner.DiscoverAsync(account, ct);
+                answered = true;
+            }
 
             // Each folder gets one turn per cycle: folders with a change notification first, then by staleness.
             // Before every turn the notifications are looked at again, so one that arrives while another folder is
@@ -181,7 +209,9 @@ public sealed class MigrationEngine : IAsyncDisposable
             var extraTurn = false;
             List<long> Notified() => Store.Db.Query("SELECT id FROM source_folder WHERE account_id=? AND hint=1 AND present=1 AND selectable=1 ORDER BY IFNULL(last_scan_started,0), id", r => r.L(0), account.Id)
                 .Where(inScope.Contains).ToList();
-            bool Settled(long id) => nothingDue.TryGetValue(id, out var wasNotified) && wasNotified;
+            // A notified folder is settled for this cycle when it was looked at and had nothing due, or when it could
+            // not be listed: its request stands, but it is not tried again and again between the other folders' turns.
+            bool Settled(long id) => unreadable.ContainsKey(id) || (nothingDue.TryGetValue(id, out var wasNotified) && wasNotified);
 
             while (true)
             {
@@ -209,9 +239,14 @@ public sealed class MigrationEngine : IAsyncDisposable
                 {
                     foreach (var id in Notified())
                     {
-                        if (id == pick || Store.Folder(id) is not { LastCompleteStarted: not null } f || DueScan(f, false, Context.Now) is not { } due) continue;
+                        if (id == pick || unreadable.ContainsKey(id)) continue;   // one that could not be listed in this cycle is not tried again in it
+                        if (Store.Folder(id) is not { LastCompleteStarted: not null } f || DueScan(f, false, Context.Now) is not { } due) continue;
                         // Never wait here for a folder another pass is reading: that pass may be waiting for this one.
-                        if (await Scanner.ScanFolderIfFreeAsync(account, f, due, token) is not { Ran: true } o) continue;
+                        var o = await Scanner.ScanFolderIfFreeAsync(account, f, due, token);
+                        // A notified folder that cannot be listed has had its turn too; its failure is the cycle's to judge.
+                        if (o.Error != null) { served.Add(id); unreadable[f.Id] = (f, o.Error); continue; }
+                        if (!o.Ran) continue;
+                        answered = true;
                         served.Add(id);
                         progressed |= o.Added + o.Vanished > 0;
                         if (o.Added + o.Vanished > 0) Wake();
@@ -221,6 +256,12 @@ public sealed class MigrationEngine : IAsyncDisposable
                     ? await Scanner.PollFolderAsync(account, folder, ct, ServeNotifiedAsync)
                     : await Scanner.ScanFolderAsync(account, folder, kind, ct, ServeNotifiedAsync);
                 progressed |= outcome.Added + outcome.Vanished > 0;
+                await NoteAsync(folder, outcome);
+            }
+            if (unreadable.Count > 0)
+            {
+                if (!answered) await Scanner.DiscoverAsync(account, ct);   // nothing else answered: is the account there at all?
+                foreach (var (unread, error) in unreadable.Values) Scanner.ReportUnreadable(account, unread, error);
             }
             breaker.Success();
             Store.SetSourceStatus(account.Id, "connected", null);

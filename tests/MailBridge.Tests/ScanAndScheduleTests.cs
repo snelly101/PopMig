@@ -420,6 +420,115 @@ public class ScanAndScheduleTests
         Assert.True(rig.Engine.Status().UpToDate);
     }
 
+    [Fact]
+    public async Task Folder_that_cannot_be_listed_backs_off_by_itself_is_reported_and_keeps_no_other_folder_waiting()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        src.Deliver("C", Mime.Build("in C before it broke"));
+        await rig.SyncAsync();
+        var account = rig.Store.SourceAccounts().Single();
+        var c = src.Folder("C");
+        c.FailListing = true;                                    // no permission any more, or a damaged folder; the account itself is fine
+        src.Notify("C");
+
+        // An hour of the scheduler's own cycles, nothing forced, with new mail arriving in the Inbox on the way.
+        for (var minute = 1; minute <= 60; minute++)
+        {
+            rig.Time.AdvanceSeconds(61);
+            if (minute == 3) src.Deliver("Inbox", Mime.Build("new mail"), received: rig.Time.GetUtcNow());
+            await rig.Engine.AccountCycleAsync(account, false, default);
+            await rig.Engine.CorrelateAsync(default);
+            await rig.ExecuteAsync(D);
+            if (minute == 3) Assert.Equal(["new mail"], dst.Subjects("INBOX"));   // seen at the very next poll, as if nothing were wrong with C
+        }
+
+        Assert.InRange(c.FailedListings, 6, 8);                  // one, two, four, eight, then fifteen minutes apart: not once a minute
+        var issue = Assert.Single(rig.Store.Issues(), i => i.Code == "source-folder-unreadable");
+        Assert.Equal(IssueSeverity.Error, issue.Severity);
+        Assert.Equal(c.FailedListings, issue.Occurrences);
+        Assert.Contains("'C'", issue.Message);
+        Assert.Contains("still read", issue.Message);
+        var status = rig.Engine.Status();
+        Assert.Equal("connected", status.Sources.Single().State);   // the account is not called unavailable because of one folder
+        Assert.Equal(BreakerState.Closed, rig.Engine.Context.SourceBreaker(S).State);
+        Assert.Equal(0, rig.OpenIssues("source-unavailable"));
+        Assert.False(status.UpToDate);                           // but a folder that cannot be read is a blind spot, and status says so
+        Assert.Equal(1, status.PendingRescans);
+        Assert.Equal("NotReady", status.CutoverReadiness);
+        Assert.True(src.Folder("Inbox").Listings >= 4);          // the others kept being reconciled all along
+
+        c.FailListing = false;                                   // repaired at the source
+        src.Deliver("C", Mime.Build("arrived while C could not be read"));
+        rig.Time.AdvanceSeconds(rig.Store.Settings.LightReconcileSeconds + 1);
+        await rig.Engine.RunUntilIdleAsync(forceScan: false, default);
+        Assert.Equal(0, rig.OpenIssues("source-folder-unreadable"));
+        Assert.Equal(["arrived while C could not be read", "in C before it broke"], dst.Subjects("C"));
+        Assert.True(rig.Engine.Status().UpToDate);
+    }
+
+    [Fact]
+    public async Task When_the_account_itself_does_not_answer_it_is_reported_as_unavailable_and_no_folder_is_blamed()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        src.Deliver("Inbox", Mime.Build("one"));
+        await rig.SyncAsync();
+        var account = rig.Store.SourceAccounts().Single();
+
+        src.Unavailable = true;                                  // the whole store is disconnected; folder discovery is not due yet
+        rig.Time.AdvanceSeconds(61);
+        await rig.Engine.AccountCycleAsync(account, false, default);
+        Assert.Equal(0, rig.OpenIssues("source-folder-unreadable"));
+        Assert.Equal(1, rig.OpenIssues("source-unavailable"));
+        Assert.Equal("unavailable", rig.Engine.Status().Sources.Single().State);
+        Assert.Equal(BreakerState.Open, rig.Engine.Context.SourceBreaker(S).State);
+
+        src.Unavailable = false;
+        src.Deliver("Inbox", Mime.Build("two"));
+        rig.Time.Advance(TimeSpan.FromMinutes(2));
+        await rig.Engine.RunUntilIdleAsync(forceScan: false, default);   // no folder had started to back off: all are read at once
+        Assert.Equal(["one", "two"], dst.Subjects("INBOX"));
+        Assert.Equal(0, rig.OpenIssues("source-unavailable"));
+        Assert.Equal("connected", rig.Engine.Status().Sources.Single().State);
+    }
+
+    [Fact]
+    public async Task Failure_in_a_folder_served_between_the_pages_of_a_long_inventory_does_not_end_that_inventory()
+    {
+        var (rig, src, dst) = Rigs.Single();
+        await using var _ = rig;
+        src.Deliver("Inbox", Mime.Build("before"));
+        await rig.SyncAsync();
+
+        const int archived = ScanService.MetadataPage * 2 + 10;
+        src.Folder("Archive");
+        for (var i = 0; i < archived; i++) src.Deliver("Archive", Mime.Build($"archived {i}"));
+        rig.Map("s", S, "Archive", D, "Archive");
+        var broke = false;
+        src.MetadataPageRead = (path, _) =>
+        {
+            if (path != "Archive" || broke) return;
+            broke = true;
+            src.Folder("Inbox").FailListing = true;              // the Inbox is notified while Archive is being read, and cannot be listed
+            src.Deliver("Inbox", Mime.Build("urgent"), received: rig.Time.GetUtcNow(), notify: true);
+        };
+        await rig.Engine.AccountCycleAsync(rig.Store.SourceAccounts().Single(), true, default);
+        src.MetadataPageRead = null;
+
+        Assert.Equal(1, src.Folder("Inbox").FailedListings);     // it was served between two pages of Archive, and failed
+        Assert.Equal(archived, rig.Count("SELECT COUNT(*) FROM tracked_item i JOIN source_folder f ON f.id=i.folder_id WHERE f.path='Archive'"));
+        Assert.NotNull(rig.Store.Folders().Single(f => f.Path == "Archive").LastCompleteStarted);   // Archive's inventory ran to its end
+        Assert.Equal(1, rig.OpenIssues("source-folder-unreadable"));
+
+        src.Folder("Inbox").FailListing = false;
+        rig.Time.AdvanceSeconds(61);
+        await rig.SyncAsync();
+        Assert.Equal(["before", "urgent"], dst.Subjects("INBOX"));
+        Assert.Equal(archived, dst.Count("Archive"));
+        Assert.Equal(0, rig.OpenIssues("source-folder-unreadable"));
+    }
+
     // ---- new mail is not kept waiting by an inventory -----------------------------------------------------------
 
     [Fact]

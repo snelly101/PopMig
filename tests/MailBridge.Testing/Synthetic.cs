@@ -92,6 +92,10 @@ public sealed class SynFolder
     public string Epoch { get; set; } = "1";
     public List<SynItem> Items { get; } = [];
     public bool IncompleteListing { get; set; }
+    /// <summary>Listing this one folder fails (no permission any more, a damaged folder) while the account itself is fine.</summary>
+    public bool FailListing { get; set; }
+    /// <summary>How many times listing the folder was attempted and failed because of <see cref="FailListing"/>.</summary>
+    public int FailedListings { get; internal set; }
     /// <summary>Hidden from folder discovery (permission loss).</summary>
     public bool Hidden { get; set; }
     /// <summary>False models a folder that holds no mail: a calendar folder, an IMAP container that cannot be selected.</summary>
@@ -265,6 +269,11 @@ public sealed class SyntheticSource(SyntheticStore store, SourceKind kind = Sour
         lock (store.Gate)
         {
             folder = Find(folderId);
+            if (folder.FailListing)
+            {
+                folder.FailedListings++;
+                throw new IOException("synthetic: this folder cannot be opened");
+            }
             folder.Listings++;
             store.ListingLog.Add(folder.Path);
             var items = folder.IncompleteListing ? folder.Items.Take(folder.Items.Count / 2) : folder.Items;

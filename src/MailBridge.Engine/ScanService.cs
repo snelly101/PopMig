@@ -4,7 +4,9 @@ using MailBridge.Storage;
 
 namespace MailBridge.Engine;
 
-public sealed record ScanOutcome(bool Ran, bool Complete, int Added, int Vanished, string? Error);
+/// <param name="Error">Set when the folder could not be listed. The scan then did not run, the request for it stands, and nothing was concluded.</param>
+/// <param name="ErrorClass">The <see cref="Core.ErrorClass"/> of that failure.</param>
+public sealed record ScanOutcome(bool Ran, bool Complete, int Added, int Vanished, string? Error, string? ErrorClass = null);
 
 /// <summary>
 /// Reads source folders (metadata only) and turns each listing into durable observations:
@@ -210,12 +212,13 @@ public sealed class ScanService(EngineContext ctx)
                 var startSeq = Store.NextSeq();
                 string? token;
                 try { token = await tokens.GetChangeTokenAsync(current.ProviderId, ct); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { return Fail(current, ex); }
+                catch (Exception ex) when (ex is not OperationCanceledException && !IsAccountFault(ex)) { return Fail(current, ex); }
                 if (token != null && token == current.StatusToken)
                 {
                     // Same item set as the last complete listing: every tracked item is confirmed present as of now.
                     // last_listed is deliberately left alone, so the periodic reconciliation listing still becomes due.
                     Store.Db.Exec("UPDATE source_folder SET last_scan_started=?, last_complete_started=?, last_complete_finished=?, start_seq=?, finish_seq=?, last_error=NULL WHERE id=?", started, started, ctx.Now, startSeq, Store.NextSeq(), current.Id);
+                    if (ctx.FolderListed(current.Id)) Store.ResolveIssues("source-folder-unreadable", FolderScope(current));
                     return new ScanOutcome(true, true, 0, 0, null);
                 }
             }
@@ -226,10 +229,30 @@ public sealed class ScanService(EngineContext ctx)
     {
         // Unknown is unknown: record the failure, change no item state, infer nothing.
         Store.Db.Exec("UPDATE source_folder SET last_error=? WHERE id=?", Describe(ex), folder.Id);
-        return new ScanOutcome(false, false, 0, 0, Describe(ex));
+        return new ScanOutcome(false, false, 0, 0, Describe(ex), ErrorClass.Classify(ex));
     }
 
     public static string Describe(Exception ex) => $"{ex.GetType().Name}: {ex.Message}";
+
+    /// <summary>
+    /// Failures that are always about the account, never about one folder: sign-in is needed, or the server asked
+    /// to slow down. They end the account's cycle. Anything else may be the folder's own problem (no permission,
+    /// a damaged folder), so the scan reports it as its outcome and the cycle goes on to the other folders.
+    /// </summary>
+    private static bool IsAccountFault(Exception ex) => ErrorClass.Classify(ex) is ErrorClass.Auth or ErrorClass.Throttled;
+
+    /// <summary>
+    /// A folder could not be listed while its account answers: say so, and let the folder back off by itself.
+    /// Called by the account's cycle once it knows that the failure is the folder's and not the account's.
+    /// </summary>
+    public void ReportUnreadable(SourceAccount account, FolderRow folder, string error)
+    {
+        var again = ctx.FolderFailed(folder.Id);
+        Store.RaiseIssue(IssueSeverity.Error, "source-folder-unreadable", FolderScope(folder),
+            $"Folder '{folder.Path}' of '{account.Name}' could not be listed: {error}. The other folders of the account are still read. Nothing is concluded about this folder while it cannot be read: no moves out of it, no deletions, and new mail in it is not seen.",
+            "MailBridge tries the folder again by itself, at growing intervals up to the reconciliation interval. Check the folder and the permissions on it at the source. If it is no longer wanted, remove it from the mapping.");
+        ctx.Log.Write("warn", $"source folder {folder.Id} of account {account.Id} could not be listed; next attempt at {again:u}");
+    }
 
     /// <summary>
     /// List one folder and record what changed. <paramref name="betweenPages"/> is called after each committed
@@ -348,7 +371,13 @@ public sealed class ScanService(EngineContext ctx)
                                     p.Known.Add(meta.ItemId);
                                 }
                         });
-                    if (betweenPages != null) await betweenPages(ct);
+                    if (betweenPages != null)
+                    {
+                        // What is done between two pages concerns other folders. Whatever goes wrong there is not a
+                        // failure of this inventory and must not end it.
+                        try { await betweenPages(ct); }
+                        catch (Exception ex) when (ex is not OperationCanceledException) { ctx.Log.Write("warn", $"work between two pages of folder {folder.Id} failed: {ex.GetType().Name}"); }
+                    }
                 }
             }
         }
@@ -361,10 +390,13 @@ public sealed class ScanService(EngineContext ctx)
         }
         catch (Exception ex)
         {
+            // The request for this scan stands. Pages already committed are kept; nothing is concluded.
             db.Exec("UPDATE scan SET finished=?, error=? WHERE id=?", ctx.Now, Describe(ex), gen);
             db.Exec("UPDATE source_folder SET hint=1 WHERE id=?", folder.Id);
-            Fail(folder, ex);
-            throw;
+            var failed = Fail(folder, ex);
+            if (IsAccountFault(ex)) throw;
+            // Possibly this folder's own problem: the caller is told, and goes on to the other folders.
+            return failed;
         }
 
         var finished = ctx.Now;
@@ -395,6 +427,8 @@ public sealed class ScanService(EngineContext ctx)
         var added = passes.Sum(p => p.Added);
         var vanished = passes.Sum(p => p.Vanished);
         var scope = FolderScope(folder);
+        ctx.FolderListed(folder.Id);                             // it answered: whatever kept it from being read is over
+        Store.ResolveIssues("source-folder-unreadable", scope);
         if (listing.Complete && !superseded)
         {
             Store.ResolveIssues("listing-incomplete", scope);
