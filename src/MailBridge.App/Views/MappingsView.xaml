@@ -37,11 +37,11 @@
                               AutomationProperties.Name="Replication sets">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="Replication set" Binding="{Binding Name, Mode=OneWay}" Width="2*" MinWidth="150" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="Policy" Binding="{Binding Policy, Mode=OneWay}" Width="118" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Policy" Binding="{Binding Policy, Mode=OneWay}" Width="118" MinWidth="118" ElementStyle="{StaticResource Cell}" />
                             <DataGridTextColumn Header="Changes followed" Binding="{Binding Switches, Mode=OneWay}" Width="2.4*" MinWidth="160" ElementStyle="{StaticResource WrapCell}" />
-                            <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="90" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="Mappings" Binding="{Binding MappingCount, Mode=OneWay}" Width="96" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Revision" Binding="{Binding Revision, Mode=OneWay}" Width="90" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="90" MinWidth="90" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Mappings" Binding="{Binding MappingCount, Mode=OneWay}" Width="96" MinWidth="96" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Revision" Binding="{Binding Revision, Mode=OneWay}" Width="90" MinWidth="90" ElementStyle="{StaticResource NumCell}" />
                         </DataGrid.Columns>
                     </DataGrid>
                     <DockPanel Grid.Row="2" Margin="0,10,0,6">
@@ -67,11 +67,11 @@
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
                             <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" MinWidth="180" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="History" Binding="{Binding Scope, Mode=OneWay}" Width="170" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="History" Binding="{Binding Scope, Mode=OneWay}" Width="170" MinWidth="170" ElementStyle="{StaticResource Cell}" />
                             <DataGridTextColumn Header="Options" Binding="{Binding Options, Mode=OneWay}" Width="1.5*" MinWidth="150" ElementStyle="{StaticResource WrapCell}" />
-                            <DataGridTextColumn Header="Priority" Binding="{Binding Priority, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Progress" Binding="{Binding Progress, Mode=OneWay}" Width="132" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="96" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Priority" Binding="{Binding Priority, Mode=OneWay}" Width="84" MinWidth="84" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Progress" Binding="{Binding Progress, Mode=OneWay}" Width="132" MinWidth="132" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="96" MinWidth="96" ElementStyle="{StaticResource Cell}" />
                         </DataGrid.Columns>
                     </DataGrid>
                     <TextBlock Grid.Row="4" Text="{Binding PriorityHelp, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />

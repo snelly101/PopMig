@@ -172,8 +172,8 @@
                                       Visibility="{Binding Tests.Count, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
                                 <DataGrid.Columns>
                                     <DataGridTextColumn Header="Account" Binding="{Binding Account, Mode=OneWay}" Width="1.4*" MinWidth="170" ElementStyle="{StaticResource Cell}" />
-                                    <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="124" ElementStyle="{StaticResource Cell}" />
-                                    <DataGridTemplateColumn Header="Result" Width="110" SortMemberPath="Result">
+                                    <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="124" MinWidth="124" ElementStyle="{StaticResource Cell}" />
+                                    <DataGridTemplateColumn Header="Result" Width="110" MinWidth="110" SortMemberPath="Result">
                                         <DataGridTemplateColumn.CellTemplate>
                                             <DataTemplate>
                                                 <TextBlock Text="{Binding Result, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Ok, Mode=OneWay}" />

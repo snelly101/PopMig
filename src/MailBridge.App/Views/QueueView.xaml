@@ -57,7 +57,7 @@
 
                 <DataGrid Grid.Row="4" x:Name="OperationsGrid" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" FrozenColumnCount="2" AutomationProperties.Name="Operations">
                     <DataGrid.Columns>
-                        <DataGridTemplateColumn Header="Tick" Width="56" CanUserResize="False">
+                        <DataGridTemplateColumn Header="Tick" Width="56" MinWidth="56" CanUserResize="False">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <CheckBox IsChecked="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource CellTick}"
@@ -65,7 +65,7 @@
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
-                        <DataGridTemplateColumn Header="Operation" Width="108" SortMemberPath="Kind">
+                        <DataGridTemplateColumn Header="Operation" Width="108" MinWidth="108" SortMemberPath="Kind">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                     <StackPanel Margin="6,3" VerticalAlignment="Center">
@@ -75,7 +75,7 @@
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
-                        <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="134" ElementStyle="{StaticResource WrapCell}" />
+                        <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="134" MinWidth="134" ElementStyle="{StaticResource WrapCell}" />
                         <DataGridTemplateColumn Header="Source" Width="1.3*" MinWidth="160" SortMemberPath="Source">
                             <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
@@ -97,8 +97,8 @@
                                 </DataTemplate>
                             </DataGridTemplateColumn.CellTemplate>
                         </DataGridTemplateColumn>
-                        <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="82" ElementStyle="{StaticResource NumCell}" />
-                        <DataGridTextColumn Header="Age" Binding="{Binding Age, Mode=OneWay}" Width="82" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="82" MinWidth="82" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn Header="Age" Binding="{Binding Age, Mode=OneWay}" Width="82" MinWidth="82" ElementStyle="{StaticResource NumCell}" />
                         <DataGridTextColumn x:Name="SubjectColumn" Header="Subject" Binding="{Binding Subject, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
                         <!-- What happens next and when, and why the operation is in this state. -->
                         <DataGridTemplateColumn Header="Next action and reason" Width="2.6*" MinWidth="250" SortMemberPath="NextAction">
@@ -130,11 +130,11 @@
                         <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Approvals, Mode=OneWay}" SelectedItem="{Binding SelectedApproval, Mode=TwoWay}"
                                   Height="100" AutomationProperties.Name="Approvals">
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="Kind" Binding="{Binding Kind, Mode=OneWay}" Width="150" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Kind" Binding="{Binding Kind, Mode=OneWay}" Width="150" MinWidth="150" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="Replication set" Binding="{Binding Set, Mode=OneWay}" Width="1.1*" MinWidth="136" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="What" Binding="{Binding Summary, Mode=OneWay}" Width="3*" MinWidth="220" ElementStyle="{StaticResource WrapCell}" />
-                                <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="76" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Raised" Binding="{Binding Created, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="76" MinWidth="76" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Raised" Binding="{Binding Created, Mode=OneWay}" Width="140" MinWidth="140" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTemplateColumn Header="Status" Width="1.4*" MinWidth="190" SortMemberPath="Status">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>

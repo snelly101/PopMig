@@ -65,20 +65,20 @@
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="112" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTemplateColumn Header="State" Width="124" SortMemberPath="State">
+                            <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="112" MinWidth="112" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTemplateColumn Header="State" Width="124" MinWidth="124" SortMemberPath="State">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <TextBlock Text="{Binding State, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding StateKey, Mode=OneWay}" />
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTextColumn Header="Sign-in" Binding="{Binding SignIn, Mode=OneWay}" Width="128" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="Folders" Binding="{Binding Folders, Mode=OneWay}" Width="78" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="76" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Copied" Binding="{Binding Copied, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Sign-in" Binding="{Binding SignIn, Mode=OneWay}" Width="128" MinWidth="128" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" MinWidth="140" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Folders" Binding="{Binding Folders, Mode=OneWay}" Width="78" MinWidth="78" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="76" MinWidth="76" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="84" MinWidth="84" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Copied" Binding="{Binding Copied, Mode=OneWay}" Width="84" MinWidth="84" ElementStyle="{StaticResource NumCell}" />
                         </DataGrid.Columns>
                     </DataGrid>
                     <TextBlock Grid.Row="2" Style="{StaticResource Muted}" Margin="0,4,0,0"

@@ -353,6 +353,10 @@ public class XamlChecks
                     problems.Add($"{where} has width '{width}'");
                 else
                 {
+                    // Seen on Windows: when the window is narrow a table takes width away from fixed columns too, down to
+                    // their minimum (20 by default), and headers vanish. A fixed column therefore states its minimum.
+                    if (!double.TryParse(c.Attribute("MinWidth")?.Value, System.Globalization.CultureInfo.InvariantCulture, out var floor) || floor < fixedWidth)
+                        problems.Add($"{where} has a fixed width of {fixedWidth} but no MinWidth as large, so the table may squeeze it");
                     // The header must fit: about 7.5 pixels a character in the semi-bold header, plus the room the theme keeps for the sort arrow.
                     var header = c.Attribute("Header")?.Value ?? "";
                     if (header.Length * 7.5 + 22 > fixedWidth) problems.Add($"{where} is {fixedWidth} wide, too narrow for its header");

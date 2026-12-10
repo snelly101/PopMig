@@ -39,7 +39,7 @@
         <TextBlock DockPanel.Dock="Bottom" Text="{Binding Summary, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" AutomationProperties.LiveSetting="Polite" />
         <DataGrid x:Name="ActivityGrid" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" MinHeight="120" AutomationProperties.Name="Activity">
             <DataGrid.Columns>
-                <DataGridTextColumn Header="Time" Binding="{Binding At, Mode=OneWay}" Width="164" ElementStyle="{StaticResource Cell}" />
+                <DataGridTextColumn Header="Time" Binding="{Binding At, Mode=OneWay}" Width="164" MinWidth="164" ElementStyle="{StaticResource Cell}" />
                 <DataGridTemplateColumn Header="Account and folder" Width="1.5*" MinWidth="180" SortMemberPath="Account">
                     <DataGridTemplateColumn.CellTemplate>
                         <DataTemplate>
@@ -52,10 +52,10 @@
                         </DataTemplate>
                     </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
-                <DataGridTextColumn Header="Action" Binding="{Binding Action, Mode=OneWay}" Width="128" ElementStyle="{StaticResource Cell}" />
-                <DataGridTextColumn Header="Outcome" Binding="{Binding Outcome, Mode=OneWay}" Width="106" ElementStyle="{StaticResource Cell}" />
-                <DataGridTextColumn Header="Duration" Binding="{Binding Duration, Mode=OneWay}" Width="90" ElementStyle="{StaticResource NumCell}" />
-                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="86" ElementStyle="{StaticResource NumCell}" />
+                <DataGridTextColumn Header="Action" Binding="{Binding Action, Mode=OneWay}" Width="128" MinWidth="128" ElementStyle="{StaticResource Cell}" />
+                <DataGridTextColumn Header="Outcome" Binding="{Binding Outcome, Mode=OneWay}" Width="106" MinWidth="106" ElementStyle="{StaticResource Cell}" />
+                <DataGridTextColumn Header="Duration" Binding="{Binding Duration, Mode=OneWay}" Width="90" MinWidth="90" ElementStyle="{StaticResource NumCell}" />
+                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="86" MinWidth="86" ElementStyle="{StaticResource NumCell}" />
                 <DataGridTextColumn x:Name="SubjectColumn" Header="Subject" Binding="{Binding Subject, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
                 <DataGridTextColumn Header="Detail" Binding="{Binding Detail, Mode=OneWay}" Width="2*" MinWidth="220" ElementStyle="{StaticResource WrapCell}" />
             </DataGrid.Columns>

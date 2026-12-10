@@ -194,10 +194,10 @@
                     <DataGrid.Columns>
                         <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="2*" MinWidth="190" ElementStyle="{StaticResource Cell}" />
                         <DataGridTextColumn Header="Destination" Binding="{Binding Destination, Mode=OneWay}" Width="2*" MinWidth="190" ElementStyle="{StaticResource Cell}" />
-                        <DataGridTextColumn Header="History" Binding="{Binding ScopeText, Mode=OneWay}" Width="170" ElementStyle="{StaticResource Cell}" />
-                        <DataGridCheckBoxColumn Header="Subfolders" Binding="{Binding IncludeChildren, Mode=OneWay}" Width="100" ElementStyle="{StaticResource CellCheck}" />
-                        <DataGridCheckBoxColumn Header="Flatten" Binding="{Binding Flatten, Mode=OneWay}" Width="80" ElementStyle="{StaticResource CellCheck}" />
-                        <DataGridTextColumn Header="Priority" Binding="{Binding Priority, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
+                        <DataGridTextColumn Header="History" Binding="{Binding ScopeText, Mode=OneWay}" Width="170" MinWidth="170" ElementStyle="{StaticResource Cell}" />
+                        <DataGridCheckBoxColumn Header="Subfolders" Binding="{Binding IncludeChildren, Mode=OneWay}" Width="100" MinWidth="100" ElementStyle="{StaticResource CellCheck}" />
+                        <DataGridCheckBoxColumn Header="Flatten" Binding="{Binding Flatten, Mode=OneWay}" Width="80" MinWidth="80" ElementStyle="{StaticResource CellCheck}" />
+                        <DataGridTextColumn Header="Priority" Binding="{Binding Priority, Mode=OneWay}" Width="84" MinWidth="84" ElementStyle="{StaticResource NumCell}" />
                         <DataGridTextColumn Header="Exclusions" Binding="{Binding ExcludedText, Mode=OneWay}" Width="1.4*" MinWidth="140" ElementStyle="{StaticResource WrapCell}" />
                     </DataGrid.Columns>
                 </DataGrid>

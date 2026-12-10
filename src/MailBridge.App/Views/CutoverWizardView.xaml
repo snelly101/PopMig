@@ -67,8 +67,8 @@
                         <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Tests, Mode=OneWay}" MinHeight="64" MaxHeight="200" AutomationProperties.Name="Connection test results">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Account" Binding="{Binding Account, Mode=OneWay}" Width="1.4*" MinWidth="170" ElementStyle="{StaticResource Cell}" />
-                                <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="124" ElementStyle="{StaticResource Cell}" />
-                                <DataGridTemplateColumn Header="Result" Width="110" SortMemberPath="Result">
+                                <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="124" MinWidth="124" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="Result" Width="110" MinWidth="110" SortMemberPath="Result">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding Result, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Ok, Mode=OneWay}" />
@@ -84,14 +84,14 @@
                         <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding ScopeFindings, Mode=OneWay}" MaxHeight="160" Margin="0,0,0,6"
                                   Visibility="{Binding ScopeFindings.Count, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" AutomationProperties.Name="Validation findings of the saved mappings">
                             <DataGrid.Columns>
-                                <DataGridTemplateColumn Header="Severity" Width="110" SortMemberPath="Severity">
+                                <DataGridTemplateColumn Header="Severity" Width="110" MinWidth="110" SortMemberPath="Severity">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding SeverityText, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Severity, Mode=OneWay}" />
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Code" Binding="{Binding Code, Mode=OneWay}" Width="170" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Code" Binding="{Binding Code, Mode=OneWay}" Width="170" MinWidth="170" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="Finding" Binding="{Binding Message, Mode=OneWay}" Width="*" MinWidth="300" ElementStyle="{StaticResource WrapCell}" />
                             </DataGrid.Columns>
                         </DataGrid>
@@ -99,11 +99,11 @@
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="1.6*" MinWidth="190" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="Mailbox" Binding="{Binding Mailbox, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
-                                <DataGridTextColumn Header="Folders" Binding="{Binding Folders, Mode=OneWay}" Width="80" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="112" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="112" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Headers only" Binding="{Binding HeadersOnly, Mode=OneWay}" Width="118" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Oversized" Binding="{Binding Oversized, Mode=OneWay}" Width="130" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Folders" Binding="{Binding Folders, Mode=OneWay}" Width="80" MinWidth="80" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="112" MinWidth="112" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="112" MinWidth="112" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Headers only" Binding="{Binding HeadersOnly, Mode=OneWay}" Width="118" MinWidth="118" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Oversized" Binding="{Binding Oversized, Mode=OneWay}" Width="130" MinWidth="130" ElementStyle="{StaticResource NumCell}" />
                             </DataGrid.Columns>
                         </DataGrid>
                         <TextBlock Style="{StaticResource Muted}" Margin="0,4,0,0"
@@ -113,7 +113,7 @@
                         <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Permissions, Mode=OneWay}" MinHeight="64" MaxHeight="180" AutomationProperties.Name="Write access to the destination mailboxes">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Mailbox" Binding="{Binding Mailbox, Mode=OneWay}" Width="1.2*" MinWidth="170" ElementStyle="{StaticResource Cell}" />
-                                <DataGridTemplateColumn Header="State" Width="124" SortMemberPath="State">
+                                <DataGridTemplateColumn Header="State" Width="124" MinWidth="124" SortMemberPath="State">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding State, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding StateKey, Mode=OneWay}" />
@@ -170,17 +170,17 @@
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="2*" MinWidth="180" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" MinWidth="180" ElementStyle="{StaticResource Cell}" />
-                                <DataGridTemplateColumn Header="Result" Width="176" SortMemberPath="Result">
+                                <DataGridTemplateColumn Header="Result" Width="176" MinWidth="176" SortMemberPath="Result">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding Result, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Clean, Mode=OneWay}" />
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="At source" Binding="{Binding SourcePresent, Mode=OneWay}" Width="96" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Migrated" Binding="{Binding Migrated, Mode=OneWay}" Width="94" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Missing" Binding="{Binding Missing, Mode=OneWay}" Width="86" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay}" Width="76" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="At source" Binding="{Binding SourcePresent, Mode=OneWay}" Width="96" MinWidth="96" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Migrated" Binding="{Binding Migrated, Mode=OneWay}" Width="94" MinWidth="94" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Missing" Binding="{Binding Missing, Mode=OneWay}" Width="86" MinWidth="86" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay}" Width="76" MinWidth="76" ElementStyle="{StaticResource NumCell}" />
                             </DataGrid.Columns>
                         </DataGrid>
                     </StackPanel>

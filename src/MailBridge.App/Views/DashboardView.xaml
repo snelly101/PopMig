@@ -120,15 +120,15 @@
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="112" ElementStyle="{StaticResource Cell}" />
-                                <DataGridTemplateColumn Header="State" Width="124" SortMemberPath="State">
+                                <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="112" MinWidth="112" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="State" Width="124" MinWidth="124" SortMemberPath="State">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding State, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding StateKey, Mode=OneWay}" />
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" MinWidth="140" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="Volume" Binding="{Binding Volume, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="Last error" Binding="{Binding LastError, Mode=OneWay}" Width="2*" MinWidth="200" ElementStyle="{StaticResource WrapCell}" />
                             </DataGrid.Columns>
@@ -146,15 +146,15 @@
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Sign-in" Binding="{Binding Kind, Mode=OneWay}" Width="112" ElementStyle="{StaticResource Cell}" />
-                                <DataGridTemplateColumn Header="State" Width="124" SortMemberPath="State">
+                                <DataGridTextColumn Header="Sign-in" Binding="{Binding Kind, Mode=OneWay}" Width="112" MinWidth="112" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="State" Width="124" MinWidth="124" SortMemberPath="State">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <TextBlock Text="{Binding State, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding StateKey, Mode=OneWay}" />
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" MinWidth="140" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="Volume" Binding="{Binding Volume, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
                                 <DataGridTextColumn Header="Last error" Binding="{Binding LastError, Mode=OneWay}" Width="2*" MinWidth="200" ElementStyle="{StaticResource WrapCell}" />
                             </DataGrid.Columns>
@@ -179,7 +179,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
                                 <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" MinWidth="170" ElementStyle="{StaticResource Cell}" />
-                                <DataGridTemplateColumn Header="Copied of in scope" Width="176" SortMemberPath="Percent">
+                                <DataGridTemplateColumn Header="Copied of in scope" Width="176" MinWidth="176" SortMemberPath="Percent">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
                                             <StackPanel Margin="6,3" VerticalAlignment="Center">
@@ -190,11 +190,11 @@
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Pending" Binding="{Binding Pending, Mode=OneWay, StringFormat=N0}" Width="86" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay, StringFormat=N0}" Width="76" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Excluded" Binding="{Binding Excluded, Mode=OneWay, StringFormat=N0}" Width="90" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="Size" Binding="{Binding Bytes, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
-                                <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="106" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Pending" Binding="{Binding Pending, Mode=OneWay, StringFormat=N0}" Width="86" MinWidth="86" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay, StringFormat=N0}" Width="76" MinWidth="76" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Excluded" Binding="{Binding Excluded, Mode=OneWay, StringFormat=N0}" Width="90" MinWidth="90" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Size" Binding="{Binding Bytes, Mode=OneWay}" Width="84" MinWidth="84" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="106" MinWidth="106" ElementStyle="{StaticResource Cell}" />
                             </DataGrid.Columns>
                         </DataGrid>
                     </StackPanel>

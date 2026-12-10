@@ -60,7 +60,7 @@
                     <DataGrid Grid.Row="1" Style="{StaticResource Table}" ItemsSource="{Binding Folders, Mode=OneWay}" SelectedItem="{Binding SelectedFolder, Mode=TwoWay}"
                               FrozenColumnCount="1" AutomationProperties.Name="Verification evidence per folder">
                         <DataGrid.Columns>
-                            <DataGridTemplateColumn Header="Source and destination" Width="290" SortMemberPath="Source">
+                            <DataGridTemplateColumn Header="Source and destination" Width="290" MinWidth="290" SortMemberPath="Source">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <StackPanel Margin="6,3" VerticalAlignment="Center">
@@ -70,31 +70,31 @@
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTemplateColumn Header="Result" Width="176" SortMemberPath="Result">
+                            <DataGridTemplateColumn Header="Result" Width="176" MinWidth="176" SortMemberPath="Result">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <TextBlock Text="{Binding Result, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Clean, Mode=OneWay}" />
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTextColumn Header="Set" Binding="{Binding Set, Mode=OneWay}" Width="130" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="History" Binding="{Binding Scope, Mode=OneWay}" Width="170" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="Last full scan" Binding="{Binding LastScan, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
-                            <DataGridTextColumn Header="At source" Binding="{Binding SourcePresent, Mode=OneWay}" Width="96" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Migrated" Binding="{Binding Migrated, Mode=OneWay}" Width="94" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Matched existing" Binding="{Binding MatchedExisting, Mode=OneWay}" Width="142" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Missing" Binding="{Binding Missing, Mode=OneWay}" Width="86" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Pending" Binding="{Binding Pending, Mode=OneWay}" Width="86" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay}" Width="76" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Excluded" Binding="{Binding Excluded, Mode=OneWay}" Width="92" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Unverified" Binding="{Binding Unverified, Mode=OneWay}" Width="102" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Stale location" Binding="{Binding StaleLocation, Mode=OneWay}" Width="130" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Changed at destination" Binding="{Binding DestinationChanged, Mode=OneWay}" Width="190" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Extra (ours)" Binding="{Binding ExtraOwned, Mode=OneWay}" Width="112" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Awaiting decision" Binding="{Binding AwaitingDecision, Mode=OneWay}" Width="152" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Deep checked" Binding="{Binding DeepChecked, Mode=OneWay}" Width="122" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Deep mismatch" Binding="{Binding DeepMismatch, Mode=OneWay}" Width="132" ElementStyle="{StaticResource NumCell}" />
-                            <DataGridTextColumn Header="Size" Binding="{Binding Bytes, Mode=OneWay}" Width="86" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Set" Binding="{Binding Set, Mode=OneWay}" Width="130" MinWidth="130" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="History" Binding="{Binding Scope, Mode=OneWay}" Width="170" MinWidth="170" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Last full scan" Binding="{Binding LastScan, Mode=OneWay}" Width="140" MinWidth="140" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="At source" Binding="{Binding SourcePresent, Mode=OneWay}" Width="96" MinWidth="96" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Migrated" Binding="{Binding Migrated, Mode=OneWay}" Width="94" MinWidth="94" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Matched existing" Binding="{Binding MatchedExisting, Mode=OneWay}" Width="142" MinWidth="142" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Missing" Binding="{Binding Missing, Mode=OneWay}" Width="86" MinWidth="86" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Pending" Binding="{Binding Pending, Mode=OneWay}" Width="86" MinWidth="86" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay}" Width="76" MinWidth="76" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Excluded" Binding="{Binding Excluded, Mode=OneWay}" Width="92" MinWidth="92" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Unverified" Binding="{Binding Unverified, Mode=OneWay}" Width="102" MinWidth="102" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Stale location" Binding="{Binding StaleLocation, Mode=OneWay}" Width="130" MinWidth="130" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Changed at destination" Binding="{Binding DestinationChanged, Mode=OneWay}" Width="190" MinWidth="190" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Extra (ours)" Binding="{Binding ExtraOwned, Mode=OneWay}" Width="112" MinWidth="112" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Awaiting decision" Binding="{Binding AwaitingDecision, Mode=OneWay}" Width="152" MinWidth="152" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Deep checked" Binding="{Binding DeepChecked, Mode=OneWay}" Width="122" MinWidth="122" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Deep mismatch" Binding="{Binding DeepMismatch, Mode=OneWay}" Width="132" MinWidth="132" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Size" Binding="{Binding Bytes, Mode=OneWay}" Width="86" MinWidth="86" ElementStyle="{StaticResource NumCell}" />
                         </DataGrid.Columns>
                     </DataGrid>
                     <TextBlock Grid.Row="2" Text="Discrepancies in the selected folder" Style="{StaticResource Caption}" Margin="0,8,0,4" />
