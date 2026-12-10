@@ -5,142 +5,225 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
              xmlns:v="clr-namespace:MailBridge.App.Views"
+             xmlns:local="clr-namespace:MailBridge.App"
              mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:CutoverWizardViewModel}">
     <!-- DataContext: CutoverWizardViewModel. Checks and reports; the only action is the explicit "Stop monitoring" decision. -->
     <DockPanel>
         <Border DockPanel.Dock="Top" Style="{StaticResource WarnBanner}">
             <TextBlock Text="{Binding BoundariesText, Mode=OneWay}" Style="{StaticResource Body}" />
         </Border>
-        <v:Banners DockPanel.Dock="Top" />
 
-        <!-- Step list -->
-        <ItemsControl DockPanel.Dock="Left" ItemsSource="{Binding Steps, Mode=OneWay}" Width="250" Margin="0,0,14,0" Focusable="False" AutomationProperties.Name="Cutover steps">
+        <!-- Step strip: every step with its state, across the top so the step itself has the full width -->
+        <ItemsControl DockPanel.Dock="Top" ItemsSource="{Binding Steps, Mode=OneWay}" Margin="0,0,0,4" Focusable="False" AutomationProperties.Name="Cutover steps">
+            <ItemsControl.ItemsPanel>
+                <ItemsPanelTemplate>
+                    <WrapPanel />
+                </ItemsPanelTemplate>
+            </ItemsControl.ItemsPanel>
             <ItemsControl.ItemTemplate>
                 <DataTemplate>
-                    <Border x:Name="StepBorder" Padding="10,7" Margin="0,0,0,4" CornerRadius="4" BorderThickness="3,0,0,0" BorderBrush="Transparent" Background="{DynamicResource CardBackgroundBrush}">
+                    <Border x:Name="StepBorder" Padding="8,4" Margin="0,0,4,4" CornerRadius="4" BorderThickness="0,0,0,3" BorderBrush="Transparent" Background="{DynamicResource CardBackgroundBrush}"
+                            ToolTip="{Binding Description, Mode=OneWay}">
                         <StackPanel>
-                            <TextBlock Text="{Binding Caption, Mode=OneWay}" Style="{StaticResource Body}" FontWeight="SemiBold" />
-                            <TextBlock Text="{Binding StateText, Mode=OneWay}" FontSize="12" Foreground="{Binding State, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
+                            <TextBlock x:Name="StepText" Text="{Binding Caption, Mode=OneWay}" Foreground="{DynamicResource TextSecondaryBrush}" />
+                            <TextBlock Text="{Binding StateText, Mode=OneWay}" FontSize="12" local:StateColour.Foreground="{Binding State, Mode=OneWay}" />
                         </StackPanel>
                     </Border>
                     <DataTemplate.Triggers>
                         <DataTrigger Binding="{Binding IsCurrent, Mode=OneWay}" Value="True">
                             <Setter TargetName="StepBorder" Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+                            <Setter TargetName="StepText" Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                            <Setter TargetName="StepText" Property="FontWeight" Value="SemiBold" />
                         </DataTrigger>
                     </DataTemplate.Triggers>
                 </DataTemplate>
             </ItemsControl.ItemTemplate>
         </ItemsControl>
+        <v:Banners DockPanel.Dock="Top" />
 
         <!-- Navigation -->
-        <DockPanel DockPanel.Dock="Bottom" Margin="0,10,0,0">
+        <DockPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
             <Button DockPanel.Dock="Left" Content="Close wizard" Command="{Binding DataContext.CloseWizardCommand, RelativeSource={RelativeSource AncestorType=v:VerificationView}}" MinWidth="110" />
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                 <Button Content="Back" Command="{Binding BackCommand}" IsEnabled="{Binding CanBack, Mode=OneWay}" MinWidth="86" Margin="0,0,8,0" />
                 <Button Content="Next" Command="{Binding NextCommand}" IsEnabled="{Binding CanNext, Mode=OneWay}" MinWidth="86" Style="{StaticResource PrimaryButton}"
-                        ToolTip="A step must have been run before moving on" />
+                        ToolTipService.ShowOnDisabled="True" ToolTip="A step must have been run before moving on" />
             </StackPanel>
         </DockPanel>
 
-        <!-- Current step -->
+        <!-- Current step: scrolls when the window is too low for it -->
         <Border Style="{StaticResource Card}" Margin="0">
-            <DockPanel>
-                <StackPanel DockPanel.Dock="Top">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">
+                <StackPanel Margin="0,0,6,0">
                     <TextBlock Text="{Binding Current.Caption, Mode=OneWay}" Style="{StaticResource SectionTitle}" />
                     <TextBlock Text="{Binding Current.Description, Mode=OneWay}" Style="{StaticResource Muted}" />
                     <TextBlock Text="{Binding Current.Result, Mode=OneWay}" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,8,0,8"
                                Visibility="{Binding Current.Result, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" AutomationProperties.LiveSetting="Polite" />
-                </StackPanel>
-                <Grid>
-                    <!-- 1 Tests -->
-                    <DockPanel Visibility="{Binding IsTests, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-                        <Button DockPanel.Dock="Top" Content="Test all accounts now" Command="{Binding RunStepCommand}" HorizontalAlignment="Left" Margin="0,0,0,8" Style="{StaticResource PrimaryButton}" />
-                        <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Tests, Mode=OneWay}" AutomationProperties.Name="Connection test results">
+
+                    <!-- 1 Connections, scope and permissions -->
+                    <StackPanel Visibility="{Binding IsTests, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                        <Button Content="Test all accounts and check the scope now" Command="{Binding RunStepCommand}" HorizontalAlignment="Left" Margin="0,4,0,8" Style="{StaticResource PrimaryButton}" />
+                        <TextBlock Text="Connections and sign-ins" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,0,0,4" />
+                        <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Tests, Mode=OneWay}" MinHeight="64" MaxHeight="200" AutomationProperties.Name="Connection test results">
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="Account" Binding="{Binding Account, Mode=OneWay}" Width="1.4*" />
-                                <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="*" />
-                                <DataGridTemplateColumn Header="Result" Width="100" SortMemberPath="Result">
+                                <DataGridTextColumn Header="Account" Binding="{Binding Account, Mode=OneWay}" Width="1.4*" MinWidth="170" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="124" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="Result" Width="110" SortMemberPath="Result">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <TextBlock Text="{Binding Result, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
-                                                       Foreground="{Binding Ok, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
+                                            <TextBlock Text="{Binding Result, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Ok, Mode=OneWay}" />
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Message" Binding="{Binding Message, Mode=OneWay}" Width="3*" ElementStyle="{StaticResource WrapCell}" />
+                                <DataGridTextColumn Header="Message" Binding="{Binding Message, Mode=OneWay}" Width="3*" MinWidth="250" ElementStyle="{StaticResource WrapCell}" />
                             </DataGrid.Columns>
                         </DataGrid>
-                    </DockPanel>
+
+                        <TextBlock Text="Scope: what the saved mappings cover" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,12,0,2" />
+                        <TextBlock Text="{Binding ScopeText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,0,0,4" />
+                        <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding ScopeFindings, Mode=OneWay}" MaxHeight="160" Margin="0,0,0,6"
+                                  Visibility="{Binding ScopeFindings.Count, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" AutomationProperties.Name="Validation findings of the saved mappings">
+                            <DataGrid.Columns>
+                                <DataGridTemplateColumn Header="Severity" Width="110" SortMemberPath="Severity">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding SeverityText, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Severity, Mode=OneWay}" />
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="Code" Binding="{Binding Code, Mode=OneWay}" Width="170" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Finding" Binding="{Binding Message, Mode=OneWay}" Width="*" MinWidth="300" ElementStyle="{StaticResource WrapCell}" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                        <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Scope, Mode=OneWay}" MinHeight="64" MaxHeight="200" AutomationProperties.Name="Volume per saved mapping">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="1.6*" MinWidth="190" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Mailbox" Binding="{Binding Mailbox, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Folders" Binding="{Binding Folders, Mode=OneWay}" Width="80" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Items" Binding="{Binding Items, Mode=OneWay}" Width="112" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="112" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Headers only" Binding="{Binding HeadersOnly, Mode=OneWay}" Width="118" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Oversized" Binding="{Binding Oversized, Mode=OneWay}" Width="130" ElementStyle="{StaticResource NumCell}" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                        <TextBlock Style="{StaticResource Muted}" Margin="0,4,0,0"
+                                   Text="Items are the sources' own counts; size, headers-only and oversized figures come from MailBridge's record of folders it has listed. 'Not known yet' means exactly that; it is never a zero." />
+
+                        <TextBlock Text="Permissions: what shows that MailBridge may write to each mailbox" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,12,0,4" TextWrapping="Wrap" />
+                        <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Permissions, Mode=OneWay}" MinHeight="64" MaxHeight="180" AutomationProperties.Name="Write access to the destination mailboxes">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Mailbox" Binding="{Binding Mailbox, Mode=OneWay}" Width="1.2*" MinWidth="170" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="State" Width="124" SortMemberPath="State">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding State, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding StateKey, Mode=OneWay}" />
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="What the server offers" Binding="{Binding Abilities, Mode=OneWay}" Width="1.4*" MinWidth="200" ElementStyle="{StaticResource WrapCell}" />
+                                <DataGridTextColumn Header="Write test" Binding="{Binding WriteTest, Mode=OneWay}" Width="1.3*" MinWidth="190" ElementStyle="{StaticResource WrapCell}" />
+                                <DataGridTextColumn Header="Copied so far" Binding="{Binding Copied, Mode=OneWay}" Width="1.1*" MinWidth="170" ElementStyle="{StaticResource WrapCell}" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </StackPanel>
+
                     <!-- 2 Delta -->
                     <StackPanel Visibility="{Binding IsDelta, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-                        <Button Content="Run the final delta now" Command="{Binding RunStepCommand}" HorizontalAlignment="Left" Style="{StaticResource PrimaryButton}" />
-                        <TextBlock Text="The rescan only reads the source. Anything it finds is queued and shown in the next step." Style="{StaticResource Muted}" Margin="0,8,0,0" />
+                        <Button Content="Run the final delta now" Command="{Binding RunStepCommand}" HorizontalAlignment="Left" Margin="0,4,0,0" Style="{StaticResource PrimaryButton}" />
+                        <TextBlock Text="The rescan only reads the source. Anything it finds is queued. The next step waits until every folder has been listed again and the queue is empty." Style="{StaticResource Muted}" Margin="0,8,0,0" />
                     </StackPanel>
-                    <!-- 3 Drain -->
+
+                    <!-- 3 Delta and queue -->
                     <StackPanel Visibility="{Binding IsDrain, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-                        <TextBlock Text="{Binding DrainText, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Polite" />
+                        <TextBlock Text="{Binding DeltaText, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Polite" />
+                        <TextBlock Text="{Binding DrainText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite" />
                         <ProgressBar IsIndeterminate="{Binding Drained, Mode=OneWay, Converter={StaticResource NotBool}}" Height="4" Margin="0,8"
-                                     Visibility="{Binding Drained, Mode=OneWay, Converter={StaticResource NotBoolToVis}}" AutomationProperties.Name="Waiting for the queue to drain" />
-                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                            <Button Content="Check again" Command="{Binding RunStepCommand}" Margin="0,0,8,0" />
-                            <Button Content="Retry failures" Command="{Binding RetryFailuresCommand}" />
-                        </StackPanel>
+                                     Visibility="{Binding Drained, Mode=OneWay, Converter={StaticResource NotBoolToVis}}" AutomationProperties.Name="Waiting for the final delta and the queue" />
+                        <WrapPanel Margin="0,8,0,0">
+                            <Button Content="Check again" Command="{Binding RunStepCommand}" Margin="0,0,8,4" />
+                            <Button Content="Retry failures" Command="{Binding RetryFailuresCommand}" Margin="0,0,0,4" />
+                        </WrapPanel>
+                        <TextBlock Text="{Binding GapText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,8,0,0" />
+                        <TextBlock Text="Folders still to be rescanned" Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,10,0,2"
+                                   Visibility="{Binding PendingFolders.Count, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                        <ItemsControl ItemsSource="{Binding PendingFolders, Mode=OneWay}" Focusable="False" AutomationProperties.Name="Folders still to be rescanned">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Mode=OneWay, StringFormat='•  {0}'}" Style="{StaticResource Body}" Margin="0,1" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                         <TextBlock Text="This step refreshes by itself every few seconds while the wizard is open." Style="{StaticResource Muted}" Margin="0,8,0,0" />
                     </StackPanel>
+
                     <!-- 4 Verify -->
-                    <DockPanel Visibility="{Binding IsVerify, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-                        <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
-                            <TextBlock Text="Level" Style="{StaticResource FieldLabel}" />
-                            <ComboBox ItemsSource="{Binding Levels, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Level, Mode=TwoWay}" Width="140"
-                                      AutomationProperties.Name="Verification level" />
-                            <Button Content="Verify every mapping now" Command="{Binding RunStepCommand}" Margin="12,0,0,0" Style="{StaticResource PrimaryButton}" />
-                        </StackPanel>
-                        <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Folders, Mode=OneWay}" AutomationProperties.Name="Verification result per folder">
+                    <StackPanel Visibility="{Binding IsVerify, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                        <WrapPanel Margin="0,4,0,8">
+                            <StackPanel Margin="0,0,12,4">
+                                <TextBlock Text="Level" Style="{StaticResource Caption}" />
+                                <ComboBox ItemsSource="{Binding Levels, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Level, Mode=TwoWay}" Width="140"
+                                          AutomationProperties.Name="Verification level" />
+                            </StackPanel>
+                            <Button Content="Verify every mapping now" Command="{Binding RunStepCommand}" Margin="0,0,0,4" VerticalAlignment="Bottom" Style="{StaticResource PrimaryButton}" />
+                        </WrapPanel>
+                        <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Folders, Mode=OneWay}" MinHeight="90" MaxHeight="360" AutomationProperties.Name="Verification result per folder">
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="2*" />
-                                <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" />
-                                <DataGridTextColumn Header="Result" Binding="{Binding Result, Mode=OneWay}" Width="1.4*" />
-                                <DataGridTextColumn Header="At source" Binding="{Binding SourcePresent, Mode=OneWay}" Width="80" />
-                                <DataGridTextColumn Header="Migrated" Binding="{Binding Migrated, Mode=OneWay}" Width="80" />
-                                <DataGridTextColumn Header="Missing" Binding="{Binding Missing, Mode=OneWay}" Width="70" />
-                                <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay}" Width="70" />
+                                <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="2*" MinWidth="180" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" MinWidth="180" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="Result" Width="176" SortMemberPath="Result">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding Result, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding Clean, Mode=OneWay}" />
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="At source" Binding="{Binding SourcePresent, Mode=OneWay}" Width="96" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Migrated" Binding="{Binding Migrated, Mode=OneWay}" Width="94" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Missing" Binding="{Binding Missing, Mode=OneWay}" Width="86" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay}" Width="76" ElementStyle="{StaticResource NumCell}" />
                             </DataGrid.Columns>
                         </DataGrid>
-                    </DockPanel>
+                    </StackPanel>
+
                     <!-- 5 Check -->
                     <StackPanel Visibility="{Binding IsCheck, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-                        <Button Content="Run the cutover check now" Command="{Binding RunStepCommand}" HorizontalAlignment="Left" Style="{StaticResource PrimaryButton}" />
+                        <Button Content="Run the cutover check now" Command="{Binding RunStepCommand}" HorizontalAlignment="Left" Margin="0,4,0,0" Style="{StaticResource PrimaryButton}" />
                         <TextBlock Text="The check takes a source checkpoint, verifies at the chosen level and reports whether anything arrived afterwards." Style="{StaticResource Muted}" Margin="0,8,0,0" />
                     </StackPanel>
+
                     <!-- 6 Decision -->
-                    <ScrollViewer Visibility="{Binding IsDecision, Mode=OneWay, Converter={StaticResource BoolToVis}}" VerticalScrollBarVisibility="Auto" Focusable="False">
-                        <StackPanel>
-                            <TextBlock Text="{Binding ResultHeadline, Mode=OneWay}" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"
-                                       Foreground="{Binding ResultKey, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
-                            <TextBlock Text="{Binding VerifiedText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,6,0,0" />
-                            <TextBlock Text="{Binding LateArrivalsText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,4,0,0" />
-                            <TextBlock Text="{Binding SourceActiveText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,4,0,0" />
-                            <TextBlock Text="Reasons" Style="{StaticResource SectionTitle}" Margin="0,10,0,4" Visibility="{Binding Reasons.Count, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
-                            <ItemsControl ItemsSource="{Binding Reasons, Mode=OneWay}" Focusable="False">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <TextBlock Text="{Binding Mode=OneWay, StringFormat='•  {0}'}" Style="{StaticResource Body}" Margin="0,0,0,3" />
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                            <Border Style="{StaticResource NoticeBanner}" Margin="0,12,0,0">
-                                <StackPanel>
-                                    <TextBlock Text="Stop monitoring pauses every replication set. Nothing is removed and it can be resumed under Folder Mappings. Switching mail flow (DNS / MX), retiring the old accounts and uninstalling MailBridge are your decisions and are done outside this tool."
-                                               Style="{StaticResource Body}" />
-                                    <Button Content="Stop monitoring…" Command="{Binding StopMonitoringCommand}" IsEnabled="{Binding HasResult, Mode=OneWay}" HorizontalAlignment="Left" Margin="0,8,0,0" MinWidth="150" />
-                                    <TextBlock Text="Monitoring has been stopped." Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,8,0,0"
-                                               Visibility="{Binding MonitoringStopped, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
-                                </StackPanel>
-                            </Border>
-                        </StackPanel>
-                    </ScrollViewer>
-                </Grid>
-            </DockPanel>
+                    <StackPanel Visibility="{Binding IsDecision, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                        <TextBlock Text="{Binding ResultHeadline, Mode=OneWay}" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"
+                                   local:StateColour.Foreground="{Binding ResultKey, Mode=OneWay}" />
+                        <TextBlock Text="{Binding VerifiedText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,6,0,0" />
+                        <TextBlock Text="{Binding LateArrivalsText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,4,0,0" />
+                        <TextBlock Text="{Binding SourceActiveText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,4,0,0" />
+                        <!-- The monitoring gap is always stated; an unresolved one stands out. -->
+                        <TextBlock Text="{Binding GapText, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,4,0,0"
+                                   Visibility="{Binding GapUnresolved, Mode=OneWay, Converter={StaticResource NotBoolToVis}}" />
+                        <Border Style="{StaticResource WarnBanner}" Margin="0,8,0,0" Visibility="{Binding GapUnresolved, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                            <TextBlock Text="{Binding GapText, Mode=OneWay}" Style="{StaticResource Body}" AutomationProperties.LiveSetting="Polite" />
+                        </Border>
+                        <TextBlock Text="Reasons" Style="{StaticResource SectionTitle}" Margin="0,10,0,4" Visibility="{Binding Reasons.Count, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                        <ItemsControl ItemsSource="{Binding Reasons, Mode=OneWay}" Focusable="False">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <TextBlock Text="{Binding Mode=OneWay, StringFormat='•  {0}'}" Style="{StaticResource Body}" Margin="0,0,0,3" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <Border Style="{StaticResource NoticeBanner}" Margin="0,12,0,0">
+                            <StackPanel>
+                                <TextBlock Text="Stop monitoring pauses every replication set. Nothing is removed and it can be resumed under Folder Mappings. Switching mail flow (DNS / MX), retiring the old accounts and uninstalling MailBridge are your decisions and are done outside this tool."
+                                           Style="{StaticResource Body}" />
+                                <Button Content="Stop monitoring…" Command="{Binding StopMonitoringCommand}" IsEnabled="{Binding HasResult, Mode=OneWay}" HorizontalAlignment="Left" Margin="0,8,0,0" MinWidth="150" />
+                                <TextBlock Text="Monitoring has been stopped." Style="{StaticResource Body}" FontWeight="SemiBold" Margin="0,8,0,0"
+                                           Visibility="{Binding MonitoringStopped, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
     </DockPanel>
 </UserControl>

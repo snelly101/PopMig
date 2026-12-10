@@ -30,22 +30,30 @@ public sealed class FakeFiles : IFilePicker
     public string? PickFolder(string title) => Folder;
 }
 
+/// <summary>Stands in for the interactive Microsoft sign-in window: answers with what the test prepared and records what it was asked.</summary>
 public sealed class FakeSignIn : ISignInService
 {
-    public bool ClientIdConfigured { get; set; } = true;
     public SignInResult Result { get; set; } = new("11111111-1111-1111-1111-111111111111", "engineer@new.example", "home-1");
     public Exception? Throw { get; set; }
     public int SignIns { get; private set; }
+    /// <summary>Every sign-in that was asked for, mailbox and source alike.</summary>
+    public List<SignInRequest> Requests { get; } = [];
+    public List<SourceKind> SourceKinds { get; } = [];
     public List<string?> Hints { get; } = [];
     public List<string> SignedOut { get; } = [];
-    public bool HasClientId(string overrideClientId) => ClientIdConfigured || Guid.TryParse(overrideClientId, out _);
-    public Task<SignInResult> SignInAsync(string overrideClientId, string tenantId, string? loginHint, CancellationToken ct = default)
+
+    private Task<SignInResult> Answer(SignInRequest request)
     {
         SignIns++;
-        Hints.Add(loginHint);
+        Requests.Add(request);
+        Hints.Add(request.LoginHint);
         return Throw != null ? Task.FromException<SignInResult>(Throw) : Task.FromResult(Result);
     }
-    public Task SignOutAsync(TargetMailbox mailbox) { SignedOut.Add(mailbox.Id); return Task.CompletedTask; }
+
+    public Task<SignInResult> SignInAsync(SignInRequest request, CancellationToken ct = default) => Answer(request);
+    public Task<SignInResult> SignInForSourceAsync(SignInRequest request, SourceKind kind, CancellationToken ct = default) { SourceKinds.Add(kind); return Answer(request); }
+    public Task SignOutAsync(TargetMailbox mailbox, SignInConfig config) { SignedOut.Add(mailbox.Id); return Task.CompletedTask; }
+    public Task SignOutAsync(SourceAccount account, SignInConfig config) { SignedOut.Add(account.Id); return Task.CompletedTask; }
 }
 
 public sealed class TestClock : IClock
@@ -124,14 +132,62 @@ public sealed class Kit
     public AppServices Services(IAgentGateway gateway) => new(gateway, Dialogs, Files, SignIn, Clock, Shell, Notifier, Theme, UiState);
 }
 
+/// <summary>The synthetic mailbox with the optional write test of a real destination, recording what the test was asked to do.</summary>
+public sealed class ProbingDestination(SyntheticDestination inner, List<string> probed, bool moveWorks) : IDestinationMailbox, IDestinationProbe
+{
+    public async Task<DestinationProbeResult> ProbeWritesAsync(string testFolderPath, CancellationToken ct)
+    {
+        probed.Add(testFolderPath);
+        var folder = await inner.EnsureFolderAsync(testFolderPath, ct);
+        return new DestinationProbeResult
+        {
+            FolderCreated = folder.CreatedNow, Appended = true, AppendIdentityReturned = true, FlagsPreserved = true, InternalDatePreserved = true, BytesIdentical = true,
+            FlagsChangeable = true, ServerSideMove = moveWorks, AppendLimitBytes = 36_700_160, Quota = "1.2 GB of 50 GB", TestFolderPath = testFolderPath,
+            Notes = moveWorks ? ["Left behind: one test message in the test folder. Nothing was deleted."] : ["The server did not move the test message; moves cannot be mirrored for this mailbox."],
+        };
+    }
+
+    public Task<DestinationCapabilities> ConnectAsync(CancellationToken ct) => inner.ConnectAsync(ct);
+    public Task<IReadOnlyList<DestFolderInfo>> ListFoldersAsync(CancellationToken ct) => inner.ListFoldersAsync(ct);
+    public Task<DestFolderState?> GetFolderAsync(string path, CancellationToken ct) => inner.GetFolderAsync(path, ct);
+    public Task<DestFolderState> EnsureFolderAsync(string path, CancellationToken ct) => inner.EnsureFolderAsync(path, ct);
+    public Task<AppendResult> AppendAsync(string path, Stream mime, MailFlags flags, DateTimeOffset internalDate, CancellationToken ct) => inner.AppendAsync(path, mime, flags, internalDate, ct);
+    public Task<MoveResult> MoveAsync(string fromPath, uint uid, string toPath, CancellationToken ct) => inner.MoveAsync(fromPath, uid, toPath, ct);
+    public Task<IReadOnlyList<DestItemMeta>> FetchIndexAsync(string path, uint minUid, CancellationToken ct) => inner.FetchIndexAsync(path, minUid, ct);
+    public Task<IReadOnlyList<uint>> ListUidsAsync(string path, CancellationToken ct) => inner.ListUidsAsync(path, ct);
+    public Task<Stream?> FetchMimeAsync(string path, uint uid, CancellationToken ct) => inner.FetchMimeAsync(path, uid, ct);
+    public Task<DestItemMeta?> FetchOneAsync(string path, uint uid, CancellationToken ct) => inner.FetchOneAsync(path, uid, ct);
+    public Task SetFlagsAsync(string path, uint uid, MailFlags flags, MailFlags mask, CancellationToken ct) => inner.SetFlagsAsync(path, uid, flags, mask, ct);
+    public Task<string?> GetDeletedItemsPathAsync(CancellationToken ct) => inner.GetDeletedItemsPathAsync(ct);
+    public ValueTask DisposeAsync() => inner.DisposeAsync();
+}
+
+/// <summary>The agent's own token source for sources that sign in with Microsoft: in tests nobody is ever signed in, so no connection to Microsoft is attempted.</summary>
+public sealed class NobodySignedIn : ISourceTokenAcquirer
+{
+    public Task<TokenResult> AcquireSilentAsync(SourceAccount account, CancellationToken ct) =>
+        Task.FromException<TokenResult>(new AuthenticationRequiredException($"Nobody is signed in for the source account '{account.Name}'."));
+}
+
 /// <summary>The real agent host on a private pipe, with synthetic mail accounts behind it.</summary>
 public sealed class HostFixture : IAsyncDisposable
 {
+    /// <summary>The Entra application (client) id every test host starts with, as this Windows user's own id (there is no installation on a build machine).</summary>
+    public const string TestClientId = "33333333-3333-3333-3333-333333333333";
+
     private sealed class Dest(HostFixture f) : IDestinationFactory
     {
-        public IDestinationMailbox Create(TargetMailbox mailbox) =>
-            new SyntheticDestination(mailbox.MailboxAddress.StartsWith("finance", StringComparison.OrdinalIgnoreCase) ? f.Finance : f.Mailbox);
+        public IDestinationMailbox Create(TargetMailbox mailbox)
+        {
+            var plain = new SyntheticDestination(mailbox.MailboxAddress.StartsWith("finance", StringComparison.OrdinalIgnoreCase) ? f.Finance : f.Mailbox);
+            return f.WrapDestination?.Invoke(plain) ?? plain;
+        }
     }
+
+    /// <summary>Lets a test give the synthetic mailbox extra abilities (the write test, for example).</summary>
+    public Func<SyntheticDestination, IDestinationMailbox>? WrapDestination { get; set; }
+    /// <summary>The client id the host is given when it starts; null starts it without one.</summary>
+    public string? ClientId { get; set; } = TestClientId;
 
     public string Dir { get; } = Path.Combine(Path.GetTempPath(), "mailbridge-app", Guid.NewGuid().ToString("N"));
     public string Pipe { get; } = "mailbridge-app-test-" + Guid.NewGuid().ToString("N");
@@ -155,7 +211,10 @@ public sealed class HostFixture : IAsyncDisposable
 
     public void StartHost()
     {
-        Host = new AgentHost(Paths, (s, _) => s.Register(SourceKind.Synthetic, a => new SyntheticSource(a.Id == "accounts" ? Accounts : Source)), Pipe, new MemorySecretStore(), new Dest(this));
+        Host = new AgentHost(Paths, (s, _) => s.Register(SourceKind.Synthetic, a => new SyntheticSource(a.Id == "accounts" ? Accounts : Source)), Pipe, new MemorySecretStore(), new Dest(this),
+            new NobodySignedIn());
+        // What "signin.set" does: this user's own Entra application (client) id, kept by the agent.
+        if (ClientId != null) Host.Service.SetUserClientId!(ClientId);
         Host.Start();
     }
 

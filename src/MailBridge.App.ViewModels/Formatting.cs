@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
-using System.Text;
 using MailBridge.Core;
 using MailBridge.Engine;
 
@@ -24,6 +23,22 @@ public static class Format
     public static string Rate(double bytesPerSecond) => bytesPerSecond <= 0 ? None : Bytes((long)bytesPerSecond) + "/s";
 
     public static string Count(long n) => n.ToString("N0", CultureInfo.CurrentCulture);
+
+    /// <summary>"1 folder", "2 folders", "1,204 items". The plural is the singular plus "s" unless given.</summary>
+    public static string Plural(long n, string singular, string? plural = null) => $"{Count(n)} {(n == 1 ? singular : plural ?? singular + "s")}";
+
+    /// <summary>The right word only, for sentences that state the number elsewhere: "is"/"are", "folder"/"folders".</summary>
+    public static string Word(long n, string singular, string plural) => n == 1 ? singular : plural;
+
+    /// <summary>What the agent could not know cheaply is said so. It is never shown as zero.</summary>
+    public const string NotKnown = "not known yet";
+
+    public static string Known(long? n) => n == null ? NotKnown : Count(n.Value);
+
+    public static string KnownBytes(long? bytes) => bytes == null ? NotKnown : Bytes(bytes);
+
+    /// <summary>Outcome of one step of the write test: a null is "not tested", never "no".</summary>
+    public static string Tested(bool? outcome) => outcome switch { true => "yes", false => "NO", null => "not tested" };
 
     public static string Date(DateTimeOffset? at) => at == null ? None : at.Value.ToLocalTime().ToString("g", CultureInfo.CurrentCulture);
 
@@ -104,7 +119,6 @@ public static class Format
         if (s.FolderRenames) on.Add("folder renames");
         if (s.ReadState) on.Add("read state");
         if (s.Flags) on.Add("flags");
-        if (s.Categories) on.Add("categories");
         if (s.DeletionHandling) on.Add("deletion handling");
         return on.Count == 0 ? "none" : string.Join(", ", on);
     }
@@ -124,33 +138,16 @@ public static class Format
     public static string Severity(IssueSeverity s) => s switch { IssueSeverity.Error => "Error", IssueSeverity.Warning => "Warning", _ => "Information" };
 }
 
-/// <summary>CSV writing that cannot be turned into a spreadsheet formula by the data it carries.</summary>
-public static class Csv
-{
-    /// <summary>Cells starting with = + - @ tab or carriage return are prefixed with a single quote, then quoted as needed.</summary>
-    public static string Cell(string? value)
-    {
-        var v = value ?? "";
-        if (v.Length > 0 && v[0] is '=' or '+' or '-' or '@' or '\t' or '\r') v = "'" + v;
-        return v.IndexOfAny([',', '"', '\n', '\r']) >= 0 ? "\"" + v.Replace("\"", "\"\"") + "\"" : v;
-    }
-
-    public static string Line(params string?[] cells) => string.Join(",", cells.Select(Cell));
-
-    public static string Document(IEnumerable<string?[]> rows)
-    {
-        var sb = new StringBuilder();
-        foreach (var r in rows) sb.Append(Line(r)).Append("\r\n");
-        return sb.ToString();
-    }
-}
-
 public enum StatusCategory { Disconnected, Idle, Healthy, Backfilling, Reconciling, Paused, SafetyStop, Offline, OutlookUnavailable, WaitingForUser, Attention }
 
 /// <summary>Turns the engine status into the one headline the dashboard, title bar and notification area show.</summary>
 public sealed record StatusSummary(StatusCategory Category, string Headline, string Detail, string? GapText)
 {
     public const string UpToDateText = "Up to date — Monitoring";
+    /// <summary>What the safety stop does, as the engine implements it: every write waits, reading goes on.</summary>
+    public const string SafetyStopDetail =
+        "The safety stop is on. It halts every write to Microsoft 365: no copy, move, folder creation, flag change or soft delete is carried out until it is switched off in Settings. " +
+        "Scanning continues: the sources are still read, so MailBridge knows what to do when the stop is released. Writes whose outcome was uncertain are still checked against the mailbox, which only reads.";
     public const string UnavailableExplanation =
         "MailBridge runs only while this computer is switched on, awake and you are signed in to Windows. " +
         "A sleeping, switched-off or signed-out computer cannot monitor mail; MailBridge catches up automatically when it returns.";
@@ -171,7 +168,7 @@ public sealed record StatusSummary(StatusCategory Category, string Headline, str
         var outlookDown = s.Sources.Any(a => a.Enabled && a.Kind == nameof(SourceKind.Outlook) && a.State == "unavailable");
         var (category, detail) = s.State switch
         {
-            _ when s.SafetyStop => (StatusCategory.SafetyStop, "The safety stop is on: nothing is written to Microsoft 365 until it is switched off in Settings."),
+            _ when s.SafetyStop => (StatusCategory.SafetyStop, SafetyStopDetail),
             "paused" => (StatusCategory.Paused, "Nothing is copied or moved while paused. Choose Resume to continue; MailBridge then catches up."),
             "auth-required" => (StatusCategory.WaitingForUser, "An account needs you to sign in again. Open the account pages and choose Reauthenticate or re-enter the password."),
             "offline" when outlookDown => (StatusCategory.OutlookUnavailable, "Classic Outlook is not available (closed profile, add-in prompt or Outlook not installed). Other accounts continue; Outlook sources resume when it is back."),
@@ -183,7 +180,7 @@ public sealed record StatusSummary(StatusCategory Category, string Headline, str
             "idle" => (StatusCategory.Idle, "Map folders to start migrating."),
             _ => (StatusCategory.Reconciling, "Recent changes are being checked and applied."),
         };
-        if (s.SafetyStop) headline = "Safety stop — writing to Microsoft 365 is halted";
+        if (s.SafetyStop) headline = "Safety stop — every write to Microsoft 365 is halted";
         return new(category, headline, detail, gap);
     }
 }

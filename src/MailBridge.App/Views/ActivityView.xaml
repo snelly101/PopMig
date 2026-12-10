@@ -9,31 +9,55 @@
     <DockPanel>
         <TextBlock DockPanel.Dock="Top" Text="Live Activity" Style="{StaticResource PageTitle}" Margin="0,0,0,8" />
         <v:Banners DockPanel.Dock="Top" />
-        <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,6">
-            <TextBlock Text="Period" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
-            <ComboBox ItemsSource="{Binding Ranges, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding RangeMinutes, Mode=TwoWay}"
-                      Width="150" Margin="0,0,14,4" AutomationProperties.Name="Period" />
-            <TextBlock Text="Account" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
-            <ComboBox ItemsSource="{Binding Accounts, Mode=OneWay}" SelectedItem="{Binding Account, Mode=TwoWay}" Width="190" Margin="0,0,14,4" AutomationProperties.Name="Account filter" />
-            <TextBlock Text="Action" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
-            <ComboBox ItemsSource="{Binding Actions, Mode=OneWay}" SelectedItem="{Binding Action, Mode=TwoWay}" Width="160" Margin="0,0,14,4" AutomationProperties.Name="Action filter" />
-            <TextBlock Text="Outcome" Style="{StaticResource FieldLabel}" Margin="0,0,6,0" />
-            <ComboBox ItemsSource="{Binding Outcomes, Mode=OneWay}" SelectedItem="{Binding Outcome, Mode=TwoWay}" Width="140" Margin="0,0,14,4" AutomationProperties.Name="Outcome filter" />
-            <Button Content="Clear filters" Command="{Binding ClearFiltersCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,0,4" />
+        <!-- Filters: every one has its caption above it; they wrap onto a second line in a narrow window. -->
+        <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,2">
+            <StackPanel Margin="0,0,12,6">
+                <TextBlock Text="Period" Style="{StaticResource Caption}" />
+                <ComboBox ItemsSource="{Binding Ranges, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding RangeMinutes, Mode=TwoWay}"
+                          Width="150" AutomationProperties.Name="Period" />
+            </StackPanel>
+            <StackPanel Margin="0,0,12,6">
+                <TextBlock Text="Account" Style="{StaticResource Caption}" />
+                <ComboBox ItemsSource="{Binding Accounts, Mode=OneWay}" SelectedItem="{Binding Account, Mode=TwoWay}" Width="230" AutomationProperties.Name="Account filter" />
+            </StackPanel>
+            <StackPanel Margin="0,0,12,6">
+                <TextBlock Text="Folder (path, or part of a tree)" Style="{StaticResource Caption}" />
+                <TextBox Text="{Binding Folder, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Delay=500}" Width="210" AutomationProperties.Name="Folder filter"
+                         ToolTip="{Binding FolderHelp, Mode=OneWay}" />
+            </StackPanel>
+            <StackPanel Margin="0,0,12,6">
+                <TextBlock Text="Action" Style="{StaticResource Caption}" />
+                <ComboBox ItemsSource="{Binding Actions, Mode=OneWay}" SelectedItem="{Binding Action, Mode=TwoWay}" Width="170" AutomationProperties.Name="Action filter" />
+            </StackPanel>
+            <StackPanel Margin="0,0,12,6">
+                <TextBlock Text="Outcome" Style="{StaticResource Caption}" />
+                <ComboBox ItemsSource="{Binding Outcomes, Mode=OneWay}" SelectedItem="{Binding Outcome, Mode=TwoWay}" Width="140" AutomationProperties.Name="Outcome filter" />
+            </StackPanel>
+            <Button Content="Clear filters" Command="{Binding ClearFiltersCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,0,6" VerticalAlignment="Bottom" />
         </WrapPanel>
-        <TextBlock DockPanel.Dock="Bottom" Text="{Binding SubjectNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" />
-        <TextBlock DockPanel.Dock="Bottom" Text="{Binding Summary, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" />
-        <DataGrid x:Name="ActivityGrid" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" AutomationProperties.Name="Activity">
+        <TextBlock DockPanel.Dock="Bottom" Text="{Binding SubjectNote, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
+        <TextBlock DockPanel.Dock="Bottom" Text="{Binding Summary, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,6,0,0" AutomationProperties.LiveSetting="Polite" />
+        <DataGrid x:Name="ActivityGrid" Style="{StaticResource Table}" ItemsSource="{Binding Items, Mode=OneWay}" MinHeight="120" AutomationProperties.Name="Activity">
             <DataGrid.Columns>
-                <DataGridTextColumn Header="Time" Binding="{Binding At, Mode=OneWay}" Width="150" />
-                <DataGridTextColumn Header="Account" Binding="{Binding Account, Mode=OneWay}" Width="1.2*" />
-                <DataGridTextColumn Header="Folder" Binding="{Binding Folder, Mode=OneWay}" Width="1.6*" />
-                <DataGridTextColumn Header="Action" Binding="{Binding Action, Mode=OneWay}" Width="120" />
-                <DataGridTextColumn Header="Outcome" Binding="{Binding Outcome, Mode=OneWay}" Width="100" />
-                <DataGridTextColumn Header="Duration" Binding="{Binding Duration, Mode=OneWay}" Width="80" />
-                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="80" />
-                <DataGridTextColumn x:Name="SubjectColumn" Header="Subject" Binding="{Binding Subject, Mode=OneWay}" Width="1.6*" />
-                <DataGridTextColumn Header="Detail" Binding="{Binding Detail, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
+                <DataGridTextColumn Header="Time" Binding="{Binding At, Mode=OneWay}" Width="164" ElementStyle="{StaticResource Cell}" />
+                <DataGridTemplateColumn Header="Account and folder" Width="1.5*" MinWidth="180" SortMemberPath="Account">
+                    <DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate>
+                            <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                <TextBlock Text="{Binding Account, Mode=OneWay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Account, Mode=OneWay}"
+                                           Visibility="{Binding Account, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                                <TextBlock Text="{Binding Folder, Mode=OneWay}" Style="{StaticResource CellSub}"
+                                           Visibility="{Binding Folder, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                            </StackPanel>
+                        </DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
+                <DataGridTextColumn Header="Action" Binding="{Binding Action, Mode=OneWay}" Width="128" ElementStyle="{StaticResource Cell}" />
+                <DataGridTextColumn Header="Outcome" Binding="{Binding Outcome, Mode=OneWay}" Width="106" ElementStyle="{StaticResource Cell}" />
+                <DataGridTextColumn Header="Duration" Binding="{Binding Duration, Mode=OneWay}" Width="90" ElementStyle="{StaticResource NumCell}" />
+                <DataGridTextColumn Header="Size" Binding="{Binding Size, Mode=OneWay}" Width="86" ElementStyle="{StaticResource NumCell}" />
+                <DataGridTextColumn x:Name="SubjectColumn" Header="Subject" Binding="{Binding Subject, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
+                <DataGridTextColumn Header="Detail" Binding="{Binding Detail, Mode=OneWay}" Width="2*" MinWidth="220" ElementStyle="{StaticResource WrapCell}" />
             </DataGrid.Columns>
         </DataGrid>
     </DockPanel>

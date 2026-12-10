@@ -6,6 +6,7 @@ using MailBridge.App.ViewModels;
 using MailBridge.Auth;
 using MailBridge.Core;
 using MailBridge.Hosting;
+using MailBridge.Ipc;
 using Microsoft.Win32;
 
 namespace MailBridge.App.Services;
@@ -60,38 +61,42 @@ public sealed class FilePicker(Func<Window?> owner) : IFilePicker
 
 /// <summary>
 /// Interactive Microsoft sign-in in this process (it needs a window). Tokens go to the per-user protected cache
-/// that the background agent shares; this class never sees, stores or logs them.
+/// that the background agent shares; this class never sees, stores or logs them. Which Entra application
+/// (client) id to use is decided by the agent (<c>signin.get</c>) and handed in with every request.
 /// </summary>
 public sealed class SignInService(AppPaths paths, Func<Window?> owner) : ISignInService
 {
     private readonly Dictionary<string, MicrosoftIdentity> _identities = new(StringComparer.OrdinalIgnoreCase);
 
-    private EntraOptions Options(string overrideClientId) => MachineConfig.Load(paths).ToEntra(overrideClientId.Trim());
-
-    public bool HasClientId(string overrideClientId) => Guid.TryParse(Options(overrideClientId).ClientId, out _);
-
-    private MicrosoftIdentity Identity(EntraOptions options)
+    private MicrosoftIdentity Identity(string clientId, bool useBroker)
     {
-        if (!_identities.TryGetValue(options.ClientId, out var identity))
-            _identities[options.ClientId] = identity = new MicrosoftIdentity(options, paths.Identity);
+        if (!Guid.TryParse(clientId, out _)) throw new AuthenticationRequiredException(EntraOptions.NoClientIdMessage);
+        var key = clientId + "|" + useBroker;
+        if (!_identities.TryGetValue(key, out var identity))
+            _identities[key] = identity = new MicrosoftIdentity(new EntraOptions { ClientId = clientId, UseBroker = useBroker }, paths.Identity);
         // The window handle is read here, on the UI thread; the sign-in itself continues on other threads.
         var handle = owner() is { } w ? new WindowInteropHelper(w).EnsureHandle() : IntPtr.Zero;
         identity.ParentWindow = () => handle;
         return identity;
     }
 
-    public Task<SignInResult> SignInAsync(string overrideClientId, string tenantId, string? loginHint, CancellationToken ct = default)
+    public Task<SignInResult> SignInAsync(SignInRequest request, CancellationToken ct = default) =>
+        Identity(request.ClientId, request.UseBroker).SignInAsync(request.ClientId, request.TenantId, request.LoginHint, ct);
+
+    public Task<SignInResult> SignInForSourceAsync(SignInRequest request, SourceKind kind, CancellationToken ct = default) =>
+        Identity(request.ClientId, request.UseBroker).SignInForSourceAsync(request.ClientId, request.TenantId, request.LoginHint, kind, ct);
+
+    public Task SignOutAsync(TargetMailbox mailbox, SignInConfig config)
     {
-        var options = Options(overrideClientId);
-        if (!Guid.TryParse(options.ClientId, out _))
-            throw new AuthenticationRequiredException("No Entra application (client) id is configured. Enter it under Settings, or install with ENTRA_CLIENT_ID=<guid>. See docs/entra-setup.md.");
-        return Identity(options).SignInAsync(options.ClientId, tenantId, loginHint, ct);
+        var clientId = mailbox.Setting("clientId", config.EffectiveClientId);
+        // Without a usable client id nothing can have been signed in with it, so there is nothing to remove.
+        return Guid.TryParse(clientId, out _) ? Identity(clientId, config.UseBroker).SignOutAsync(mailbox) : Task.CompletedTask;
     }
 
-    public Task SignOutAsync(TargetMailbox mailbox)
+    public Task SignOutAsync(SourceAccount account, SignInConfig config)
     {
-        var options = Options(mailbox.Setting("clientId"));
-        return Guid.TryParse(options.ClientId, out _) ? Identity(options).SignOutAsync(mailbox) : Task.CompletedTask;
+        var clientId = account.Setting(SourceAuth.ClientIdSetting, config.EffectiveClientId);
+        return Guid.TryParse(clientId, out _) ? Identity(clientId, config.UseBroker).SignOutAsync(account) : Task.CompletedTask;
     }
 }
 

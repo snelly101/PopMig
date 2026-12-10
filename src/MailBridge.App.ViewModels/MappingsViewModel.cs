@@ -3,11 +3,15 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using MailBridge.Core;
 using MailBridge.Core.Mappings;
+using MailBridge.Engine;
 using MailBridge.Ipc;
 
 namespace MailBridge.App.ViewModels;
 
-public sealed record MappingRow(string SetId, string MappingId, string Source, string Target, string Scope, string Options, int Priority, bool Paused, string State);
+/// <param name="Location">Where the mapped source folder is now, as the engine resolves it by folder identity; says so when that differs from the path saved with the mapping.</param>
+/// <param name="Progress">Destination copies made against source messages in scope, from the engine status; "not known yet" before the first status.</param>
+public sealed record MappingRow(string SetId, string MappingId, string Source, string Target, string Scope, string Options, int Priority, bool Paused, string State,
+    string Location, bool Relocated, string Progress);
 
 public sealed record SetRow(SetView View, string Name, string Policy, string Switches, bool Paused, string State, int MappingCount, int Revision)
 {
@@ -31,6 +35,9 @@ public sealed partial class MappingsViewModel(AppServices services) : PageViewMo
 
     private List<SourceView> _sources = [];
     private List<MailboxView> _mailboxes = [];
+    private Dictionary<string, MappingProgress> _progress = [];
+
+    public string PriorityHelp => SetEditorViewModel.PriorityHelp;
 
     public string Explanation =>
         "A replication set is one independent copy job with one policy. Inside a set each source folder goes to exactly one destination folder, which is what lets MailBridge recognise a move. " +
@@ -42,6 +49,8 @@ public sealed partial class MappingsViewModel(AppServices services) : PageViewMo
         _sources = await Agent.CallAsync<List<SourceView>>(Api.SourcesList);
         _mailboxes = await Agent.CallAsync<List<MailboxView>>(Api.MailboxesList);
         var sets = await Agent.CallAsync<List<SetView>>(Api.SetsList);
+        // The engine's own view of every mapping: where its source folder is now, and how far it is.
+        _progress = (await Agent.CallAsync<EngineStatus>(Api.Status)).Mappings.GroupBy(m => m.MappingId).ToDictionary(g => g.Key, g => g.First());
         Sets.Sync(sets.Select(v => new SetRow(v, v.Set.Name, Format.Policy(v.Set.Policy), Format.Switches(v.Set.Switches), v.Set.Paused,
             !v.Set.Enabled ? "Disabled" : v.Set.Paused ? "Paused" : "Active", v.Mappings.Count, v.Set.Revision)).ToList(), r => Format.Signature(r.View));
         Selected = Sets.FirstOrDefault(s => s.Id == keep) ?? Sets.FirstOrDefault();
@@ -64,8 +73,15 @@ public sealed partial class MappingsViewModel(AppServices services) : PageViewMo
                 if (m.Flatten) options.Add("flattened");
                 if (!m.AutoCreateFolders) options.Add("no folder creation");
                 options.Add(Format.Duplicates(m.Duplicates).ToLowerInvariant());
+                if (!m.IncludeChildren) options.Add("this folder only");
+                else if (!m.DiscoverNewChildren) options.Add("no new subfolders");
+                _progress.TryGetValue(m.Id, out var progress);
+                var saved = PathUtil.Normalise(m.SourcePath);
+                var relocated = progress != null && !PathUtil.Equal(PathUtil.Normalise(progress.SourcePath), saved);
                 rows.Add(new MappingRow(set.Id, m.Id, $"{source} / {m.SourcePath}", $"{mailbox} / {m.TargetPath}", MappingEngine.DescribeScope(m), string.Join(", ", options), m.Priority,
-                    m.Paused, set.Paused ? "Paused (set)" : m.Paused ? "Paused" : "Active"));
+                    m.Paused, set.Paused ? "Paused (set)" : m.Paused ? "Paused" : "Active",
+                    progress == null ? Format.NotKnown : relocated ? $"{progress.SourcePath} (mapped as {m.SourcePath})" : progress.SourcePath, relocated,
+                    progress == null ? Format.NotKnown : $"{Format.Count(progress.Done)} of {Format.Count(progress.InScope)} copied" + (progress.Failed > 0 ? $", {Format.Count(progress.Failed)} failed" : "")));
             }
         Mappings.Sync(rows);
         if (keep != null) SelectedMapping = Mappings.FirstOrDefault(m => m.MappingId == keep);
@@ -111,7 +127,7 @@ public sealed partial class MappingsViewModel(AppServices services) : PageViewMo
     {
         if (Selected is not { } set) return;
         if (!await Services.Dialogs.ConfirmAsync("Delete replication set",
-                $"Delete the replication set '{set.Name}' and its {set.MappingCount} mapping(s)?\n\nMailBridge stops migrating these folders. No mail is removed from the source or from Microsoft 365.", "Delete set")) return;
+                $"Delete the replication set '{set.Name}' and its {Format.Plural(set.MappingCount, "mapping")}?\n\nMailBridge stops migrating these folders. No mail is removed from the source or from Microsoft 365.", "Delete set")) return;
         await RunAsync(async () =>
         {
             await Agent.CallAsync(Api.SetsDelete, new IdArgs(set.Id));

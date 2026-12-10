@@ -109,8 +109,9 @@ public sealed partial class MappingDraft : ObservableObject
     public List<string> ExcludedFolderIds { get; init; } = [];
     public string ExcludedText { get; init; } = "";
     public string Source => $"{SourceName} / {SourcePath}";
+    public string Destination => $"{MailboxAddress} / {TargetPath}";
 
-    [ObservableProperty] private string _targetPath = "";
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(Destination))] private string _targetPath = "";
     [ObservableProperty] private bool _includeChildren = true;
     [ObservableProperty] private bool _discoverNewChildren = true;
     [ObservableProperty] private bool _flatten;
@@ -120,6 +121,13 @@ public sealed partial class MappingDraft : ObservableObject
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(ScopeText))] private DateTime? _rangeTo;
     [ObservableProperty] private string _timeZoneId = "";
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(ScopeText))] private bool _monitor = true;
+
+    /// <summary>A drop-down reports "nothing selected" as null; for the time zone that means this computer's zone.</summary>
+    partial void OnTimeZoneIdChanged(string value)
+    {
+        if (value == null) TimeZoneId = "";
+    }
+
     [ObservableProperty] private DuplicatePolicy _duplicates = DuplicatePolicy.SkipExisting;
     [ObservableProperty] private int _priority;
     [ObservableProperty] private bool _paused;
@@ -159,7 +167,7 @@ public sealed partial class MappingDraft : ObservableObject
     {
         Id = m.Id, SourceAccountId = m.SourceAccountId, SourceName = sourceName, SourceFolderId = m.SourceFolderId, SourcePath = m.SourcePath,
         TargetMailboxId = m.TargetMailboxId, MailboxAddress = mailboxAddress, ExcludedFolderIds = [.. m.ExcludedFolderIds],
-        ExcludedText = m.ExcludedFolderIds.Count == 0 ? "" : $"{m.ExcludedFolderIds.Count} subfolder(s) excluded",
+        ExcludedText = m.ExcludedFolderIds.Count == 0 ? "" : Format.Plural(m.ExcludedFolderIds.Count, "subfolder") + " excluded",
         TargetPath = m.TargetPath, IncludeChildren = m.IncludeChildren, DiscoverNewChildren = m.DiscoverNewChildren, Flatten = m.Flatten, AutoCreateFolders = m.AutoCreateFolders,
         History = m.History, RangeFrom = m.RangeFrom?.ToDateTime(TimeOnly.MinValue), RangeTo = m.RangeTo?.ToDateTime(TimeOnly.MinValue), TimeZoneId = m.TimeZoneId,
         Monitor = m.Monitor, Duplicates = m.Duplicates, Priority = m.Priority, Paused = m.Paused,
@@ -167,6 +175,25 @@ public sealed partial class MappingDraft : ObservableObject
 }
 
 public sealed record FindingRow(IssueSeverity Severity, string SeverityText, string Code, string Message);
+
+/// <summary>What is known, without reading any mail, about one mapping of the set being edited. "Not known yet" is never shown as zero.</summary>
+public sealed record EstimateRow(string MappingId, string Source, string Mailbox, string Folders, string Items, string Size, string HeadersOnly, string Oversized, string Note)
+{
+    public static EstimateRow From(MappingEstimate e, string source, string mailbox) => new(e.MappingId, $"{source} / {e.SourcePath}", mailbox, Format.Count(e.Folders),
+        Format.Known(e.Items), Format.KnownBytes(e.Bytes), Format.Known(e.HeadersOnly),
+        e.Oversized == null ? Format.NotKnown : e.MessageSizeLimitBytes is { } limit ? $"{Format.Count(e.Oversized.Value)} over {Format.Bytes(limit)}" : Format.Count(e.Oversized.Value),
+        e.Note ?? "");
+}
+
+/// <summary>What is already known about a destination mailbox: its state, what the server offers and the last consented write test.</summary>
+public sealed record MailboxFactRow(string Mailbox, string StateKey, string State, string LastSuccess, string Abilities, string WriteTest, string LastError)
+{
+    public static MailboxFactRow From(MailboxFacts f) => new(f.Address, f.State, Format.AccountState(f.State), f.LastSuccess == null ? Format.NotKnown : Format.Date(f.LastSuccess),
+        MailboxRow.DescribeCapabilities(f.Capabilities), ProbeText.Summary(f.WriteProbe), f.LastError ?? "");
+}
+
+/// <summary>One difference between the saved replication set and the one being edited, with what it means for mail already copied.</summary>
+public sealed record ChangeRow(string Change, string Source, string Before, string After, string Consequence);
 
 /// <summary>
 /// Editor of one replication set: two folder trees, the mapping grid, live validation and the preview of
@@ -188,8 +215,23 @@ public sealed partial class SetEditorViewModel : PageViewModel
         "With nothing chosen on the right, folders keep their name and special folders go to their Microsoft 365 equivalent (Inbox to Inbox, Sent to Sent Items). " +
         "With 'Include subfolders' on, ticking a folder ticks its subfolders; untick a subfolder to exclude it.";
 
+    public const string CategoriesNote =
+        "Outlook categories are not carried over. The mail travels into Exchange Online over IMAP, which cannot represent categories, so there is no switch for them.";
+    public const string PriorityHelp =
+        "Priority: within the same kind of work (new mail, moves, history) a mapping with a higher number is handled first. A lower priority is slower but never starved: it still gets a regular turn.";
+    public const string DiscoverHelp =
+        "Discover new subfolders: when on, subfolders created later at the source are included automatically. When off, only the subfolders that exist when the mapping is saved are included; later ones are left out.";
+    public const string MultiSelectHelp =
+        "Selecting several folders: tick each one, or hold Ctrl and click folders to tick or untick them, or tick one and hold Shift while clicking another to tick every folder in between. " +
+        "On the keyboard, Space ticks the selected folder and Shift+Space ticks the range from the folder ticked last. Dragging a ticked folder takes all ticked folders with it.";
+    public const string OperationPreview =
+        "Saving queues copies only: one upload for each message in scope, new mail first. Saving never queues a move. A move happens later, and only when a message is proven to have moved between mapped folders at the source. " +
+        "Mail already copied is never reorganised because a mapping changed.";
+
     private readonly ReplicationSet? _original;
     private readonly Dictionary<string, List<FolderView>> _sourceFolders = [];
+    private IReadOnlyList<PreviewRow>? _savedPreview;
+    private FolderNode? _lastTicked;
     private readonly Dictionary<string, List<DestFolderView>> _destFolders = [];
     private readonly Func<DateTime> _today;
     private int _validationVersion;
@@ -208,8 +250,9 @@ public sealed partial class SetEditorViewModel : PageViewModel
         {
             _name = s.Name; _policy = s.Policy;
             _itemMoves = s.Switches.ItemMoves; _folderRenames = s.Switches.FolderRenames; _readState = s.Switches.ReadState;
-            _flags = s.Switches.Flags; _categories = s.Switches.Categories; _deletionHandling = s.Switches.DeletionHandling;
-            _settlementSeconds = s.SettlementSeconds; _bulkChangeThreshold = s.BulkChangeThreshold; _softDeleteGraceHours = s.SoftDeleteGraceHours;
+            _flags = s.Switches.Flags; _deletionHandling = s.Switches.DeletionHandling;
+            _settlementSeconds = s.SettlementSeconds; _bulkChangeThreshold = s.BulkChangeThreshold; _bulkChangeWindowSeconds = s.BulkChangeWindowSeconds;
+            _softDeleteGraceHours = s.SoftDeleteGraceHours;
         }
         Drafts.CollectionChanged += (_, _) => { OnPropertyChanged(nameof(HasDrafts)); RaiseSaveState(); };
     }
@@ -225,6 +268,11 @@ public sealed partial class SetEditorViewModel : PageViewModel
     public string NewMailOnlyHelpText => NewMailOnlyHelp;
     public string FullMirrorWarningText => FullMirrorWarning;
     public string MappingRuleHelpText => MappingRuleHelp;
+    public string CategoriesNoteText => CategoriesNote;
+    public string PriorityHelpText => PriorityHelp;
+    public string DiscoverHelpText => DiscoverHelp;
+    public string MultiSelectHelpText => MultiSelectHelp;
+    public string OperationPreviewText => OperationPreview;
 
     // ---- the set ----
     [ObservableProperty] private string _name = "";
@@ -233,10 +281,11 @@ public sealed partial class SetEditorViewModel : PageViewModel
     [ObservableProperty] private bool _folderRenames;
     [ObservableProperty] private bool _readState;
     [ObservableProperty] private bool _flags;
-    [ObservableProperty] private bool _categories;
     [ObservableProperty] private bool _deletionHandling;
     [ObservableProperty] private int _settlementSeconds = 120;
     [ObservableProperty] private int _bulkChangeThreshold = 500;
+    /// <summary>The period over which detected moves are added up for <see cref="BulkChangeThreshold"/>.</summary>
+    [ObservableProperty] private int _bulkChangeWindowSeconds = 900;
     [ObservableProperty] private int _softDeleteGraceHours = 72;
     [ObservableProperty] private string _reason = "";
     [ObservableProperty] private bool _acknowledgeWarnings;
@@ -289,7 +338,20 @@ public sealed partial class SetEditorViewModel : PageViewModel
     [ObservableProperty] private bool _hasWarnings;
     [ObservableProperty] private string _validationSummary = "Not validated yet.";
     [ObservableProperty] private string _estimatedVolume = "";
-    [ObservableProperty] private long _estimatedItems;
+    /// <summary>Null while the sources have not said how many messages every covered folder holds.</summary>
+    [ObservableProperty] private long? _estimatedItems;
+    /// <summary>Null until every covered folder has been listed once by MailBridge.</summary>
+    [ObservableProperty] private long? _estimatedBytes;
+    public ObservableCollection<EstimateRow> Estimates { get; } = [];
+    /// <summary>Why a figure is not known, or what it covers; each distinct note of the agent once.</summary>
+    public ObservableCollection<string> EstimateNotes { get; } = [];
+    public ObservableCollection<MailboxFactRow> MailboxFacts { get; } = [];
+    /// <summary>What will not be carried or needs attention before starting: headers-only and oversized messages, limits of a source, categories.</summary>
+    public ObservableCollection<string> Unsupported { get; } = [];
+    /// <summary>For an existing set: what this edit changes compared with what is saved. Empty for a new set.</summary>
+    public ObservableCollection<ChangeRow> Changes { get; } = [];
+    [ObservableProperty] private string _changesSummary = "";
+    public bool IsExisting => !IsNew;
     [ObservableProperty] private bool _saved;
     public ReplicationSet? SavedSet { get; private set; }
 
@@ -368,7 +430,7 @@ public sealed partial class SetEditorViewModel : PageViewModel
                 SourceTree.Add(n);
             }
             FolderNode.Filter(SourceTree, SourceSearch.Trim());
-            SourceTreeNote = folders.Count == 0 ? "This account reported no folders." : $"{folders.Count} folders. Counts are as last listed.";
+            SourceTreeNote = folders.Count == 0 ? "This account reported no folders." : $"{Format.Plural(folders.Count, "folder")}. Counts are as last listed.";
         }
         catch (Exception ex) when (Describe(ex) is { } text)
         {
@@ -399,7 +461,7 @@ public sealed partial class SetEditorViewModel : PageViewModel
                 DestTree.Add(n);
             }
             FolderNode.Filter(DestTree, DestSearch.Trim());
-            DestTreeNote = $"{folders.Count} existing folders in {mailbox.Address}. Folders that do not exist yet are created when 'Create missing folders' is on.";
+            DestTreeNote = $"{Format.Plural(folders.Count, "existing folder")} in {mailbox.Address}. Folders that do not exist yet are created when 'Create missing folders' is on.";
         }
         catch (Exception ex) when (Describe(ex) is { } text)
         {
@@ -418,13 +480,50 @@ public sealed partial class SetEditorViewModel : PageViewModel
 
     private void OnSourceChecked(FolderNode node)
     {
-        if (_suppressChecks || !Defaults.IncludeChildren) return;
+        if (_suppressChecks) return;
+        _lastTicked = node;   // the start of a Shift range, however the tick was made
+        if (!Defaults.IncludeChildren) return;
         _suppressChecks = true;
         try { foreach (var d in node.Descendants()) d.IsChecked = node.IsChecked; }
         finally { _suppressChecks = false; }
     }
 
     private IEnumerable<FolderNode> AllSourceNodes() => SourceTree.SelectMany(r => r.Descendants().Prepend(r));
+
+    /// <summary>Ctrl+click or Space: ticks or unticks one folder. It becomes the start of a Shift range.</summary>
+    public void ToggleTick(FolderNode node)
+    {
+        if (!node.Exists) return;
+        node.IsChecked = !node.IsChecked;
+        _lastTicked = node;
+    }
+
+    /// <summary>
+    /// Shift+click or Shift+Space: ticks every folder that holds mail from the folder ticked last to
+    /// <paramref name="to"/>, in the order the tree shows them (folders hidden by the search or inside a
+    /// collapsed folder are not part of the range; with 'Include subfolders' on, ticking a folder still ticks its
+    /// subfolders). Without an earlier tick only <paramref name="to"/> is ticked.
+    /// </summary>
+    public void TickRange(FolderNode to)
+    {
+        var shown = new List<FolderNode>();
+        foreach (var r in SourceTree) Walk(r);
+        var end = shown.IndexOf(to);
+        if (end < 0) return;
+        var start = _lastTicked == null ? -1 : shown.IndexOf(_lastTicked);
+        if (start < 0) start = end;
+        for (var i = Math.Min(start, end); i <= Math.Max(start, end); i++)
+            if (shown[i].Exists) shown[i].IsChecked = true;
+        _lastTicked = to;
+
+        void Walk(FolderNode n)
+        {
+            if (!n.IsVisible) return;
+            shown.Add(n);
+            if (!n.IsExpanded) return;
+            foreach (var c in n.Children) Walk(c);
+        }
+    }
 
     /// <summary>Ticked folders that become mappings, each with the unticked subfolders it excludes.</summary>
     public List<(FolderNode Root, List<FolderNode> Excluded)> CheckedRoots()
@@ -510,7 +609,11 @@ public sealed partial class SetEditorViewModel : PageViewModel
 
     private void Track(MappingDraft draft)
     {
-        draft.PropertyChanged += (_, e) => { if (e.PropertyName is not (nameof(MappingDraft.ScopeText) or nameof(MappingDraft.IsDateRange) or nameof(MappingDraft.MonitorApplies))) QueueValidation(); };
+        draft.PropertyChanged += (_, e) =>
+        {
+            // Derived texts change together with the property that was really edited; one validation is enough.
+            if (e.PropertyName is not (nameof(MappingDraft.ScopeText) or nameof(MappingDraft.IsDateRange) or nameof(MappingDraft.MonitorApplies) or nameof(MappingDraft.Destination))) QueueValidation();
+        };
         Drafts.Add(draft);
     }
 
@@ -610,17 +713,19 @@ public sealed partial class SetEditorViewModel : PageViewModel
             d.History = Defaults.History; d.RangeFrom = Defaults.RangeFrom; d.RangeTo = Defaults.RangeTo; d.TimeZoneId = Defaults.TimeZoneId;
             d.Monitor = Defaults.Monitor; d.Duplicates = Defaults.Duplicates;
         }
-        Notice = $"History and duplicate options applied to {Drafts.Count} mapping(s).";
+        Notice = $"History and duplicate options applied to {Format.Plural(Drafts.Count, "mapping")}.";
     }
 
     public ReplicationSet BuildSet()
     {
-        var switches = new ChangeSwitches { ItemMoves = ItemMoves, FolderRenames = FolderRenames, ReadState = ReadState, Flags = Flags, Categories = Categories, DeletionHandling = DeletionHandling };
+        // Categories is always saved as off: the engine cannot write categories, so the application offers no switch for them.
+        var switches = new ChangeSwitches { ItemMoves = ItemMoves, FolderRenames = FolderRenames, ReadState = ReadState, Flags = Flags, Categories = false, DeletionHandling = DeletionHandling };
         var basis = _original ?? new ReplicationSet { Id = SetId, Name = "" };
         return basis with
         {
             Name = Name.Trim(), Policy = Policy, Switches = switches,
-            SettlementSeconds = Math.Max(0, SettlementSeconds), BulkChangeThreshold = Math.Max(1, BulkChangeThreshold), SoftDeleteGraceHours = Math.Max(0, SoftDeleteGraceHours),
+            SettlementSeconds = Math.Max(0, SettlementSeconds), BulkChangeThreshold = Math.Max(1, BulkChangeThreshold),
+            BulkChangeWindowSeconds = Math.Max(0, BulkChangeWindowSeconds), SoftDeleteGraceHours = Math.Max(0, SoftDeleteGraceHours),
         };
     }
 
@@ -645,9 +750,10 @@ public sealed partial class SetEditorViewModel : PageViewModel
         var mappings = Drafts.Select(d => d.ToMapping(set.Id)).ToList();
         if (mappings.Count == 0)
         {
-            Findings.Clear(); Preview.Clear();
+            Findings.Clear(); Preview.Clear(); Estimates.Clear(); EstimateNotes.Clear(); MailboxFacts.Clear(); Unsupported.Clear();
             HasErrors = HasWarnings = false; Validated = false;
-            ValidationSummary = "Nothing is mapped yet."; EstimatedVolume = ""; EstimatedItems = 0;
+            ValidationSummary = "Nothing is mapped yet."; EstimatedVolume = ""; EstimatedItems = null; EstimatedBytes = null;
+            await ShowChangesAsync([]);
             return;
         }
         var result = await Agent.CallAsync<ValidateResult>(Api.SetsValidate, new ValidateArgs(set, mappings));
@@ -664,38 +770,100 @@ public sealed partial class SetEditorViewModel : PageViewModel
         if (signature != _warningSignature) { _warningSignature = signature; AcknowledgeWarnings = false; }
         var errors = mine.Count(f => f.Severity == IssueSeverity.Error);
         var warnings = mine.Count(f => f.Severity == IssueSeverity.Warning);
-        ValidationSummary = errors > 0 ? $"{errors} error(s) block saving; {warnings} warning(s)."
-            : warnings > 0 ? $"No errors. {warnings} warning(s) must be acknowledged before saving."
+        ValidationSummary = errors > 0 ? $"{Format.Plural(errors, "error")} {Format.Word(errors, "blocks", "block")} saving; {Format.Plural(warnings, "warning")}."
+            : warnings > 0 ? $"No errors. {Format.Plural(warnings, "warning")} must be acknowledged before saving."
             : "No errors or warnings.";
-        await EstimateAsync(result.Preview);
+        await EstimateAsync(set, mappings);
+        await ShowChangesAsync(result.Preview);
         Validated = true;
     }
 
-    /// <summary>Estimated volume from the folder item counts the sources last reported; an indication, not a promise.</summary>
-    private async Task EstimateAsync(IReadOnlyList<PreviewRow> preview)
+    /// <summary>
+    /// Volume and destination facts from the agent (<c>sets.preflight</c>). Nothing is read from a mailbox for it:
+    /// the figures are what the sources reported at their last folder listing and what MailBridge's own ledger
+    /// holds. Whatever the agent does not know is shown as "not known yet", never as zero.
+    /// </summary>
+    private async Task EstimateAsync(ReplicationSet set, List<Mapping> mappings)
     {
-        long items = 0;
-        var unknown = 0;
-        foreach (var group in preview.GroupBy(p => p.SourceAccount))
+        var preflight = await Agent.CallAsync<PreflightResult>(Api.SetsPreflight, new ValidateArgs(set, mappings));
+        string Source(string id) => SourceAccounts.FirstOrDefault(a => a.Id == id)?.Name ?? id;
+        string Mailbox(string id) => Mailboxes.FirstOrDefault(m => m.Id == id)?.Address ?? id;
+        Estimates.Sync(preflight.Mappings.Select(e => EstimateRow.From(e, Source(e.SourceAccountId), Mailbox(e.TargetMailboxId))).ToList());
+        MailboxFacts.Sync(preflight.Mailboxes.Select(MailboxFactRow.From).ToList());
+        EstimateNotes.Sync(preflight.Mappings.Where(e => e.Note is { Length: > 0 }).Select(e => e.Note!).Distinct().ToList());
+
+        var all = preflight.Mappings;
+        var folders = all.Sum(e => e.Folders);
+        var withItems = all.Where(e => e.Items != null).ToList();
+        var withBytes = all.Where(e => e.Bytes != null).ToList();
+        EstimatedItems = withItems.Count == all.Count ? withItems.Sum(e => e.Items!.Value) : null;
+        EstimatedBytes = withBytes.Count == all.Count ? withBytes.Sum(e => e.Bytes!.Value) : null;
+        if (folders == 0) EstimatedVolume = "No folder is covered by these mappings.";
+        else
         {
-            var account = SourceAccounts.FirstOrDefault(a => a.Name == group.Key);
-            List<FolderView>? folders = null;
-            if (account != null && !_sourceFolders.TryGetValue(account.Id, out folders))
-            {
-                try { _sourceFolders[account.Id] = folders = await Agent.CallAsync<List<FolderView>>(Api.SourcesFolders, new FoldersArgs(account.Id)); }
-                catch (Exception ex) when (Describe(ex) != null) { folders = null; }
-            }
-            foreach (var row in group)
-            {
-                var count = folders?.FirstOrDefault(f => PathUtil.Equal(PathUtil.Normalise(f.Path), PathUtil.Normalise(row.SourcePath)))?.Items;
-                if (count == null) unknown++; else items += count.Value;
-            }
+            var items = withItems.Count == all.Count ? $"About {Format.Plural(withItems.Sum(e => e.Items!.Value), "item")}"
+                : withItems.Count > 0 ? $"At least {Format.Plural(withItems.Sum(e => e.Items!.Value), "item")} (the count for {Format.Plural(all.Count - withItems.Count, "mapping")} is {Format.NotKnown})"
+                : $"Item count {Format.NotKnown}";
+            var size = withBytes.Count == all.Count ? Format.Bytes(withBytes.Sum(e => e.Bytes!.Value))
+                : withBytes.Count > 0 ? $"at least {Format.Bytes(withBytes.Sum(e => e.Bytes!.Value))} (the size for {Format.Plural(all.Count - withBytes.Count, "mapping")} is {Format.NotKnown})"
+                : $"size {Format.NotKnown}";
+            EstimatedVolume = $"{items} in {Format.Plural(folders, "folder")}; {size}. Counts are the sources' own figures and sizes come from folders MailBridge has listed before; no mail is read for an estimate. " +
+                              "Date ranges, baselines and mail that is already in Microsoft 365 reduce what is actually copied.";
         }
-        EstimatedItems = items;
-        EstimatedVolume = preview.Count == 0 ? "No folder is covered by these mappings."
-            : $"{(unknown > 0 ? "At least " : "About ")}{Format.Count(items)} items in {Format.Count(preview.Count)} folders"
-              + (unknown > 0 ? $" ({unknown} folder(s) did not report a count)." : ".")
-              + " Based on the sources' last folder listing; date ranges, baselines and items already in Microsoft 365 reduce what is actually copied.";
+
+        var notes = new List<string>();
+        var headersKnown = all.Where(e => e.HeadersOnly != null).ToList();
+        var headersOnly = headersKnown.Sum(e => e.HeadersOnly!.Value);
+        if (headersOnly > 0)
+            notes.Add($"{Format.Plural(headersOnly, "message")} at the source {Format.Word(headersOnly, "has", "have")} only the headers downloaded. Each is copied once the full message is available there.");
+        if (headersKnown.Count < all.Count)
+            notes.Add($"Whether messages are held as headers only is {Format.NotKnown} for {Format.Plural(all.Count - headersKnown.Count, "mapping")}: MailBridge has not listed those folders before.");
+        var oversizedKnown = all.Where(e => e.Oversized != null).ToList();
+        var oversized = oversizedKnown.Sum(e => e.Oversized!.Value);
+        if (oversized > 0)
+            notes.Add($"{Format.Plural(oversized, "message")} {Format.Word(oversized, "is", "are")} larger than the destination mailbox accepts. {Format.Word(oversized, "It", "They")} cannot be copied and will be reported as {Format.Word(oversized, "an exception", "exceptions")}.");
+        if (oversizedKnown.Count < all.Count)
+            notes.Add($"Oversized messages are {Format.NotKnown} for {Format.Plural(all.Count - oversizedKnown.Count, "mapping")}: the folders have not been listed before, or the mailbox's size limit is not known (test its connection).");
+        foreach (var account in SourceAccounts.Where(a => a.Warnings.Length > 0 && mappings.Any(m => m.SourceAccountId == a.Id)))
+            notes.Add($"{account.Name}: {account.Warnings}");
+        notes.Add(CategoriesNote);
+        Unsupported.Sync(notes);
+    }
+
+    /// <summary>
+    /// For an existing set: which folders this edit adds, drops or sends elsewhere, compared with what is saved.
+    /// Both sides come from the agent's own resolution of the mappings (<c>sets.validate</c>), so the comparison
+    /// shows effective folders, not just the mapping rows.
+    /// </summary>
+    private async Task ShowChangesAsync(IReadOnlyList<PreviewRow> proposed)
+    {
+        if (_original == null) { Changes.Clear(); ChangesSummary = ""; return; }
+        _savedPreview ??= _existingMappings.Count == 0 ? []
+            : (await Agent.CallAsync<ValidateResult>(Api.SetsValidate, new ValidateArgs(_original, _existingMappings))).Preview;
+        static string Key(PreviewRow r) => r.SourceAccount + "\n" + PathUtil.Normalise(r.SourcePath).ToLowerInvariant();
+        static string Where(PreviewRow r) => $"{r.TargetMailbox} / {r.TargetPath}";
+        var before = _savedPreview.GroupBy(Key).ToDictionary(g => g.Key, g => g.First());
+        var after = proposed.GroupBy(Key).ToDictionary(g => g.Key, g => g.First());
+        var rows = new List<ChangeRow>();
+        foreach (var (key, now) in after.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            var source = $"{now.SourceAccount} / {now.SourcePath}";
+            if (!before.TryGetValue(key, out var was))
+                rows.Add(new("Added", source, "Not covered", Where(now), "Mail in this folder will be copied according to its history setting."));
+            else if (!string.Equals(Where(was), Where(now), StringComparison.OrdinalIgnoreCase))
+                rows.Add(new("Destination changed", source, Where(was), Where(now),
+                    "Mail copied so far stays where it is; MailBridge does not reorganise existing copies. Mail copied from now on goes to the new folder, and verification reports the earlier copies as 'stale location'."));
+            else if (was.Scope != now.Scope || was.Paused != now.Paused)
+                rows.Add(new("Options changed", source, was.Scope + (was.Paused ? ", paused" : ""), now.Scope + (now.Paused ? ", paused" : ""),
+                    "The folder and its destination stay the same. Mail already copied is not touched."));
+        }
+        foreach (var (key, was) in before.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            if (!after.ContainsKey(key))
+                rows.Add(new("Removed", $"{was.SourceAccount} / {was.SourcePath}", Where(was), "Not covered",
+                    "MailBridge stops copying from this folder. Mail already copied stays in Microsoft 365; nothing is removed anywhere."));
+        Changes.Sync(rows);
+        ChangesSummary = rows.Count == 0 ? "This edit does not change which folders are copied or where they go."
+            : $"This edit changes {Format.Plural(rows.Count, "folder")}: " + string.Join(", ", rows.GroupBy(r => r.Change).Select(g => $"{g.Count()} {g.Key.ToLowerInvariant()}")) + ". Nothing changes until the set is saved.";
     }
 
     /// <summary>Saves the set and its mappings. Errors block; warnings need the acknowledgement; Full Mirror needs a reason.</summary>

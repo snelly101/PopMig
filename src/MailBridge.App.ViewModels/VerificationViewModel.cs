@@ -20,6 +20,13 @@ public sealed record FolderEvidenceRow(FolderVerification Evidence, string Set, 
 /// <summary>Verification evidence, report export and the cutover wizard.</summary>
 public sealed partial class VerificationViewModel(AppServices services) : PageViewModel(services)
 {
+    /// <summary>What redaction does and does not do, as implemented by the reporting module (docs/reports.md, "Redaction").</summary>
+    public const string RedactionNoteText =
+        "Reports are redacted by default. Redaction replaces the part of every mail address before the @, account names that are not addresses, every folder name below the top level, " +
+        "the device name and the Windows user by stable tokens, also inside messages and reasons. Mail domains, top-level folder names, the customer, engineer, reference and replication set names, " +
+        "counts, sizes and times stay readable. It is pseudonymisation for sharing, not encryption: the same value always gets the same token, and someone who has the state database can work a token out. " +
+        "Message subjects and message identifiers are left out of every report, redacted or not. Tick 'Full report' only when the recipient may see the addresses and folder names.";
+
     public override string Title => "Verification and Reports";
     public override bool AutoRefresh => !IsBusy && Wizard is not { IsBusy: true };
 
@@ -49,17 +56,18 @@ public sealed partial class VerificationViewModel(AppServices services) : PageVi
     public ObservableCollection<string> Discrepancies { get; } = [];
 
     public IReadOnlyList<Choice<string>> Formats { get; } = [new("pdf", "PDF"), new("csv", "CSV"), new("json", "JSON"), new("all", "All three")];
+    /// <summary>The report kinds the agent offers. Every one of them includes the exceptions and the audit trail.</summary>
     public IReadOnlyList<Choice<string>> Kinds { get; } =
     [
-        new("summary", "Summary"), new("verification", "Verification (runs a standard verification)"), new("exceptions", "Exceptions"),
-        new("audit", "Audit trail"), new("cutover", "Cutover (runs a cutover check)"),
+        new("summary", "Summary (uses the last verification)"), new("verification", "Verification (verifies first)"), new("cutover", "Cutover (runs the cutover check first)"),
     ];
     [ObservableProperty] private string _exportFormat = "pdf";
     [ObservableProperty] private string _exportKind = "summary";
     [ObservableProperty] private bool _exportFull;
     [ObservableProperty] private string _exportFolder = "";
     [ObservableProperty] private string? _lastExport;
-    public string RedactionNote => "Reports are redacted by default: addresses and folder names are masked so the report can be shared. Tick 'Full report' only when the recipient may see them.";
+    public string RedactionNote => RedactionNoteText;
+    public string KindNote => "Every report includes the accepted and open exceptions and the audit trail. A report is written into a folder; MailBridge chooses the file name.";
 
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(WizardOpen))] private CutoverWizardViewModel? _wizard;
     public bool WizardOpen => Wizard != null;
@@ -77,6 +85,16 @@ public sealed partial class VerificationViewModel(AppServices services) : PageVi
     partial void OnScopeMappingIdChanged(string value)
     {
         if (value == null) ScopeMappingId = "";
+    }
+
+    partial void OnExportFormatChanged(string value)
+    {
+        if (value == null) ExportFormat = "pdf";
+    }
+
+    partial void OnExportKindChanged(string value)
+    {
+        if (value == null) ExportKind = "summary";
     }
 
     partial void OnSelectedFolderChanged(FolderEvidenceRow? value) =>
@@ -98,7 +116,7 @@ public sealed partial class VerificationViewModel(AppServices services) : PageVi
         SelectedFolder = Folders.FirstOrDefault(f => !f.Clean) ?? Folders.FirstOrDefault();
         TotalMissing = report.Folders.Sum(f => f.Missing);
         var dirty = report.Folders.Count(f => !f.Clean);
-        ReportSummary = $"{report.Level} verification finished {Format.Date(report.Finished)} ({Format.Span(report.Finished - report.Started)}): {report.Folders.Count} folder(s) checked, "
+        ReportSummary = $"{report.Level} verification finished {Format.Date(report.Finished)} ({Format.Span(report.Finished - report.Started)}): {Format.Plural(report.Folders.Count, "folder")} checked, "
             + (dirty == 0 ? "no discrepancies." : $"{dirty} with discrepancies.")
             + (report.Folders.Count == 0 ? " Nothing is mapped in this scope." : "");
     }
@@ -110,20 +128,32 @@ public sealed partial class VerificationViewModel(AppServices services) : PageVi
     [RelayCommand]
     public Task RunVerificationAsync() => RunAsync(async () => Show(await Agent.CallAsync<VerificationReport>(Api.Verify, Args(false))));
 
+    /// <summary>
+    /// What the Dashboard's Verify button does: a standard verification of every mapping of every replication set,
+    /// whatever level and scope were last chosen here. The page is left showing exactly that choice.
+    /// </summary>
+    public Task RunStandardForAllAsync()
+    {
+        Level = VerifyLevel.Standard;
+        ScopeSetId = "";
+        ScopeMappingId = "";
+        return RunVerificationAsync();
+    }
+
     /// <summary>The one explicit repair action: after review, queue the items a verification confirmed as missing.</summary>
     [RelayCommand]
     private async Task QueueMissingAsync()
     {
         if (TotalMissing == 0) return;
         if (!await Services.Dialogs.ConfirmAsync("Queue confirmed missing items",
-                $"The last verification found {TotalMissing} item(s) that are in scope at the source but have no copy in Microsoft 365 and no operation in progress.\n\n" +
+                $"The last verification found {Format.Plural(TotalMissing, "item")} that {Format.Word(TotalMissing, "is", "are")} in scope at the source but {Format.Word(TotalMissing, "has", "have")} no copy in Microsoft 365 and no operation in progress.\n\n" +
                 "MailBridge will verify again in the same scope and queue the items that are still confirmed missing for copying. Nothing is deleted or overwritten.\n\nHave you reviewed the discrepancies?",
                 "Verify again and queue")) return;
         await RunAsync(async () =>
         {
             var report = await Agent.CallAsync<VerificationReport>(Api.Verify, Args(true));
             Show(report);
-            Notice = $"{report.Folders.Sum(f => f.Missing)} confirmed missing item(s) were queued for copying. Run a verification again when the queue has drained.";
+            Notice = $"{Format.Plural(report.Folders.Sum(f => f.Missing), "confirmed missing item")} queued for copying; they are listed on the Verification tab of the Migration Queue. Run a verification again when the queue has drained.";
         });
     }
 
@@ -183,6 +213,9 @@ public sealed partial class WizardStep(int number, string title, string descript
 
 public sealed record TestRow(string Account, string Kind, bool Ok, string Result, string Message);
 
+/// <summary>What shows that MailBridge may write to a mailbox: the consented write test, and what it has already copied there.</summary>
+public sealed record PermissionRow(string Mailbox, string StateKey, string State, string Abilities, string WriteTest, string Copied);
+
 /// <summary>
 /// Cutover wizard. It checks and reports, and at the end offers one explicit decision: stop monitoring.
 /// It never changes DNS, removes accounts or mail, or uninstalls anything.
@@ -196,9 +229,9 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
     {
         Steps =
         [
-            new(1, "Test connections and sign-ins", "Every enabled source and Microsoft 365 mailbox is tested now."),
+            new(1, "Connections, scope and permissions", "Every enabled source and Microsoft 365 mailbox is tested now; the saved mappings are validated and what is known about volume and write access is shown."),
             new(2, "Final delta", "All mapped folders are rescanned so the last changes at the source are picked up."),
-            new(3, "Wait for the queue to drain", "Everything found must be copied or moved before verifying. Failures can be retried here."),
+            new(3, "Wait for the delta and the queue", "Every requested rescan must have finished and everything found must be copied or moved before verifying. Failures can be retried here."),
             new(4, "Verify every mapping", "A standard or deep verification of all mappings."),
             new(5, "Cutover check", "The engine's own readiness decision, with reasons."),
             new(6, "Decision", "Review the result and decide whether to stop monitoring."),
@@ -216,11 +249,22 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
     private int _stepIndex;
     [ObservableProperty] private VerifyLevel _level = VerifyLevel.Standard;
     [ObservableProperty] private string _drainText = "";
+    [ObservableProperty] private string _deltaText = "";
     [ObservableProperty] private bool _drained;
     [ObservableProperty] private long _drainFailed;
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(HasResult), nameof(ResultHeadline), nameof(ResultKey), nameof(VerifiedText), nameof(LateArrivalsText), nameof(SourceActiveText))] private CutoverReport? _result;
     [ObservableProperty] private bool _monitoringStopped;
+    /// <summary>The monitoring gap as the engine knows it, in words; shown with the decision.</summary>
+    [ObservableProperty] private string _gapText = "";
+    /// <summary>True while a monitoring gap exists that not every folder has been rescanned since.</summary>
+    [ObservableProperty] private bool _gapUnresolved;
+    [ObservableProperty] private string _scopeText = "";
     public ObservableCollection<TestRow> Tests { get; } = [];
+    public ObservableCollection<EstimateRow> Scope { get; } = [];
+    public ObservableCollection<PermissionRow> Permissions { get; } = [];
+    public ObservableCollection<FindingRow> ScopeFindings { get; } = [];
+    /// <summary>Folders that were asked for a rescan and have not been listed again yet (the first 200).</summary>
+    public ObservableCollection<string> PendingFolders { get; } = [];
     public ObservableCollection<FolderEvidenceRow> Folders { get; } = [];
     public ObservableCollection<string> Reasons { get; } = [];
 
@@ -235,13 +279,19 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
     /// <summary>A step must have been run before moving on; the cutover check at the end is the authority either way.</summary>
     public bool CanNext => StepIndex < Steps.Count - 1 && Current.State is StepState.Passed or StepState.Attention;
 
+    partial void OnLevelChanged(VerifyLevel value)
+    {
+        // The wizard offers Standard and Deep only; anything else falls back to Standard.
+        if (Levels.All(l => l.Value != value)) Level = VerifyLevel.Standard;
+    }
+
     public bool HasResult => Result != null;
     public string ResultKey => Result?.Readiness ?? "NotReady";
     public string ResultHeadline => Result == null ? "The cutover check has not been run." : Format.Readiness(Result.Readiness);
     public string VerifiedText => Result == null ? "" : $"Verified {Format.Date(Result.VerifiedAt)}; source checkpoint taken {Format.Date(Result.CheckpointAt)}.";
     public string LateArrivalsText => Result == null ? "" : Result.LateArrivals == 0
         ? "No late arrivals: nothing reached the source after the checkpoint."
-        : $"{Result.LateArrivals} late arrival(s): message(s) reached the source after the checkpoint and are not covered by this verification.";
+        : $"{Format.Plural(Result.LateArrivals, "late arrival")}: {Format.Word(Result.LateArrivals, "a message", "messages")} reached the source after the checkpoint and {Format.Word(Result.LateArrivals, "is", "are")} not covered by this verification.";
     public string SourceActiveText => Result == null ? "" : Result.SourceStillActive
         ? "The source is still active: mail is still arriving or changing there. Keep monitoring until mail flow has been switched to Microsoft 365."
         : "The source showed no activity since the checkpoint.";
@@ -283,19 +333,65 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
         await RunAsync(RefreshDrainAsync, background: true);
     }
 
+    /// <summary>The monitoring gap in words. "Not recorded" is said as such, never as "none ever".</summary>
+    public static (string Text, bool Unresolved) DescribeGap(MonitoringView m)
+    {
+        if (m.GapFrom is { } from && m.GapTo is { } to)
+        {
+            var period = $"monitoring was not running from {Format.Date(from)} to {Format.Date(to)} (computer asleep, switched off or signed out, or MailBridge stopped)";
+            return m.GapResolved
+                ? ($"Monitoring gap, closed: {period}. Every monitored folder has been listed completely since, so changes made in that period have been picked up.", false)
+                : ($"Unresolved monitoring gap: {period}, and {Format.Plural(m.FoldersNotRescannedSinceGap, "monitored folder")} {Format.Word(m.FoldersNotRescannedSinceGap, "has", "have")} not been listed completely since. " +
+                   "Changes made at the source in that period may not have been seen yet. This blocks a clean cutover result until those folders have been rescanned.", true);
+        }
+        return ("No monitoring gap is recorded: monitoring has not been interrupted since the folders were last listed completely.", false);
+    }
+
+    /// <summary>
+    /// The queue and the final delta together. The step is not done while a rescan that was asked for is still
+    /// outstanding (<c>status.monitoring</c>) or a monitoring gap is unresolved, however empty the queue looks:
+    /// the rescan is what finds the last changes.
+    /// </summary>
     private async Task RefreshDrainAsync()
     {
         var s = await Agent.CallAsync<EngineStatus>(Api.Status);
+        var m = await Agent.CallAsync<MonitoringView>(Api.StatusMonitoring);
         var queued = s.QueueLive + s.QueueHistorical + s.QueueMoves + s.QueueRetry + s.QueueUncertain;
+        var rescans = Math.Max(m.PendingRescans, s.PendingRescans);
+        (GapText, GapUnresolved) = DescribeGap(m);
+        PendingFolders.Sync(m.Folders.Select(f => $"{f.SourceAccount} / {f.Path}: last listed completely {(f.LastCompleteScan == null ? "never" : Format.Date(f.LastCompleteScan))}"
+                                                  + (f.LastError is { Length: > 0 } e ? $"; last error: {e}" : "")).ToList());
         DrainFailed = s.Failed;
-        Drained = queued == 0 && s.AwaitingCorrelation == 0;
-        DrainText = $"{Format.Count(queued)} queued or in progress, {Format.Count(s.AwaitingCorrelation)} being correlated, {Format.Count(s.QueueBlocked)} blocked, {Format.Count(s.Failed)} failed."
-            + (s.Paused ? " MailBridge is paused, so the queue cannot drain; resume it on the Dashboard." : "")
+        DeltaText = rescans > 0
+            ? $"Final delta: {Format.Plural(rescans, "mapped folder")} still {Format.Word(rescans, "has", "have")} to be rescanned."
+            : GapUnresolved ? "Final delta: no rescan is waiting, but a monitoring gap is not closed yet (see below)."
+            : "Final delta: every requested rescan has finished.";
+        DrainText = $"{Format.Count(queued)} queued or in progress, {Format.Count(s.AwaitingCorrelation)} being correlated, {Format.Count(s.AwaitingQueueSpace)} waiting for room in the queue, " +
+                    $"{Format.Count(s.QueueBlocked)} blocked, {Format.Count(s.Failed)} failed."
             + (s.EtaMinutes is { } eta ? $" About {Format.Eta(eta)} left at the current speed." : "");
-        if (Drained)
-            Set(s.Failed + s.QueueBlocked > 0 ? StepState.Attention : StepState.Passed,
-                s.Failed + s.QueueBlocked > 0 ? $"The queue is empty, but {s.Failed} failed and {s.QueueBlocked} blocked operation(s) remain. Retry them, or deal with them under Errors and Warnings / Migration Queue." : "The queue is empty.");
-        else Set(StepState.Running, "Waiting for the queue to drain…");
+
+        var working = queued + s.AwaitingCorrelation + s.AwaitingQueueSpace + rescans > 0 || GapUnresolved;
+        var stuck = s.Failed + s.QueueBlocked;
+        // Messages in scope without a copy and nothing queued for them: about to be planned, unless a decision or a failure holds them.
+        var aboutToBePlanned = !working && s.WithoutDestinationCopy > 0 && stuck + s.OpenConflicts == 0;
+        Drained = !working && !aboutToBePlanned;
+        if (s.Paused)
+        {
+            Drained = false;
+            Set(StepState.Attention, "MailBridge is paused, so nothing is rescanned and the queue cannot drain. Resume it (top right) and check again.");
+        }
+        else if (s.SafetyStop && (queued > 0 || s.AwaitingQueueSpace > 0))
+        {
+            Drained = false;
+            Set(StepState.Attention, "The safety stop is on: every write to Microsoft 365 is halted, so the queue cannot drain. Switch it off in Settings and check again.");
+        }
+        else if (!Drained)
+            Set(StepState.Running, rescans > 0 || GapUnresolved ? "Waiting for the final delta: folders are still being rescanned…" : "Waiting for the queue to drain…");
+        else if (stuck > 0 || s.WithoutDestinationCopy > 0)
+            Set(StepState.Attention, $"The delta has finished and the queue is empty, but {Format.Plural(s.Failed, "failed operation")} and {Format.Plural(s.QueueBlocked, "blocked operation")} remain"
+                + (s.WithoutDestinationCopy > 0 ? $", and {Format.Plural(s.WithoutDestinationCopy, "message")} in scope {Format.Word(s.WithoutDestinationCopy, "has", "have")} no copy in Microsoft 365" : "")
+                + ". Retry them, or deal with them under Errors and Warnings and the Migration Queue.");
+        else Set(StepState.Passed, "The final delta has finished and the queue is empty.");
     }
 
     [RelayCommand]
@@ -303,7 +399,7 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
     {
         var n = await Agent.CallAsync<CountResult>(Api.QueueRetry);
         await RefreshDrainAsync();
-        Notice = $"{n.Count} failed or retrying operation(s) queued for another attempt.";
+        Notice = $"{Format.Plural(n.Count, "failed or retrying operation")} queued for another attempt.";
     });
 
     /// <summary>Runs the action of the current step.</summary>
@@ -318,35 +414,83 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
         _ => Task.CompletedTask,
     };
 
+    /// <summary>
+    /// Step 1: live connection tests (which also prove the sign-in state), validation of every saved set (scope)
+    /// and what the agent knows about volume and write access (<c>sets.preflight</c>, the write test, bytes
+    /// already copied). Unknown figures are shown as "not known yet".
+    /// </summary>
     private async Task TestsAsync()
     {
         Set(StepState.Running, "Testing…");
-        Tests.Clear();
-        var failed = 0;
+        Tests.Clear(); Scope.Clear(); Permissions.Clear(); ScopeFindings.Clear();
+        int failed = 0, errors = 0, warnings = 0, folders = 0, proven = 0;
         try
         {
-            foreach (var s in (await Agent.CallAsync<List<SourceView>>(Api.SourcesList)).Where(s => s.Account.Enabled))
+            var sources = await Agent.CallAsync<List<SourceView>>(Api.SourcesList);
+            foreach (var s in sources.Where(s => s.Account.Enabled))
             {
                 var r = await Agent.CallAsync<ConnectionTestResult>(Api.SourcesTest, new IdArgs(s.Account.Id));
                 Tests.Add(new TestRow(s.Account.Name, Format.Kind(s.Account.Kind), r.Ok, r.Ok ? "Connected" : "Failed", r.Message + (r.Warnings.Count > 0 ? " " + string.Join(" ", r.Warnings) : "")));
                 if (!r.Ok) failed++;
             }
-            foreach (var m in (await Agent.CallAsync<List<MailboxView>>(Api.MailboxesList)).Where(m => m.Mailbox.Enabled))
+            var before = await Agent.CallAsync<List<MailboxView>>(Api.MailboxesList);
+            foreach (var m in before.Where(m => m.Mailbox.Enabled))
             {
                 var r = await Agent.CallAsync<ConnectionTestResult>(Api.MailboxesTest, new IdArgs(m.Mailbox.Id));
                 Tests.Add(new TestRow(m.Mailbox.Name, "Microsoft 365", r.Ok, r.Ok ? "Connected" : "Failed", r.Message + (r.Warnings.Count > 0 ? " " + string.Join(" ", r.Warnings) : "")));
                 if (!r.Ok) failed++;
             }
+
+            var mailboxes = (await Agent.CallAsync<List<MailboxView>>(Api.MailboxesList)).ToDictionary(m => m.Mailbox.Id);
+            var sets = (await Agent.CallAsync<List<SetView>>(Api.SetsList)).Where(s => s.Mappings.Count > 0).ToList();
+            var seenFindings = new HashSet<string>();
+            var seenMailboxes = new HashSet<string>();
+            foreach (var set in sets)
+            {
+                var validation = await Agent.CallAsync<ValidateResult>(Api.SetsValidate, new ValidateArgs(set.Set, set.Mappings));
+                foreach (var f in validation.Findings.Where(f => f.Severity != IssueSeverity.Info).OrderByDescending(f => f.Severity))
+                {
+                    if (!seenFindings.Add(f.Code + "|" + f.Message)) continue;
+                    ScopeFindings.Add(new FindingRow(f.Severity, Format.Severity(f.Severity), f.Code, f.Message));
+                    if (f.Severity == IssueSeverity.Error) errors++; else warnings++;
+                }
+                var preflight = await Agent.CallAsync<PreflightResult>(Api.SetsPreflight, new ValidateArgs(set.Set, set.Mappings));
+                foreach (var e in preflight.Mappings)
+                {
+                    folders += e.Folders;
+                    Scope.Add(EstimateRow.From(e, sources.FirstOrDefault(s => s.Account.Id == e.SourceAccountId)?.Account.Name ?? e.SourceAccountId,
+                        mailboxes.TryGetValue(e.TargetMailboxId, out var mb) ? mb.Mailbox.MailboxAddress : e.TargetMailboxId));
+                }
+                foreach (var fact in preflight.Mailboxes)
+                {
+                    if (!seenMailboxes.Add(fact.MailboxId)) continue;
+                    var copied = mailboxes.TryGetValue(fact.MailboxId, out var view) ? view.BytesCopied : 0;
+                    var passed = fact.WriteProbe != null && ProbeText.Passed(fact.WriteProbe.Result);
+                    if (passed || copied > 0) proven++;
+                    Permissions.Add(new PermissionRow(fact.Address, fact.State, Format.AccountState(fact.State), MailboxRow.DescribeCapabilities(fact.Capabilities), ProbeText.Summary(fact.WriteProbe),
+                        copied > 0 ? $"{Format.Bytes(copied)} already copied by MailBridge" : "Nothing copied yet"));
+                }
+            }
         }
         catch { Set(StepState.Attention, "The tests could not be completed."); throw; }
-        Set(failed == 0 && Tests.Count > 0 ? StepState.Passed : StepState.Attention,
-            Tests.Count == 0 ? "No enabled accounts to test." : failed == 0 ? $"All {Tests.Count} account(s) connected." : $"{failed} of {Tests.Count} account(s) failed. Fix them before cutover.");
+
+        ScopeText = Scope.Count == 0 ? "Scope: nothing is mapped."
+            : $"Scope: {Format.Plural(Scope.Count, "mapping")} covering {Format.Plural(folders, "folder")}; "
+              + (errors > 0 ? $"{Format.Plural(errors, "validation error")}" : "no validation errors")
+              + (warnings > 0 ? $", {Format.Plural(warnings, "warning")}" : "") + ". "
+              + $"Write access is shown for {proven} of {Format.Plural(Permissions.Count, "mailbox", "mailboxes")} (by a passed write test or by mail MailBridge has already copied there).";
+        var connections = Tests.Count == 0 ? "No enabled accounts to test."
+            : failed == 0 ? $"All {Format.Plural(Tests.Count, "account")} connected."
+            : $"{failed} of {Format.Plural(Tests.Count, "account")} failed. Fix them before cutover.";
+        Set(failed == 0 && Tests.Count > 0 && errors == 0 ? StepState.Passed : StepState.Attention, connections + " " + ScopeText);
     }
 
     private async Task DeltaAsync()
     {
         var n = await Agent.CallAsync<CountResult>(Api.Delta, new ScopeArgs());
-        Set(n.Count > 0 ? StepState.Passed : StepState.Attention, n.Count > 0 ? $"{n.Count} mapped folder(s) are being rescanned." : "No mapped folders were found to rescan.");
+        Set(n.Count > 0 ? StepState.Passed : StepState.Attention,
+            n.Count > 0 ? $"{Format.Plural(n.Count, "mapped folder")} {Format.Word(n.Count, "is", "are")} being rescanned. The next step waits until every one of them has been listed again."
+                : "No mapped folders were found to rescan.");
     }
 
     private async Task VerifyAsync()
@@ -359,14 +503,19 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
         var dirty = report.Folders.Count(f => !f.Clean);
         Set(dirty == 0 && report.Folders.Count > 0 ? StepState.Passed : StepState.Attention,
             report.Folders.Count == 0 ? "Nothing is mapped, so nothing was verified."
-            : dirty == 0 ? $"{report.Level} verification of {report.Folders.Count} folder(s): no discrepancies."
-            : $"{report.Level} verification: {dirty} of {report.Folders.Count} folder(s) have discrepancies. Details are on the Verification page.");
+            : dirty == 0 ? $"{report.Level} verification of {Format.Plural(report.Folders.Count, "folder")}: no discrepancies."
+            : $"{report.Level} verification: {dirty} of {Format.Plural(report.Folders.Count, "folder")} {Format.Word(dirty, "has", "have")} discrepancies. Details are on the Verification page.");
     }
 
     private async Task CheckAsync()
     {
         Set(StepState.Running, "Checking…");
-        try { Result = await Agent.CallAsync<CutoverReport>(Api.Cutover, new CutoverArgs(Level)); }
+        try
+        {
+            Result = await Agent.CallAsync<CutoverReport>(Api.Cutover, new CutoverArgs(Level));
+            // Read after the check: this is the state the decision is made in.
+            (GapText, GapUnresolved) = DescribeGap(await Agent.CallAsync<MonitoringView>(Api.StatusMonitoring));
+        }
         catch { Set(StepState.Attention, "The cutover check could not be completed."); throw; }
         Reasons.Sync(Result.Reasons.ToList());
         Set(Result.Readiness == "NotReady" ? StepState.Attention : StepState.Passed, Format.Readiness(Result.Readiness));
@@ -380,6 +529,7 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
         var warning = Result.Readiness == "NotReady"
             ? "The cutover check says NOT READY. If you stop monitoring now, mail that has not been migrated stays only at the source.\n\n"
             : Result.SourceStillActive ? "The source is still active. Mail that arrives there after you stop monitoring is not migrated.\n\n" : "";
+        if (GapUnresolved) warning += GapText + "\n\n";
         if (!await Services.Dialogs.ConfirmAsync("Stop monitoring",
                 warning + "Stop monitoring pauses every replication set. Nothing is removed, the configuration is kept and monitoring can be resumed at any time.\n\nStop monitoring now?", "Stop monitoring")) return;
         await RunAsync(async () =>
@@ -387,8 +537,8 @@ public sealed partial class CutoverWizardViewModel : PageViewModel
             var sets = await Agent.CallAsync<List<SetView>>(Api.SetsList);
             foreach (var s in sets) await Agent.CallAsync(Api.Pause, new ScopeArgs(s.Set.Id));
             MonitoringStopped = true;
-            Set(StepState.Passed, $"Monitoring stopped: {sets.Count} replication set(s) paused.");
-            Notice = $"Monitoring stopped: {sets.Count} replication set(s) paused. Resume them under Folder Mappings if needed. DNS, accounts and the installation were not touched.";
+            Set(StepState.Passed, $"Monitoring stopped: {Format.Plural(sets.Count, "replication set")} paused.");
+            Notice = $"Monitoring stopped: {Format.Plural(sets.Count, "replication set")} paused. Resume them under Folder Mappings if needed. DNS, accounts and the installation were not touched.";
         });
     }
 }

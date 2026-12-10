@@ -11,7 +11,7 @@
             <TextBlock Text="Replication set" Style="{StaticResource SectionTitle}" />
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="170" />
+                    <ColumnDefinition Width="150" />
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>
@@ -20,11 +20,11 @@
                     <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <TextBlock Grid.Row="0" Text="Name" Style="{StaticResource FieldLabel}" />
-                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" MaxWidth="420" HorizontalAlignment="Left" MinWidth="320" Margin="0,3"
+                <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Width="420" HorizontalAlignment="Left" Margin="0,3"
                          AutomationProperties.Name="Name of the replication set" />
                 <TextBlock Grid.Row="1" Text="Policy" Style="{StaticResource FieldLabel}" />
                 <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding PolicyOptions, Mode=OneWay}" DisplayMemberPath="Label" SelectedValuePath="Value"
-                          SelectedValue="{Binding Policy, Mode=TwoWay}" Width="320" HorizontalAlignment="Left" Margin="0,3" AutomationProperties.Name="Replication policy" />
+                          SelectedValue="{Binding Policy, Mode=TwoWay}" Width="420" HorizontalAlignment="Left" Margin="0,3" AutomationProperties.Name="Replication policy" />
                 <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding PolicyDescription, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,0,0,6" />
             </Grid>
             <Border Style="{StaticResource WarnBanner}" Visibility="{Binding IsFullMirror, Mode=OneWay, Converter={StaticResource BoolToVis}}">
@@ -34,27 +34,41 @@
                 </StackPanel>
             </Border>
 
-            <TextBlock Text="Changes to follow after the first copy" Style="{StaticResource Muted}" Margin="0,6,0,4" />
+            <TextBlock Text="Changes to follow after the first copy" Style="{StaticResource Caption}" Margin="0,6,0,4" />
             <WrapPanel>
                 <CheckBox Content="Item moves" IsChecked="{Binding ItemMoves, Mode=TwoWay}" Margin="0,0,18,4" ToolTip="Follow messages moved between mapped folders (Mirror Moves and Full Mirror)" />
-                <CheckBox Content="Folder renames" IsChecked="{Binding FolderRenames, Mode=TwoWay}" Margin="0,0,18,4" ToolTip="Rename the destination folder when the source folder is renamed; larger restructures need approval" />
-                <CheckBox Content="Read state" IsChecked="{Binding ReadState, Mode=TwoWay}" Margin="0,0,18,4" />
-                <CheckBox Content="Flags" IsChecked="{Binding Flags, Mode=TwoWay}" Margin="0,0,18,4" />
-                <CheckBox Content="Categories" IsChecked="{Binding Categories, Mode=TwoWay}" Margin="0,0,18,4" />
+                <CheckBox Content="Folder renames" IsChecked="{Binding FolderRenames, Mode=TwoWay}" Margin="0,0,18,4" ToolTip="When a source folder is renamed, propose moving MailBridge's own copies to the new path; this always needs your approval. The destination folder itself is never renamed." />
+                <CheckBox Content="Read state" IsChecked="{Binding ReadState, Mode=TwoWay}" Margin="0,0,18,4" ToolTip="Follow later changes of read and unread. The state a message has when it is first copied is always carried." />
+                <CheckBox Content="Flags" IsChecked="{Binding Flags, Mode=TwoWay}" Margin="0,0,18,4" ToolTip="Follow later changes of the follow-up flag. The flag a message has when it is first copied is always carried." />
                 <CheckBox Content="Deletion handling (Full Mirror only, soft delete after approval)" IsChecked="{Binding DeletionHandling, Mode=TwoWay}"
                           IsEnabled="{Binding IsFullMirror, Mode=OneWay}" Margin="0,0,18,4"
                           ToolTip="Off by default. When on, deletions at the source are proposed as batches that move MailBridge's own copies to Deleted Items, only after you approve each batch." />
             </WrapPanel>
+            <TextBlock Text="{Binding CategoriesNoteText, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,0" />
 
             <Expander Header="Advanced" Margin="0,6,0,0">
-                <WrapPanel Margin="0,6,0,0">
-                    <TextBlock Text="Settle time before acting on a change (seconds)" Style="{StaticResource FieldLabel}" />
-                    <TextBox Text="{Binding SettlementSeconds, Mode=TwoWay}" Width="70" Margin="0,0,18,4" AutomationProperties.Name="Settlement seconds" />
-                    <TextBlock Text="Moves in one pass that need approval" Style="{StaticResource FieldLabel}" />
-                    <TextBox Text="{Binding BulkChangeThreshold, Mode=TwoWay}" Width="70" Margin="0,0,18,4" AutomationProperties.Name="Bulk change threshold" />
-                    <TextBlock Text="Soft-delete grace period (hours)" Style="{StaticResource FieldLabel}" />
-                    <TextBox Text="{Binding SoftDeleteGraceHours, Mode=TwoWay}" Width="70" Margin="0,0,0,4" AutomationProperties.Name="Soft delete grace hours" />
-                </WrapPanel>
+                <StackPanel Margin="0,6,0,0">
+                    <WrapPanel>
+                        <StackPanel Margin="0,0,18,6">
+                            <TextBlock Text="Settle time before acting on a change (seconds)" Style="{StaticResource Caption}" />
+                            <TextBox Text="{Binding SettlementSeconds, Mode=TwoWay}" Width="90" HorizontalAlignment="Left" AutomationProperties.Name="Settle time before acting on a change, seconds" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,18,6">
+                            <TextBlock Text="Moves that need approval (number of moves)" Style="{StaticResource Caption}" />
+                            <TextBox Text="{Binding BulkChangeThreshold, Mode=TwoWay}" Width="90" HorizontalAlignment="Left" AutomationProperties.Name="Number of moves above which approval is needed" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,18,6">
+                            <TextBlock Text="…counted over this period (seconds)" Style="{StaticResource Caption}" />
+                            <TextBox Text="{Binding BulkChangeWindowSeconds, Mode=TwoWay}" Width="90" HorizontalAlignment="Left" AutomationProperties.Name="Period over which moves are added up for approval, seconds" />
+                        </StackPanel>
+                        <StackPanel Margin="0,0,0,6">
+                            <TextBlock Text="Soft-delete grace period (hours)" Style="{StaticResource Caption}" />
+                            <TextBox Text="{Binding SoftDeleteGraceHours, Mode=TwoWay}" Width="90" HorizontalAlignment="Left" AutomationProperties.Name="Soft delete grace period, hours" />
+                        </StackPanel>
+                    </WrapPanel>
+                    <TextBlock Style="{StaticResource Muted}"
+                               Text="Bulk changes: when more moves than the number above are detected within the period, they are held as one batch until you approve or reject it under Migration Queue. A rule or a mass filing action is seen folder by folder over several scans; the period makes those count as one change." />
+                </StackPanel>
             </Expander>
         </StackPanel>
     </Border>

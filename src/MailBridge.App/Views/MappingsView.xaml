@@ -5,6 +5,7 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
              xmlns:v="clr-namespace:MailBridge.App.Views"
+             xmlns:local="clr-namespace:MailBridge.App"
              mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:MappingsViewModel}">
     <Grid>
         <!-- Sets and their mappings -->
@@ -14,50 +15,68 @@
                 <TextBlock Text="{Binding Explanation, Mode=OneWay}" Style="{StaticResource Muted}" />
             </StackPanel>
             <v:Banners DockPanel.Dock="Top" />
-            <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-                <Button Content="New replication set…" Command="{Binding NewSetCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,18,4" />
-                <Button Content="Edit set and mappings…" Command="{Binding EditSetCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
-                <Button Content="Pause set" Command="{Binding PauseSetCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
-                <Button Content="Resume set" Command="{Binding ResumeSetCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
-                <Button Content="Delete set…" Command="{Binding DeleteSetCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
-                        ToolTip="Removes the set's configuration. No mail is removed anywhere." />
-            </WrapPanel>
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="2*" MinHeight="110" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="3*" MinHeight="140" />
-                </Grid.RowDefinitions>
-                <DataGrid Grid.Row="0" Style="{StaticResource Table}" ItemsSource="{Binding Sets, Mode=OneWay}" SelectedItem="{Binding Selected, Mode=TwoWay}"
-                          AutomationProperties.Name="Replication sets">
-                    <DataGrid.Columns>
-                        <DataGridTextColumn Header="Replication set" Binding="{Binding Name, Mode=OneWay}" Width="2*" />
-                        <DataGridTextColumn Header="Policy" Binding="{Binding Policy, Mode=OneWay}" Width="1.2*" />
-                        <DataGridTextColumn Header="Changes followed" Binding="{Binding Switches, Mode=OneWay}" Width="3*" ElementStyle="{StaticResource WrapCell}" />
-                        <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="*" />
-                        <DataGridTextColumn Header="Mappings" Binding="{Binding MappingCount, Mode=OneWay}" Width="80" />
-                        <DataGridTextColumn Header="Revision" Binding="{Binding Revision, Mode=OneWay}" Width="80" />
-                    </DataGrid.Columns>
-                </DataGrid>
-                <DockPanel Grid.Row="1" Margin="0,10,0,6">
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <Button Content="Pause mapping" Command="{Binding PauseMappingCommand}" IsEnabled="{Binding HasMappingSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" />
-                        <Button Content="Resume mapping" Command="{Binding ResumeMappingCommand}" IsEnabled="{Binding HasMappingSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0" />
-                    </StackPanel>
-                    <TextBlock Text="{Binding Selected.Name, Mode=OneWay, StringFormat='Mappings of {0}', FallbackValue='Mappings'}" Style="{StaticResource SectionTitle}" VerticalAlignment="Center" />
-                </DockPanel>
-                <DataGrid Grid.Row="2" Style="{StaticResource Table}" ItemsSource="{Binding Mappings, Mode=OneWay}" SelectedItem="{Binding SelectedMapping, Mode=TwoWay}"
-                          AutomationProperties.Name="Mappings of the selected replication set">
-                    <DataGrid.Columns>
-                        <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="2*" />
-                        <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" />
-                        <DataGridTextColumn Header="History" Binding="{Binding Scope, Mode=OneWay}" Width="1.4*" />
-                        <DataGridTextColumn Header="Options" Binding="{Binding Options, Mode=OneWay}" Width="2*" ElementStyle="{StaticResource WrapCell}" />
-                        <DataGridTextColumn Header="Priority" Binding="{Binding Priority, Mode=OneWay}" Width="70" />
-                        <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="*" />
-                    </DataGrid.Columns>
-                </DataGrid>
-            </Grid>
+            <ScrollViewer Style="{StaticResource PageScroll}">
+                <local:FillGrid>
+                    <local:FillGrid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="2*" MinHeight="100" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="3*" MinHeight="150" />
+                        <RowDefinition Height="Auto" />
+                    </local:FillGrid.RowDefinitions>
+                    <WrapPanel Grid.Row="0" Margin="0,0,0,4">
+                        <Button Content="New replication set…" Command="{Binding NewSetCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,18,4" />
+                        <Button Content="Edit set and mappings…" Command="{Binding EditSetCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Opens the editor with the two folder trees. Before saving it shows what the edit changes." />
+                        <Button Content="Pause set" Command="{Binding PauseSetCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                        <Button Content="Resume set" Command="{Binding ResumeSetCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" />
+                        <Button Content="Delete set…" Command="{Binding DeleteSetCommand}" IsEnabled="{Binding HasSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                                ToolTip="Removes the set's configuration. No mail is removed anywhere." />
+                    </WrapPanel>
+                    <DataGrid Grid.Row="1" Style="{StaticResource Table}" ItemsSource="{Binding Sets, Mode=OneWay}" SelectedItem="{Binding Selected, Mode=TwoWay}"
+                              AutomationProperties.Name="Replication sets">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="Replication set" Binding="{Binding Name, Mode=OneWay}" Width="2*" MinWidth="150" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Policy" Binding="{Binding Policy, Mode=OneWay}" Width="118" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Changes followed" Binding="{Binding Switches, Mode=OneWay}" Width="2.4*" MinWidth="160" ElementStyle="{StaticResource WrapCell}" />
+                            <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="90" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Mappings" Binding="{Binding MappingCount, Mode=OneWay}" Width="96" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Revision" Binding="{Binding Revision, Mode=OneWay}" Width="90" ElementStyle="{StaticResource NumCell}" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <DockPanel Grid.Row="2" Margin="0,10,0,6">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Content="Pause mapping" Command="{Binding PauseMappingCommand}" IsEnabled="{Binding HasMappingSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" />
+                            <Button Content="Resume mapping" Command="{Binding ResumeMappingCommand}" IsEnabled="{Binding HasMappingSelection, Mode=OneWay}" Style="{StaticResource ToolbarButton}" Margin="0" />
+                        </StackPanel>
+                        <TextBlock Text="{Binding Selected.Name, Mode=OneWay, StringFormat='Mappings of {0}', FallbackValue='Mappings'}" Style="{StaticResource SectionTitle}" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                    <DataGrid Grid.Row="3" Style="{StaticResource Table}" ItemsSource="{Binding Mappings, Mode=OneWay}" SelectedItem="{Binding SelectedMapping, Mode=TwoWay}"
+                              FrozenColumnCount="1" AutomationProperties.Name="Mappings of the selected replication set">
+                        <DataGrid.Columns>
+                            <!-- The folder as it was mapped, and where it is now (it may have been renamed or moved at the source). -->
+                            <DataGridTemplateColumn Header="Source and current location" Width="2*" MinWidth="220" SortMemberPath="Source">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Source, Mode=OneWay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Source, Mode=OneWay}" />
+                                            <TextBlock Text="{Binding Location, Mode=OneWay, StringFormat='Now at: {0}'}" Style="{StaticResource CellSub}" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" MinWidth="180" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="History" Binding="{Binding Scope, Mode=OneWay}" Width="170" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="Options" Binding="{Binding Options, Mode=OneWay}" Width="1.5*" MinWidth="150" ElementStyle="{StaticResource WrapCell}" />
+                            <DataGridTextColumn Header="Priority" Binding="{Binding Priority, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
+                            <DataGridTextColumn Header="Progress" Binding="{Binding Progress, Mode=OneWay}" Width="132" ElementStyle="{StaticResource Cell}" />
+                            <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="96" ElementStyle="{StaticResource Cell}" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBlock Grid.Row="4" Text="{Binding PriorityHelp, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,0" />
+                </local:FillGrid>
+            </ScrollViewer>
         </DockPanel>
 
         <!-- Editor -->
@@ -68,7 +87,7 @@
                             ToolTip="Errors block saving; warnings must be acknowledged; Full Mirror needs a reason" />
                     <Button Content="Cancel" Command="{Binding CancelEditCommand}" Margin="8,0,0,0" MinWidth="86" />
                 </StackPanel>
-                <TextBlock Text="{Binding Editor.Title, Mode=OneWay}" Style="{StaticResource PageTitle}" />
+                <TextBlock Text="{Binding Editor.Title, Mode=OneWay}" Style="{StaticResource PageTitle}" TextTrimming="CharacterEllipsis" />
             </DockPanel>
             <v:Banners DockPanel.Dock="Top" DataContext="{Binding Editor, Mode=OneWay}" />
             <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False">

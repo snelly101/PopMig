@@ -45,13 +45,27 @@ public interface IFilePicker
     string? PickFolder(string title);
 }
 
-/// <summary>Interactive Microsoft sign-in. Lives in the desktop application because it needs a window.</summary>
+/// <summary>
+/// What an interactive sign-in is asked to use. ClientId is the Entra application (client) id in force for the
+/// account (its own setting, otherwise what the agent reports with <c>signin.get</c>); TenantId is the tenant the
+/// account is bound to, or empty to let any work or school tenant sign in.
+/// </summary>
+public sealed record SignInRequest(string ClientId, bool UseBroker, string TenantId, string? LoginHint);
+
+/// <summary>
+/// Interactive Microsoft sign-in. Lives in the desktop application because it needs a window. The view models
+/// never see a token: a sign-in returns who signed in and in which tenant, nothing else.
+/// </summary>
 public interface ISignInService
 {
-    /// <summary>True when the installation (or the per-user override) supplies an Entra application id.</summary>
-    bool HasClientId(string overrideClientId);
-    Task<SignInResult> SignInAsync(string overrideClientId, string tenantId, string? loginHint, CancellationToken ct = default);
-    Task SignOutAsync(TargetMailbox mailbox);
+    /// <summary>Sign-in for a destination mailbox (Exchange Online IMAP).</summary>
+    Task<SignInResult> SignInAsync(SignInRequest request, CancellationToken ct = default);
+    /// <summary>Sign-in for an IMAP or POP3 source hosted by Microsoft 365; asks for that protocol only.</summary>
+    Task<SignInResult> SignInForSourceAsync(SignInRequest request, SourceKind kind, CancellationToken ct = default);
+    /// <summary>Removes the cached sign-in of a mailbox. <paramref name="config"/> is what the agent reports with <c>signin.get</c>.</summary>
+    Task SignOutAsync(TargetMailbox mailbox, SignInConfig config);
+    /// <summary>Removes the cached sign-in of a source account that signs in with Microsoft.</summary>
+    Task SignOutAsync(SourceAccount account, SignInConfig config);
 }
 
 public interface IClock { DateTimeOffset Now { get; } }
@@ -76,7 +90,10 @@ public sealed record UiState
     public bool CloseNoticeShown { get; init; }
     /// <summary>Mirror of the "start at sign-in" setting so the --startup launch can decide without the agent.</summary>
     public bool StartAtSignIn { get; init; } = true;
-    /// <summary>Per-user Entra application (client) id override; a public identifier, not a secret.</summary>
+    /// <summary>
+    /// Where earlier builds kept this user's Entra application (client) id. It now lives with the agent
+    /// (<c>signin.get</c> / <c>signin.set</c>); a value found here is handed over once and then cleared.
+    /// </summary>
     public string ClientId { get; init; } = "";
 }
 

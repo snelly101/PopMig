@@ -21,12 +21,12 @@ public sealed partial class GuideViewModel : PageViewModel
         Sources = sources; Mailboxes = mailboxes; _mappings = mappings; _finished = finished;
         Steps =
         [
-            new(1, "Customer details", "Printed on reports."),
-            new(2, "Source accounts", "Where the mail is now."),
+            new(1, "Customer", "Customer details, printed on reports."),
+            new(2, "Sources", "The source accounts: where the mail is now."),
             new(3, "Microsoft 365", "Sign in and name the mailbox."),
             new(4, "Map folders", "Which folder goes where."),
             new(5, "Behaviour", "Policy and history."),
-            new(6, "Preflight", "Tests, validation and preview."),
+            new(6, "Preflight", "Tests, validation, volume and preview."),
             new(7, "Start", "Save and begin."),
         ];
         Steps[0].IsCurrent = true;
@@ -65,6 +65,8 @@ public sealed partial class GuideViewModel : PageViewModel
     public bool CanBack => StepIndex > 0;
     public bool ShowNext => StepIndex < Steps.Count - 1;
     public bool CanNext => ShowNext && NextBlocker == null;
+    public string PreflightHelp =>
+        "Tests every account now, validates the mappings and shows what is known about volume, unsupported items and write access. Nothing is copied yet, and no mail is read for the estimate.";
     public string Welcome =>
         "MailBridge copies mail one way, from the accounts you add here into Microsoft 365. The source is only ever read, and nothing is deleted automatically anywhere. " + StatusSummary.UnavailableExplanation;
 
@@ -145,7 +147,10 @@ public sealed partial class GuideViewModel : PageViewModel
         Error = null; Notice = null;
     }
 
-    /// <summary>Preflight: live connection tests, validation of the mappings and the preview with the estimated volume.</summary>
+    /// <summary>
+    /// Preflight: live connection tests, validation of the mappings, the preview of destination folders, and what
+    /// the agent knows about volume, unsupported items and write access (<c>sets.preflight</c>). Nothing is copied.
+    /// </summary>
     [RelayCommand]
     private Task RunPreflightAsync() => RunAsync(async () =>
     {
@@ -165,8 +170,9 @@ public sealed partial class GuideViewModel : PageViewModel
         }
         await Editor!.ValidateAsync();
         PreflightRun = true;
-        PreflightSummary = (failed == 0 ? $"All {Tests.Count} account(s) connected. " : $"{failed} of {Tests.Count} account(s) failed the connection test; migration for those accounts waits until they work. ")
-            + Editor.ValidationSummary + " " + Editor.EstimatedVolume;
+        PreflightSummary = (failed == 0 ? $"All {Format.Plural(Tests.Count, "account")} connected. "
+                               : $"{failed} of {Format.Plural(Tests.Count, "account")} failed the connection test; migration for those accounts waits until they work. ")
+            + Editor.ValidationSummary;
         RaiseNext();
     });
 

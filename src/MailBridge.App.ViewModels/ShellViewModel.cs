@@ -7,7 +7,8 @@ using MailBridge.Ipc;
 
 namespace MailBridge.App.ViewModels;
 
-public sealed partial class NavItem(string key, string title, string glyph, string accessKey, PageViewModel page) : ObservableObject
+/// <param name="page">The page the entry shows; null for the entry of the set-up guide, which is not a page.</param>
+public sealed partial class NavItem(string key, string title, string glyph, string accessKey, PageViewModel? page) : ObservableObject
 {
     public string Key { get; } = key;
     public string Title { get; } = title;
@@ -15,11 +16,11 @@ public sealed partial class NavItem(string key, string title, string glyph, stri
     public string Glyph { get; } = glyph;
     /// <summary>Title with the access key marked for WPF (underscore).</summary>
     public string AccessText { get; } = accessKey;
-    public PageViewModel Page { get; } = page;
+    public PageViewModel? Page { get; } = page;
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(HasBadge), nameof(AccessibleName))] private string _badge = "";
-    [ObservableProperty] private bool _isCurrent;
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(AccessibleName))] private bool _isCurrent;
     public bool HasBadge => Badge.Length > 0;
-    public string AccessibleName => HasBadge ? $"{Title}, {Badge} need attention" : Title;
+    public string AccessibleName => (HasBadge ? $"{Title}, {Badge} need attention" : Title) + (IsCurrent ? ", current" : "");
 }
 
 /// <summary>
@@ -34,6 +35,11 @@ public sealed partial class ShellViewModel : ObservableObject
     public const string ExitWarning =
         "Exit MailBridge?\n\nMonitoring and migration stop for this Windows user until MailBridge is started again (it starts automatically at the next sign-in unless that is switched off). " +
         "Mail that arrives at the source in the meantime is picked up when MailBridge runs again. Nothing is removed.";
+
+    /// <summary>How the sidebar and the first-launch guide go together (one rule, used everywhere).</summary>
+    public const string GuideRule =
+        "While the set-up guide is on screen, the sidebar marks 'Set-up guide' as current and no page. Choosing a page shows that page and keeps the guide waiting; " +
+        "nothing entered in it is lost until it is finished or left on purpose.";
 
     private readonly AppServices _services;
     private readonly TimeSpan[] _reconnectDelays = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)];
@@ -56,6 +62,8 @@ public sealed partial class ShellViewModel : ObservableObject
         Settings = new SettingsViewModel(services);
         Dashboard = new DashboardViewModel(services, NavigateAsync, PollStatusAsync);
         Settings.Saved += ApplySettings;
+        Settings.StateRemoved += () => ExitRequested?.Invoke();
+        GuideNav = new("guide", "Set-up guide", "\uE8FD", "Set-up _guide", null);
         Pages =
         [
             new("dashboard", "Dashboard", "", "_Dashboard", Dashboard),
@@ -69,8 +77,14 @@ public sealed partial class ShellViewModel : ObservableObject
             new("settings", "Settings and About", "", "Se_ttings and About", Settings),
         ];
         _current = Pages[0];
-        _current.IsCurrent = true;
+        MarkCurrent();
     }
+
+    /// <summary>
+    /// Raised when the application has to close without asking: the local migration state was removed and the
+    /// agent has stopped for good. The window does not offer anything afterwards.
+    /// </summary>
+    public event Action? ExitRequested;
 
     public DashboardViewModel Dashboard { get; }
     public SourcesViewModel Sources { get; }
@@ -82,13 +96,15 @@ public sealed partial class ShellViewModel : ObservableObject
     public VerificationViewModel Verification { get; }
     public SettingsViewModel Settings { get; }
     public IReadOnlyList<NavItem> Pages { get; }
+    /// <summary>Sidebar entry of the set-up guide. Shown only while a guide exists; current only while it is on screen.</summary>
+    public NavItem GuideNav { get; }
 
     public string Product => ProductName;
     public string Subtitle => ProductSubtitle;
     public string MonitoringExplanation => StatusSummary.UnavailableExplanation;
 
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(CurrentPage))] private NavItem _current;
-    public PageViewModel CurrentPage => Current.Page;
+    public PageViewModel CurrentPage => Current.Page!;
 
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(IsConnected), nameof(IsUnavailable), nameof(IsConnecting))] private AgentConnection _connection = AgentConnection.Connecting;
     [ObservableProperty] private string? _connectionError;
@@ -100,8 +116,16 @@ public sealed partial class ShellViewModel : ObservableObject
     [ObservableProperty] [NotifyPropertyChangedFor(nameof(TrayTooltip), nameof(TrayStatusLine), nameof(WindowTitle))] private StatusSummary _summary = StatusSummary.From(null, AgentConnection.Connecting, null);
     [ObservableProperty] private bool _isPaused;
     [ObservableProperty] private string? _closeNoticeText;
-    [ObservableProperty] [NotifyPropertyChangedFor(nameof(GuideOpen))] private GuideViewModel? _guide;
-    public bool GuideOpen => Guide != null;
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(GuideOpen), nameof(GuideWaiting), nameof(HasGuide), nameof(GuideWaitingText))] private GuideViewModel? _guide;
+    /// <summary>True while a page is shown although the guide has not been finished or left.</summary>
+    [ObservableProperty] [NotifyPropertyChangedFor(nameof(GuideOpen), nameof(GuideWaiting), nameof(GuideWaitingText))] private bool _guideHidden;
+    public bool HasGuide => Guide != null;
+    /// <summary>The guide is what the content area shows.</summary>
+    public bool GuideOpen => Guide != null && !GuideHidden;
+    /// <summary>The guide exists but a page is shown instead; the window offers to return to it.</summary>
+    public bool GuideWaiting => Guide != null && GuideHidden;
+    public string GuideWaitingText => Guide == null ? ""
+        : $"The set-up guide is waiting at step {Guide.Current.Number} ({Guide.Current.Title}). Nothing entered in it is lost.";
     [ObservableProperty] private long _attentionCount;
 
     public string WindowTitle => $"{ProductName} — {Summary.Headline}";
@@ -145,9 +169,11 @@ public sealed partial class ShellViewModel : ObservableObject
         try
         {
             ApplySettings(await _services.Agent.CallAsync<EngineSettings>(Api.SettingsGet));
+            await HandOverLegacyClientIdAsync();
             await PollStatusAsync();
             if (!_guideDismissed && Guide == null && (await _services.Agent.CallAsync<List<SetView>>(Api.SetsList)).Count == 0)
             {
+                GuideHidden = false;
                 Guide = new GuideViewModel(_services, Sources, Mailboxes, Mappings, GuideFinishedAsync);
                 await Guide.RefreshAsync();
             }
@@ -169,21 +195,55 @@ public sealed partial class ShellViewModel : ObservableObject
         _nextReconnect = _services.Clock.Now + _reconnectDelays[0];
     }
 
+    /// <summary>
+    /// Earlier builds kept this user's Entra application (client) id in the window's own preferences. It is handed
+    /// to the agent once (unless the agent already has one) and removed from the preferences.
+    /// </summary>
+    private async Task HandOverLegacyClientIdAsync()
+    {
+        var ui = _services.UiState.Load();
+        if (ui.ClientId.Length == 0) return;
+        if (Guid.TryParse(ui.ClientId, out _) && (await _services.Agent.CallAsync<SignInConfig>(Api.SignInGet)).EntraClientId.Length == 0)
+            await _services.Agent.CallAsync<SignInConfig>(Api.SignInSet, new SignInConfigArgs(ui.ClientId.Trim()));
+        _services.UiState.Save(_services.UiState.Load() with { ClientId = "" });
+    }
+
     private async Task GuideFinishedAsync(bool started)
     {
         _guideDismissed = true;
         Guide = null;
+        GuideHidden = false;
         await NavigateAsync("dashboard");
         if (started) Dashboard.Notice = "Set-up is complete and migration has started. New mail is handled first; existing mail follows.";
     }
 
-    /// <summary>Opens the first-launch guide again from the Dashboard when nothing is mapped yet.</summary>
+    /// <summary>Opens the set-up guide from the Dashboard, or returns to the one that is waiting.</summary>
     [RelayCommand]
     private async Task OpenGuideAsync()
     {
+        if (Guide != null) { GuideHidden = false; return; }
+        GuideHidden = false;
         Guide = new GuideViewModel(_services, Sources, Mailboxes, Mappings, GuideFinishedAsync);
         await Guide.RefreshAsync();
     }
+
+    /// <summary>Back to the guide that is waiting behind a page.</summary>
+    [RelayCommand]
+    private void ResumeGuide() { if (Guide != null) GuideHidden = false; }
+
+    /// <summary>Leaves the guide for good (the same as its own "Leave the guide" button).</summary>
+    [RelayCommand]
+    private Task LeaveGuideAsync() => Guide == null ? Task.CompletedTask : GuideFinishedAsync(false);
+
+    /// <summary>Exactly one sidebar entry is current: the guide while it is on screen, otherwise the page shown.</summary>
+    private void MarkCurrent()
+    {
+        foreach (var p in Pages) p.IsCurrent = !GuideOpen && ReferenceEquals(p, Current);
+        GuideNav.IsCurrent = GuideOpen;
+    }
+
+    partial void OnGuideChanged(GuideViewModel? value) => MarkCurrent();
+    partial void OnGuideHiddenChanged(bool value) => MarkCurrent();
 
     /// <summary>Navigates to a page by key. "verification:run" also starts a verification.</summary>
     public async Task NavigateAsync(string key)
@@ -192,22 +252,24 @@ public sealed partial class ShellViewModel : ObservableObject
         if (run) key = key[..^4];
         var item = Pages.FirstOrDefault(p => p.Key == key);
         if (item == null) return;
+        // A page was asked for: it is shown. A guide that is open waits behind it; it is not closed.
+        if (Guide != null) GuideHidden = true;
         _navigating = true;
         try { Current = item; } finally { _navigating = false; }
+        MarkCurrent();
         _lastPage = _services.Clock.Now;
         if (!IsConnected) return;
-        await item.Page.RefreshAsync();
-        if (run && item.Page is VerificationViewModel v) await v.RunVerificationAsync();
+        await item.Page!.RefreshAsync();
+        // The Dashboard's Verify button: a standard verification of everything, whatever was last chosen on the page.
+        if (run && item.Page is VerificationViewModel v) await v.RunStandardForAllAsync();
     }
 
     [RelayCommand] private Task NavigateToAsync(string key) => NavigateAsync(key);
 
     partial void OnCurrentChanged(NavItem? oldValue, NavItem newValue)
     {
-        // Selection made directly in the navigation list (mouse or keyboard).
-        if (oldValue != null && oldValue != newValue) oldValue.IsCurrent = false;
-        newValue.IsCurrent = true;
-        if (IsConnected && !_navigating) _ = newValue.Page.RefreshAsync();
+        MarkCurrent();
+        if (IsConnected && !_navigating) _ = newValue.Page!.RefreshAsync();
     }
 
     /// <summary>

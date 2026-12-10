@@ -9,7 +9,12 @@ namespace MailBridge.App.ViewModels;
 public sealed record AccountHealthRow(string Id, string Name, string Kind, string Address, string StateKey, string State, string LastSuccess, string? LastError, string Volume);
 
 public sealed record MappingProgressRow(string MappingId, string Set, string Source, string Target, string Scope, string Policy, bool Paused, string State,
-    long InScope, long Done, long Pending, long Failed, long Excluded, double Percent, string PercentText, string Bytes);
+    long InScope, long Done, long Pending, long Failed, long Excluded, double Percent, string PercentText, string Bytes)
+{
+    /// <summary>Second line under the source: which replication set, and which part of the history.</summary>
+    public string Detail => $"{Set} · {Scope}";
+    public string ProgressText => $"{Format.Count(Done)} of {Format.Count(InScope)} ({PercentText})";
+}
 
 public sealed record Tile(string Label, string Value, string Hint);
 
@@ -58,12 +63,12 @@ public sealed partial class DashboardViewModel(AppServices services, Func<string
         };
         ReadinessReasons.Sync(s.CutoverReasons);
 
-        Sources.Sync(s.Sources.Select(a => Row(a, $"{Format.Count(a.Folders)} folders, {Format.Count(a.Items)} items")).ToList());
-        Targets.Sync(s.Targets.Select(a => Row(a, $"{Format.Count(a.Items)} migrated items in {Format.Count(a.Folders)} folders")).ToList());
+        Sources.Sync(s.Sources.Select(a => Row(a, $"{Format.Plural(a.Folders, "folder")}, {Format.Plural(a.Items, "item")}")).ToList());
+        Targets.Sync(s.Targets.Select(a => Row(a, $"{Format.Plural(a.Items, "migrated item")} in {Format.Plural(a.Folders, "folder")}")).ToList());
         Mappings.Sync(s.Mappings.Select(m =>
         {
             var pct = m.InScope == 0 ? (m.Pending == 0 ? 100.0 : 0) : Math.Min(100, m.Done * 100.0 / m.InScope);
-            var state = m.Paused ? "Paused" : m.Failed > 0 ? "Has failures" : m.Pending > 0 ? "In progress" : "Complete so far";
+            var state = m.Paused ? "Paused" : m.Failed > 0 ? "Has failures" : m.Pending > 0 ? "In progress" : "Done so far";
             return new MappingProgressRow(m.MappingId, m.SetName, $"{m.Source} / {m.SourcePath}", $"{m.Target} / {m.TargetPath}", m.Scope, Format.Policy(m.Policy), m.Paused, state,
                 m.InScope, m.Done, m.Pending, m.Failed, m.Excluded, pct, $"{pct:0}%", Format.Bytes(m.Bytes));
         }).ToList());
@@ -73,10 +78,11 @@ public sealed partial class DashboardViewModel(AppServices services, Func<string
         [
             new("Active mappings", Format.Count(s.ActiveMappings), $"of {Format.Count(s.Mappings.Count)} mapped"),
             new("Items tracked", Format.Count(s.ItemsTracked), "source occurrences in scope"),
-            new("Copied", Format.Count(s.Copied), Format.Bytes(s.BytesCopied)),
+            new("Copied", Format.Count(s.Copied), Format.Bytes(s.BytesCopied) + (s.WithoutDestinationCopy > 0 ? $"; {Format.Count(s.WithoutDestinationCopy)} in scope not copied yet" : "")),
             new("Moves followed", Format.Count(s.Moved), $"{Format.Count(s.QueueMoves)} pending"),
             new("Duplicates skipped", Format.Count(s.DuplicatesSkipped), $"{Format.Count(s.IntentionalCopies)} intentional copies kept"),
-            new("Queue", Format.Count(queued), $"{Format.Count(s.QueueLive)} live, {Format.Count(s.QueueHistorical)} history, {Format.Count(s.QueueRetry)} retrying"),
+            new("Queue", Format.Count(queued), $"{Format.Count(s.QueueLive)} live, {Format.Count(s.QueueHistorical)} history, {Format.Count(s.QueueRetry)} retrying"
+                + (s.AwaitingQueueSpace > 0 ? $"; {Format.Count(s.AwaitingQueueSpace)} more waiting for room in the queue" : "")),
             new("Speed", s.ItemsPerMinute <= 0 ? Format.None : $"{s.ItemsPerMinute:0.#} items/min", Format.Rate(s.BytesPerSecond)),
             new("Estimated time left", Format.Eta(s.EtaMinutes), s.EtaMinutes == null ? "no estimate while nothing is queued or moving" : "at the current speed"),
             new("Failures", Format.Count(s.Failed), $"{Format.Count(s.OpenErrors)} errors, {Format.Count(s.OpenWarnings)} warnings open"),
@@ -102,16 +108,20 @@ public sealed partial class DashboardViewModel(AppServices services, Func<string
     {
         await Agent.CallAsync(Api.Pause, new ScopeArgs());
         await refreshStatus();
-        Notice = "Paused. Nothing is copied or moved until you choose Start / Resume.";
+        Notice = "Paused. Nothing is scanned, copied or moved until you choose Start / Resume.";
     });
 
     [RelayCommand]
     private Task DeltaAsync() => RunAsync(async () =>
     {
         var n = await Agent.CallAsync<CountResult>(Api.Delta, new ScopeArgs());
-        Notice = $"Delta requested: {n.Count} folder(s) will be rescanned now.";
+        Notice = $"Delta requested: {Format.Plural(n.Count, "folder")} will be rescanned now.";
     });
 
+    public const string VerifyToolTip = "Runs a standard verification of all mappings of all replication sets, whatever level or scope was last chosen on the Verification page, and shows the result there.";
+    public string VerifyToolTipText => VerifyToolTip;
+
+    /// <summary>Opens Verification and Reports and runs a standard verification of everything, as the button's tooltip says.</summary>
     [RelayCommand]
     private Task VerifyAsync() => navigate("verification:run");
 

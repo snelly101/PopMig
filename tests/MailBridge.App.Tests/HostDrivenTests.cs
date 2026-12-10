@@ -294,7 +294,7 @@ public class HostDrivenTests
         Assert.Equal(StepState.Passed, w.Current.State);
         w.NextCommand.Execute(null);
         await w.RunStepCommand.ExecuteAsync(null);                      // 2 final delta
-        Assert.Contains("2 mapped folder(s)", w.Current.Result);
+        Assert.Contains("2 mapped folders", w.Current.Result);
         w.NextCommand.Execute(null);
         Assert.True(w.IsDrain);
         await HostFixture.WaitAsync(async () => { await w.RunStepCommand.ExecuteAsync(null); return w.Drained && w.Current.State == StepState.Passed; }, "the queue to drain");

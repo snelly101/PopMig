@@ -5,20 +5,23 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              xmlns:vm="clr-namespace:MailBridge.App.ViewModels;assembly=MailBridge.App.ViewModels"
              xmlns:v="clr-namespace:MailBridge.App.Views"
+             xmlns:local="clr-namespace:MailBridge.App"
              mc:Ignorable="d" d:DataContext="{d:DesignInstance Type=vm:DashboardViewModel}">
     <DockPanel>
-        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                <Button Content="Start / Resume" Command="{Binding StartCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,6,0"
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+            <TextBlock DockPanel.Dock="Left" Text="Dashboard" Style="{StaticResource PageTitle}" VerticalAlignment="Top" Margin="0,0,12,2" />
+            <!-- The buttons wrap onto a second line when the window is narrow. -->
+            <WrapPanel HorizontalAlignment="Right">
+                <Button Content="Start / Resume" Command="{Binding StartCommand}" Style="{StaticResource PrimaryButton}" Margin="0,0,6,4"
                         ToolTip="Start or resume migration and monitoring for all replication sets" />
-                <Button Content="Pa_use" Command="{Binding PauseCommand}" Style="{StaticResource ToolbarButton}" />
-                <Button Content="De_lta" Command="{Binding DeltaCommand}" Style="{StaticResource ToolbarButton}" ToolTip="Rescan every mapped folder now" />
-                <Button Content="Verif_y" Command="{Binding VerifyCommand}" Style="{StaticResource ToolbarButton}" ToolTip="Run a standard verification of all mappings" />
-                <Button Content="E_xport report" Command="{Binding ExportReportCommand}" Style="{StaticResource ToolbarButton}" ToolTip="Save a redacted PDF summary report" />
-                <Button Content="Set-up guide…" Command="{Binding DataContext.OpenGuideCommand, RelativeSource={RelativeSource AncestorType=Window}}" Style="{StaticResource ToolbarButton}" Margin="0"
+                <Button Content="Pa_use" Command="{Binding PauseCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4"
+                        ToolTip="Pause everything: nothing is scanned, copied or moved until resumed" />
+                <Button Content="De_lta" Command="{Binding DeltaCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" ToolTip="Rescan every mapped folder now" />
+                <Button Content="Verif_y" Command="{Binding VerifyCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" ToolTip="{Binding VerifyToolTipText, Mode=OneWay}" />
+                <Button Content="E_xport report" Command="{Binding ExportReportCommand}" Style="{StaticResource ToolbarButton}" Margin="0,0,6,4" ToolTip="Save a redacted PDF summary report and open its folder" />
+                <Button Content="Set-up guide…" Command="{Binding DataContext.OpenGuideCommand, RelativeSource={RelativeSource AncestorType=Window}}" Style="{StaticResource ToolbarButton}" Margin="0,0,0,4"
                         ToolTip="Open the step-by-step guide for adding accounts and mapping folders" />
-            </StackPanel>
-            <TextBlock Text="Dashboard" Style="{StaticResource PageTitle}" />
+            </WrapPanel>
         </DockPanel>
         <v:Banners DockPanel.Dock="Top" />
 
@@ -27,12 +30,12 @@
                 <!-- State -->
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
-                        <StackPanel Orientation="Horizontal">
-                            <Ellipse Width="14" Height="14" Margin="0,0,10,0" VerticalAlignment="Center"
-                                     Fill="{Binding Summary.Category, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
-                            <TextBlock Text="{Binding Summary.Headline, Mode=OneWay}" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}"
-                                       AutomationProperties.Name="{Binding Summary.Headline, Mode=OneWay}" AutomationProperties.LiveSetting="Polite" />
-                        </StackPanel>
+                        <DockPanel>
+                            <Ellipse DockPanel.Dock="Left" Width="14" Height="14" Margin="0,7,10,0" VerticalAlignment="Top"
+                                     local:StateColour.Fill="{Binding Summary.Category, Mode=OneWay}" />
+                            <TextBlock Text="{Binding Summary.Headline, Mode=OneWay}" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" TextWrapping="Wrap"
+                                       AutomationProperties.Name="{Binding Summary.Headline, Mode=OneWay, TargetNullValue=''}" AutomationProperties.LiveSetting="Polite" />
+                        </DockPanel>
                         <TextBlock Text="{Binding Summary.Detail, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,6,0,0" />
                         <Border Style="{StaticResource WarnBanner}" Margin="0,10,0,0"
                                 Visibility="{Binding Summary.GapText, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}">
@@ -54,7 +57,8 @@
                             <Border Style="{StaticResource Card}" Margin="4,0,4,8" Padding="12,10">
                                 <StackPanel>
                                     <TextBlock Text="{Binding Label, Mode=OneWay}" Style="{StaticResource Muted}" />
-                                    <TextBlock Text="{Binding Value, Mode=OneWay}" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,2,0,0" />
+                                    <TextBlock Text="{Binding Value, Mode=OneWay}" FontSize="20" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,2,0,0"
+                                               TextTrimming="CharacterEllipsis" />
                                     <TextBlock Text="{Binding Hint, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,2,0,0" />
                                 </StackPanel>
                             </Border>
@@ -72,32 +76,21 @@
                     <Border Grid.Column="0" Style="{StaticResource Card}">
                         <StackPanel>
                             <TextBlock Text="Monitoring freshness" Style="{StaticResource SectionTitle}" />
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                    <RowDefinition Height="Auto" />
-                                </Grid.RowDefinitions>
-                                <TextBlock Grid.Row="0" Text="Last successful scan" Style="{StaticResource Muted}" Margin="0,2,14,2" />
-                                <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding LastScan, Mode=OneWay}" Style="{StaticResource Body}" />
-                                <TextBlock Grid.Row="1" Text="Oldest folder scan" Style="{StaticResource Muted}" Margin="0,2,14,2" />
-                                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding OldestScan, Mode=OneWay}" Style="{StaticResource Body}" />
-                                <TextBlock Grid.Row="2" Text="Last verification" Style="{StaticResource Muted}" Margin="0,2,14,2" />
-                                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding LastVerification, Mode=OneWay}" Style="{StaticResource Body}" />
-                            </Grid>
+                            <TextBlock Text="Last successful scan" Style="{StaticResource Caption}" />
+                            <TextBlock Text="{Binding LastScan, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,0,0,4" />
+                            <TextBlock Text="Oldest folder scan" Style="{StaticResource Caption}" />
+                            <TextBlock Text="{Binding OldestScan, Mode=OneWay}" Style="{StaticResource Body}" Margin="0,0,0,4" />
+                            <TextBlock Text="Last verification" Style="{StaticResource Caption}" />
+                            <TextBlock Text="{Binding LastVerification, Mode=OneWay}" Style="{StaticResource Body}" />
                         </StackPanel>
                     </Border>
                     <!-- Cutover readiness -->
                     <Border Grid.Column="2" Style="{StaticResource Card}">
                         <StackPanel>
                             <TextBlock Text="Cutover readiness" Style="{StaticResource SectionTitle}" />
-                            <TextBlock Text="{Binding Readiness, Mode=OneWay}" FontSize="16" FontWeight="SemiBold"
-                                       Foreground="{Binding ReadinessKey, Mode=OneWay, Converter={StaticResource StateToBrush}}"
-                                       AutomationProperties.Name="{Binding Readiness, Mode=OneWay}" />
+                            <TextBlock Text="{Binding Readiness, Mode=OneWay}" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap"
+                                       local:StateColour.Foreground="{Binding ReadinessKey, Mode=OneWay}"
+                                       AutomationProperties.Name="{Binding Readiness, Mode=OneWay, TargetNullValue=''}" />
                             <TextBlock Text="{Binding ReadinessCaption, Mode=OneWay}" Style="{StaticResource Muted}" Margin="0,4,0,2" />
                             <ItemsControl ItemsSource="{Binding ReadinessReasons, Mode=OneWay}" Focusable="False">
                                 <ItemsControl.ItemTemplate>
@@ -116,39 +109,54 @@
                         <TextBlock Text="Source accounts" Style="{StaticResource SectionTitle}" />
                         <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Sources, Mode=OneWay}" MaxHeight="220" AutomationProperties.Name="Source account health">
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="Name" Binding="{Binding Name, Mode=OneWay}" Width="2*" />
-                                <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="*" />
-                                <DataGridTextColumn Header="Address" Binding="{Binding Address, Mode=OneWay}" Width="2*" />
-                                <DataGridTemplateColumn Header="State" Width="1.4*" SortMemberPath="State">
+                                <DataGridTemplateColumn Header="Account" Width="1.6*" MinWidth="170" SortMemberPath="Name">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <TextBlock Text="{Binding State, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
-                                                       Foreground="{Binding StateKey, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
+                                            <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Name, Mode=OneWay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name, Mode=OneWay}" />
+                                                <TextBlock Text="{Binding Address, Mode=OneWay}" Style="{StaticResource CellSub}"
+                                                           Visibility="{Binding Address, Mode=OneWay, Converter={StaticResource EmptyToCollapsed}}" />
+                                            </StackPanel>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="1.3*" />
-                                <DataGridTextColumn Header="Volume" Binding="{Binding Volume, Mode=OneWay}" Width="1.6*" />
-                                <DataGridTextColumn Header="Last error" Binding="{Binding LastError, Mode=OneWay}" Width="2.5*" ElementStyle="{StaticResource WrapCell}" />
+                                <DataGridTextColumn Header="Type" Binding="{Binding Kind, Mode=OneWay}" Width="112" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="State" Width="124" SortMemberPath="State">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding State, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding StateKey, Mode=OneWay}" />
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Volume" Binding="{Binding Volume, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Last error" Binding="{Binding LastError, Mode=OneWay}" Width="2*" MinWidth="200" ElementStyle="{StaticResource WrapCell}" />
                             </DataGrid.Columns>
                         </DataGrid>
                         <TextBlock Text="Microsoft 365 mailboxes" Style="{StaticResource SectionTitle}" Margin="0,14,0,6" />
                         <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Targets, Mode=OneWay}" MaxHeight="220" AutomationProperties.Name="Microsoft 365 mailbox health">
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="Name" Binding="{Binding Name, Mode=OneWay}" Width="2*" />
-                                <DataGridTextColumn Header="Sign-in" Binding="{Binding Kind, Mode=OneWay}" Width="*" />
-                                <DataGridTextColumn Header="Mailbox" Binding="{Binding Address, Mode=OneWay}" Width="2*" />
-                                <DataGridTemplateColumn Header="State" Width="1.4*" SortMemberPath="State">
+                                <DataGridTemplateColumn Header="Mailbox" Width="1.6*" MinWidth="170" SortMemberPath="Name">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <TextBlock Text="{Binding State, Mode=OneWay}" Margin="6,0" VerticalAlignment="Center" FontWeight="SemiBold"
-                                                       Foreground="{Binding StateKey, Mode=OneWay, Converter={StaticResource StateToBrush}}" />
+                                            <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Name, Mode=OneWay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name, Mode=OneWay}" />
+                                                <TextBlock Text="{Binding Address, Mode=OneWay}" Style="{StaticResource CellSub}" />
+                                            </StackPanel>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="1.3*" />
-                                <DataGridTextColumn Header="Volume" Binding="{Binding Volume, Mode=OneWay}" Width="1.6*" />
-                                <DataGridTextColumn Header="Last error" Binding="{Binding LastError, Mode=OneWay}" Width="2.5*" ElementStyle="{StaticResource WrapCell}" />
+                                <DataGridTextColumn Header="Sign-in" Binding="{Binding Kind, Mode=OneWay}" Width="112" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="State" Width="124" SortMemberPath="State">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <TextBlock Text="{Binding State, Mode=OneWay}" Style="{StaticResource StateCell}" local:StateColour.Key="{Binding StateKey, Mode=OneWay}" />
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="Last success" Binding="{Binding LastSuccess, Mode=OneWay}" Width="140" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Volume" Binding="{Binding Volume, Mode=OneWay}" Width="1.2*" MinWidth="160" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTextColumn Header="Last error" Binding="{Binding LastError, Mode=OneWay}" Width="2*" MinWidth="200" ElementStyle="{StaticResource WrapCell}" />
                             </DataGrid.Columns>
                         </DataGrid>
                     </StackPanel>
@@ -160,28 +168,33 @@
                         <TextBlock Text="Progress per mapping" Style="{StaticResource SectionTitle}" />
                         <DataGrid Style="{StaticResource Table}" ItemsSource="{Binding Mappings, Mode=OneWay}" MaxHeight="320" AutomationProperties.Name="Progress per mapping">
                             <DataGrid.Columns>
-                                <DataGridTextColumn Header="Set" Binding="{Binding Set, Mode=OneWay}" Width="*" />
-                                <DataGridTextColumn Header="Source" Binding="{Binding Source, Mode=OneWay}" Width="2*" />
-                                <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" />
-                                <DataGridTextColumn Header="Scope" Binding="{Binding Scope, Mode=OneWay}" Width="1.4*" />
-                                <DataGridTemplateColumn Header="Progress" Width="150" SortMemberPath="Percent">
+                                <DataGridTemplateColumn Header="Source" Width="2*" MinWidth="200" SortMemberPath="Source">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <Grid Margin="6,0">
-                                                <ProgressBar Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}" Height="14"
-                                                             AutomationProperties.Name="{Binding PercentText, Mode=OneWay}" />
-                                                <TextBlock Text="{Binding PercentText, Mode=OneWay}" HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="11" />
-                                            </Grid>
+                                            <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding Source, Mode=OneWay}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Source, Mode=OneWay}" />
+                                                <TextBlock Text="{Binding Detail, Mode=OneWay}" Style="{StaticResource CellSub}" />
+                                            </StackPanel>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="In scope" Binding="{Binding InScope, Mode=OneWay, StringFormat=N0}" Width="80" />
-                                <DataGridTextColumn Header="Done" Binding="{Binding Done, Mode=OneWay, StringFormat=N0}" Width="70" />
-                                <DataGridTextColumn Header="Pending" Binding="{Binding Pending, Mode=OneWay, StringFormat=N0}" Width="70" />
-                                <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay, StringFormat=N0}" Width="60" />
-                                <DataGridTextColumn Header="Excluded" Binding="{Binding Excluded, Mode=OneWay, StringFormat=N0}" Width="70" />
-                                <DataGridTextColumn Header="Size" Binding="{Binding Bytes, Mode=OneWay}" Width="80" />
-                                <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="110" />
+                                <DataGridTextColumn Header="Destination" Binding="{Binding Target, Mode=OneWay}" Width="2*" MinWidth="170" ElementStyle="{StaticResource Cell}" />
+                                <DataGridTemplateColumn Header="Copied of in scope" Width="176" SortMemberPath="Percent">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="6,3" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding ProgressText, Mode=OneWay}" />
+                                                <ProgressBar Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}" Height="4" Margin="0,2,0,0"
+                                                             AutomationProperties.Name="{Binding ProgressText, Mode=OneWay, TargetNullValue=''}" />
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="Pending" Binding="{Binding Pending, Mode=OneWay, StringFormat=N0}" Width="86" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Failed" Binding="{Binding Failed, Mode=OneWay, StringFormat=N0}" Width="76" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Excluded" Binding="{Binding Excluded, Mode=OneWay, StringFormat=N0}" Width="90" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="Size" Binding="{Binding Bytes, Mode=OneWay}" Width="84" ElementStyle="{StaticResource NumCell}" />
+                                <DataGridTextColumn Header="State" Binding="{Binding State, Mode=OneWay}" Width="106" ElementStyle="{StaticResource Cell}" />
                             </DataGrid.Columns>
                         </DataGrid>
                     </StackPanel>

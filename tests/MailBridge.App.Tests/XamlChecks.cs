@@ -162,7 +162,15 @@ public class XamlChecks
     }
 
     /// <summary>Names that belong to WPF itself, reached through RelativeSource or collections.</summary>
-    private static readonly HashSet<string> Framework = ["DataContext", "Count", "Length", "ActualWidth", "IsMouseOver", "IsKeyboardFocusWithin", "Tag", "Content", "IsSelected", "IsChecked"];
+    private static readonly HashSet<string> Framework = ["DataContext", "Count", "Length", "ActualWidth", "IsMouseOver", "IsKeyboardFocusWithin", "Tag", "Content", "IsSelected", "IsChecked", "Text"];
+
+    private static readonly string AppCode = string.Join("\n", Directory.EnumerateFiles(AppDir, "*.cs", SearchOption.AllDirectories)
+        .Where(f => !f.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar) && !f.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar))
+        .Select(File.ReadAllText));
+
+    /// <summary>True when the application registers the attached property <c>Type.Name</c> (a path such as <c>(local:StateColour.Brush)</c>).</summary>
+    private static bool AttachedPropertyExists(string type, string name) =>
+        Regex.IsMatch(AppCode, @"class\s+" + Regex.Escape(type) + @"\b") && Regex.IsMatch(AppCode, @"RegisterAttached\(\s*""" + Regex.Escape(name) + @"""\s*,[^;]*typeof\(" + Regex.Escape(type) + @"\)");
 
     [Fact]
     public void Every_binding_names_something_a_view_model_or_contract_type_has()
@@ -173,6 +181,13 @@ public class XamlChecks
         foreach (var b in Bindings())
         {
             count++;
+            // A path to one of the application's own attached properties, for example (local:StateColour.Brush).
+            if (Regex.Match(b.Path, @"^\((\w+):(\w+)\.(\w+)\)$") is { Success: true } attached)
+            {
+                if (!AttachedPropertyExists(attached.Groups[2].Value, attached.Groups[3].Value))
+                    problems.Add($"{b.File}: <{b.Element} {b.Attribute}> binds to '{b.Path}', but the application registers no such attached property");
+                continue;
+            }
             foreach (var segment in b.Path.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
                 var name = Regex.Replace(segment, @"\[.*\]$", "");
@@ -190,7 +205,8 @@ public class XamlChecks
         var (all, writable) = Properties();
         // Dependency properties that bind two-way by default.
         var twoWayByDefault = new HashSet<string> { "TextBox.Text", "ComboBox.Text", "ComboBox.SelectedItem", "ComboBox.SelectedValue", "ListBox.SelectedItem", "DataGrid.SelectedItem", "CheckBox.IsChecked",
-            "RadioButton.IsChecked", "ToggleButton.IsChecked", "DatePicker.SelectedDate", "Slider.Value", "Expander.IsExpanded", "TreeViewItem.IsExpanded", "TreeViewItem.IsSelected", "DataGridCheckBoxColumn.Binding", "DataGridTextColumn.Binding" };
+            "RadioButton.IsChecked", "ToggleButton.IsChecked", "DatePicker.SelectedDate", "Slider.Value", "Expander.IsExpanded", "TreeViewItem.IsExpanded", "TreeViewItem.IsSelected", "DataGridCheckBoxColumn.Binding", "DataGridTextColumn.Binding",
+            "Run.Text" };
         var problems = new List<string>();
         foreach (var b in Bindings())
         {
@@ -229,14 +245,192 @@ public class XamlChecks
     }
 
     [Fact]
-    public void The_views_offer_nothing_that_deletes_mail_or_local_state()
+    public void The_views_offer_nothing_that_deletes_mail_and_local_state_removal_only_behind_the_typed_confirmation()
     {
         // Product rule: the source is read-only and nothing is deleted automatically. No button may suggest otherwise.
-        var forbidden = new Regex(@"\b(delete (mail|message|messages|source|account data)|purge|wipe|remove (local )?state|clear state|reset state|empty (the )?mailbox|uninstall now|change dns)\b", RegexOptions.IgnoreCase);
+        var forbidden = new Regex(@"\b(delete (mail|message|messages|source|account data)|purge|wipe|clear state|reset state|empty (the )?mailbox|uninstall now|change dns)\b", RegexOptions.IgnoreCase);
+        var removesState = new Regex(@"\bremove\b.*\bstate\b", RegexOptions.IgnoreCase);
         var problems = new List<string>();
+        var stateButtons = new List<(string File, XElement Button)>();
         foreach (var file in XamlFiles())
             foreach (var e in XDocument.Load(file).Descendants().Where(e => e.Name.LocalName is "Button" or "MenuItem"))
-                if (e.Attribute("Content")?.Value is { } content && forbidden.IsMatch(content)) problems.Add($"{Rel(file)}: button '{content}'");
+            {
+                if (e.Attribute("Content")?.Value is not { } content) continue;
+                if (forbidden.IsMatch(content)) problems.Add($"{Rel(file)}: button '{content}'");
+                if (removesState.IsMatch(content)) stateButtons.Add((Rel(file), e));
+            }
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+
+        // Confirmed removal of the local migration state exists in exactly one place, Settings, as two buttons: one that
+        // only opens the preview with the warning, and one that stays disabled until the confirmation text was typed.
+        Assert.All(stateButtons, b => Assert.Equal(Path.Combine("Views", "SettingsView.xaml"), b.File));
+        Assert.Equal(2, stateButtons.Count);
+        var open = Assert.Single(stateButtons, b => b.Button.Attribute("Command")!.Value.Contains("PreviewRemovalCommand"));
+        Assert.EndsWith("…", open.Button.Attribute("Content")!.Value);
+        var confirm = Assert.Single(stateButtons, b => b.Button.Attribute("Command")!.Value.Contains("ConfirmRemovalCommand"));
+        Assert.Contains("CanConfirmRemoval", confirm.Button.Attribute("IsEnabled")?.Value ?? "");
+        var settings = File.ReadAllText(Path.Combine(AppDir, "Views", "SettingsView.xaml"));
+        Assert.Contains("{Binding RemovalWarning", settings);                // the agent's warning is on the page, not behind a link
+        Assert.Contains("{Binding RemovalConfirmation", settings);
+    }
+
+    // ---- tables ----
+
+    private static readonly HashSet<string> ColumnKinds = ["DataGridTextColumn", "DataGridTemplateColumn", "DataGridCheckBoxColumn"];
+
+    [Fact]
+    public void Every_table_column_has_a_width_that_cannot_collapse_and_text_that_cannot_be_cut_off_silently()
+    {
+        var problems = new List<string>();
+        var columns = 0;
+        foreach (var file in XamlFiles())
+            foreach (var c in XDocument.Load(file, LoadOptions.SetLineInfo).Descendants().Where(e => ColumnKinds.Contains(e.Name.LocalName)))
+            {
+                columns++;
+                var where = $"{Rel(file)} line {((System.Xml.IXmlLineInfo)c).LineNumber}: column '{c.Attribute("Header")?.Value}'";
+                var width = c.Attribute("Width")?.Value;
+                if (string.IsNullOrEmpty(width)) { problems.Add($"{where} has no Width"); continue; }
+                if (width.EndsWith('*'))
+                {
+                    // A star column shrinks with the window: without a minimum its header and content are cut off.
+                    if (!double.TryParse(c.Attribute("MinWidth")?.Value, System.Globalization.CultureInfo.InvariantCulture, out var min) || min < 100)
+                        problems.Add($"{where} has a star width but no MinWidth of at least 100");
+                }
+                else if (!double.TryParse(width, System.Globalization.CultureInfo.InvariantCulture, out var fixedWidth) || fixedWidth < 50)
+                    problems.Add($"{where} has width '{width}'");
+                else
+                {
+                    // The header must fit: about 7.5 pixels a character in the semi-bold header, plus the room the theme keeps for the sort arrow.
+                    var header = c.Attribute("Header")?.Value ?? "";
+                    if (header.Length * 7.5 + 22 > fixedWidth) problems.Add($"{where} is {fixedWidth} wide, too narrow for its header");
+                }
+                // Text columns name the shared cell style, so every cell is centred on the row and long text wraps or ends in an ellipsis with a tooltip.
+                if (c.Name.LocalName == "DataGridTextColumn" && c.Attribute("ElementStyle")?.Value is not ("{StaticResource Cell}" or "{StaticResource WrapCell}" or "{StaticResource NumCell}"))
+                    problems.Add($"{where} has no ElementStyle (Cell, WrapCell or NumCell)");
+                if (c.Name.LocalName == "DataGridCheckBoxColumn" && c.Attribute("ElementStyle")?.Value != "{StaticResource CellCheck}")
+                    problems.Add($"{where} has no ElementStyle CellCheck");
+            }
+        Assert.True(columns > 100, $"Only {columns} table columns were found; the scan is not seeing the views.");
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+    }
+
+    [Fact]
+    public void State_colours_follow_the_theme_and_stay_readable_in_a_selected_row()
+    {
+        var problems = new List<string>();
+        XNamespace local = "clr-namespace:MailBridge.App";
+        var uses = 0;
+        foreach (var file in XamlFiles())
+        {
+            var text = File.ReadAllText(file);
+            // A converter hands over a brush once; it does not change when the theme does. Colours by state go through StateColour.
+            if (text.Contains("StateToBrush")) problems.Add($"{Rel(file)}: uses the StateToBrush converter");
+            foreach (var e in XDocument.Load(file).Descendants())
+            {
+                var state = e.Attributes().Where(a => a.Name.Namespace == local && a.Name.LocalName.StartsWith("StateColour.", StringComparison.Ordinal)).ToList();
+                uses += state.Count;
+                foreach (var a in state)
+                    if (!AttachedPropertyExists("StateColour", a.Name.LocalName["StateColour.".Length..])) problems.Add($"{Rel(file)}: {a.Name.LocalName} is not an attached property of StateColour");
+                var inCell = e.Ancestors().Any(a => a.Name.LocalName == "DataGridTemplateColumn.CellTemplate");
+                var isStateCell = e.Attribute("Style")?.Value == "{StaticResource StateCell}";
+                // In a table the state colour must give way to the selection colours: that is what the StateCell style does.
+                if (inCell && state.Any(a => a.Name.LocalName is "StateColour.Foreground" or "StateColour.Fill")) problems.Add($"{Rel(file)}: a state colour in a table cell must use Style StateCell with StateColour.Key");
+                if (isStateCell && state.All(a => a.Name.LocalName != "StateColour.Key")) problems.Add($"{Rel(file)}: a StateCell without StateColour.Key");
+                if (isStateCell && !inCell) problems.Add($"{Rel(file)}: StateCell is for table cells only");
+            }
+        }
+        Assert.True(uses >= 15, $"Only {uses} state colours were found.");
+        Assert.DoesNotContain("TryFindResource", AppCode);     // looking a brush up once is what made colours stale after a theme switch
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+    }
+
+    // ---- drop-downs ----
+
+    [Fact]
+    public void A_drop_down_never_writes_a_null_the_view_model_cannot_take()
+    {
+        // WPF writes null into the property behind SelectedValue or SelectedItem while the list is refilled, and when
+        // nothing matches. A property that is not nullable must therefore have a change hook that puts the default
+        // back (and the view-model tests set it to null); a value-type property is only safe behind a fixed list.
+        var types = typeof(PageViewModel).Assembly.GetTypes();
+        var nullability = new NullabilityInfoContext();
+        var problems = new List<string>();
+        var checkedSelectors = 0;
+        foreach (var file in XamlFiles())
+            foreach (var e in XDocument.Load(file).Descendants().Where(e => e.Name.LocalName is "ComboBox" or "ListBox"))
+                foreach (var attribute in e.Attributes().Where(a => a.Name.LocalName is "SelectedValue" or "SelectedItem"))
+                {
+                    var body = Markup(attribute.Value, "Binding").FirstOrDefault();
+                    if (body == null) continue;
+                    checkedSelectors++;
+                    var name = TopLevelParts(body).First(p => !p.Contains('=')).Split('.').Last();
+                    var itemsSource = Markup(e.Attribute("ItemsSource")?.Value ?? "", "Binding").Select(b => TopLevelParts(b).First(p => !p.Contains('=')).Split('.').Last()).FirstOrDefault();
+                    var refillable = itemsSource != null && types.SelectMany(t => t.GetProperties()).Any(p => p.Name == itemsSource && p.PropertyType.IsGenericType
+                        && p.PropertyType.GetGenericTypeDefinition() == typeof(System.Collections.ObjectModel.ObservableCollection<>));
+                    // Only what a binding can write to: a settable property of an observable object (records with init-only members are rows, not targets).
+                    var targets = types.Where(t => typeof(CommunityToolkit.Mvvm.ComponentModel.ObservableObject).IsAssignableFrom(t))
+                        .SelectMany(t => t.GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                        .Where(p => p.Name == name && p.SetMethod is { IsPublic: true } set && !set.ReturnParameter.GetRequiredCustomModifiers().Any(m => m.Name == "IsExternalInit"));
+                    foreach (var property in targets)
+                    {
+                        var owner = property.DeclaringType!;
+                        if (property.PropertyType.IsValueType)
+                        {
+                            if (Nullable.GetUnderlyingType(property.PropertyType) == null && refillable)
+                                problems.Add($"{Rel(file)}: {owner.Name}.{name} is a value and its drop-down's list ({itemsSource}) can be refilled; a null cannot be written into it");
+                            continue;
+                        }
+                        if (nullability.Create(property).WriteState == NullabilityState.Nullable) continue;
+                        var hook = owner.GetMethods(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly).Any(m => m.Name == $"On{name}Changed");
+                        if (!hook) problems.Add($"{Rel(file)}: {owner.Name}.{name} is bound to {attribute.Name.LocalName} but has no On{name}Changed hook that replaces a null by the default");
+                    }
+                }
+        Assert.True(checkedSelectors >= 15, $"Only {checkedSelectors} drop-downs were found.");
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+    }
+
+    // ---- captions ----
+
+    [Fact]
+    public void Every_input_has_a_visible_caption_next_to_it()
+    {
+        // An accessible name is not enough for a sighted engineer: a search box or filter without a caption is a mystery.
+        // The caption is a TextBlock before the input in the same panel, or before the panel that holds it (two levels up at most).
+        var inputs = new HashSet<string> { "TextBox", "ComboBox", "PasswordBox", "DatePicker" };
+        var problems = new List<string>();
+        var count = 0;
+        foreach (var file in XamlFiles())
+            foreach (var e in XDocument.Load(file, LoadOptions.SetLineInfo).Descendants().Where(e => inputs.Contains(e.Name.LocalName)))
+            {
+                if (e.Ancestors().Any(a => a.Name.LocalName is "ControlTemplate" or "Style")) continue;
+                count++;
+                var labelled = false;
+                var node = e;
+                for (var level = 0; level < 3 && node != null && !labelled; level++, node = node.Parent)
+                    labelled = node.ElementsBeforeSelf().Any(s => s.Name.LocalName == "TextBlock" || s.Descendants().Any(d => d.Name.LocalName == "TextBlock"));
+                if (!labelled) problems.Add($"{Rel(file)} line {((System.Xml.IXmlLineInfo)e).LineNumber}: <{e.Name.LocalName}> has no caption before it");
+            }
+        Assert.True(count > 60, $"Only {count} inputs were found.");
+        Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
+    }
+
+    [Fact]
+    public void Page_bodies_that_fill_or_scroll_sit_directly_in_a_vertical_scroll_viewer()
+    {
+        // local:FillGrid only works as the content of a ScrollViewer; anywhere else it is an ordinary grid and nothing would scroll.
+        var problems = new List<string>();
+        var count = 0;
+        foreach (var file in XamlFiles())
+            foreach (var e in XDocument.Load(file).Descendants().Where(e => e.Name.LocalName == "FillGrid"))
+            {
+                count++;
+                if (e.Parent?.Name.LocalName != "ScrollViewer" || e.Parent.Attribute("Style")?.Value != "{StaticResource PageScroll}")
+                    problems.Add($"{Rel(file)}: FillGrid must be the content of a ScrollViewer with Style PageScroll");
+                if (e.Elements().All(c => c.Name.LocalName != "FillGrid.RowDefinitions")) problems.Add($"{Rel(file)}: FillGrid without row definitions");
+                else if (!e.Elements().First(c => c.Name.LocalName == "FillGrid.RowDefinitions").Elements().Any(r => (r.Attribute("Height")?.Value ?? "").EndsWith('*') && r.Attribute("MinHeight") != null))
+                    problems.Add($"{Rel(file)}: FillGrid needs a star row with a MinHeight (the table that takes the remaining space)");
+            }
+        Assert.True(count >= 5, $"Only {count} page bodies use FillGrid.");
         Assert.True(problems.Count == 0, string.Join(Environment.NewLine, problems));
     }
 }
