@@ -368,14 +368,25 @@ public sealed class MigrationEngine : IAsyncDisposable
         var now = Store.Now;
         var (n, released) = Store.Db.Tx(() =>
         {
+            // A failed operation that a newer operation of the same kind for the same item has taken over from
+            // (queued from a verification review, planned again by a scan) is not brought back: there is one
+            // operation of a kind per item, and the newer one carries the work. It is closed as superseded.
+            const string superseded = """
+                UPDATE operation SET state=?, updated=?, reason='superseded by a newer operation for the same item'
+                WHERE state=6 AND EXISTS (SELECT 1 FROM operation n WHERE n.tracked_item_id=operation.tracked_item_id AND n.kind=operation.kind AND n.id>operation.id AND n.state<>7)
+                """;
             int count;
             if (operationIds == null)
+            {
+                Store.Db.Exec(superseded, OperationState.Cancelled, now);
                 count = Store.Db.Exec("UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason='retry requested' WHERE state IN (4,6)", OperationState.Retryable, now);
+            }
             else
             {
                 count = 0;
                 foreach (var id in operationIds)
                 {
+                    Store.Db.Exec(superseded + " AND id=?", OperationState.Cancelled, now, id);
                     count += Store.Db.Exec("UPDATE operation SET state=?, attempts=0, next_attempt=0, updated=?, reason='retry requested' WHERE id=? AND state IN (4,6)", OperationState.Retryable, now, id);
                     var op = Store.Operation(id);
                     if (op is not { Kind: OperationKind.Upload, State: OperationState.Cancelled } || !Store.IsEngineerDecision(op.Reason)) continue;

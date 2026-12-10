@@ -334,6 +334,40 @@ public class PlanningAndQueueTests
     }
 
     [Fact]
+    public async Task Retry_all_never_fails_and_closes_a_failed_operation_that_a_newer_one_has_taken_over_from()
+    {
+        var (rig, src, dst) = Rigs.Single();
+        await using var _ = rig;
+        rig.Store.Save(rig.Store.TargetMailbox(D)! with { Settings = new(StringComparer.OrdinalIgnoreCase) { ["maxMessageBytes"] = "20000" } });
+        src.Deliver("Inbox", Mime.Build("too big for now", attachments: [("blob.bin", new byte[40_000])]));
+        await rig.SyncAsync();
+        Assert.Equal(1, rig.Ops(OperationKind.Upload, OperationState.Failed));
+        List<(long Id, OperationState State)> Operations() => rig.Store.Db.Query("SELECT id, state FROM operation ORDER BY id", r => (r.L(0), r.E<OperationState>(1)));
+
+        // The engineer queues the missing message again from the verification review: a failed and a live upload for one item.
+        Assert.Equal(1, rig.Engine.Verifier.QueueMissing("engineer"));
+        Assert.Equal(0, rig.Engine.Retry("engineer"));           // "Retry all": nothing to bring back, and no error
+        Assert.Equal([OperationState.Cancelled, OperationState.Planned], Operations().Select(o => o.State));
+        Assert.Equal("superseded by a newer operation for the same item", rig.Store.Operation(Operations()[0].Id)!.Reason);
+
+        // The newer one fails as well, and the message is queued a third time, which fails too: two failed uploads for one item.
+        await rig.SyncAsync();
+        Assert.Equal(1, rig.Engine.Verifier.QueueMissing("engineer"));
+        await rig.SyncAsync();
+        Assert.Equal([OperationState.Cancelled, OperationState.Failed, OperationState.Failed], Operations().Select(o => o.State));
+        Assert.Equal(0, rig.Engine.Retry("engineer", [Operations()[1].Id]));   // the older of the two, named on its own, is not revived either
+        Assert.Equal(1, rig.Engine.Retry("engineer"));           // the newest is
+        Assert.Equal([OperationState.Cancelled, OperationState.Cancelled, OperationState.Retryable], Operations().Select(o => o.State));
+
+        rig.Store.Save(rig.Store.TargetMailbox(D)! with { Settings = new(StringComparer.OrdinalIgnoreCase) });   // the limit is lifted
+        await rig.SyncAsync();
+        Assert.Equal(["too big for now"], dst.Subjects("INBOX"));
+        Assert.Equal(1, dst.AppendCalls);
+        Assert.Equal(0, rig.Engine.Status().Failed);
+        Assert.Equal(0, rig.Engine.Retry("engineer"));
+    }
+
+    [Fact]
     public async Task Retry_does_not_release_operations_that_wait_for_a_decision()
     {
         var (rig, src, dst) = Rigs.Single(map: m => m with { Duplicates = DuplicatePolicy.ReviewUncertain });
