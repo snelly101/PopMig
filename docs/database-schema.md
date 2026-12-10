@@ -14,7 +14,7 @@ make writes to Microsoft 365 safe to interrupt. Source: `src/MailBridge.Storage/
 | --- | --- |
 | File | `%LocalAppData%\SnelsonServer\MailBridge\state.db` (plus `-wal` and `-shm` files) |
 | Engine | SQLite, write-ahead log, `synchronous=FULL`, foreign keys on |
-| Schema version | 2. Recorded in `schema_version(version, name, applied_at)`. Migrations are forward-only and applied in place at start: 1 initial schema; 2 pending moves, departure causes, listing schedule, operation ordering (new columns and indexes only; existing rows are kept, and `operation.account_id` is filled in from each item's folder). |
+| Schema version | 3. Recorded in `schema_version(version, name, applied_at)`. Migrations are forward-only and applied in place at start: 1 initial schema; 2 pending moves, departure causes, listing schedule, operation ordering (new columns and indexes only; existing rows are kept, and `operation.account_id` is filled in from each item's folder); 3 upload queue bounded per set and mailbox (two indexes are rebuilt with more columns: `ix_operation_set` gains `mailbox_id`, `ix_item_upload_wanted` is ordered by folder; no data changes). |
 | Newer database, older program | Refused at start: "The migration database is at schema version N, but this build only understands up to M…". There is no downgrade. |
 | Timestamps | Integer, Unix milliseconds, UTC |
 | Structured values | Configuration objects are stored as JSON in a `json` column, with the property names of the code (`SafetyStop`). The control channel and exported configuration use the camel-case form (`safetyStop`), which is how settings are named in this documentation. |
@@ -175,7 +175,7 @@ erDiagram
 | `vanished_at`, `departed_at` | Timestamps of the state changes. |
 | `departure_cause` | How the occurrence was found to be gone: 0 not recorded, 1 absent from a complete listing on a source where absence is meaningful, 2 no longer offered by the source (POP3), 3 its folder is no longer visible. **Only cause 1 can ever lead to a soft-delete proposal.** |
 | `move_pending` | Non-zero while a proven source move still has to be mirrored at the destination. Written in the transaction that relocates the lineage; the move operation is derived from it on every pass. The value is the lowest operation id that can belong to this move. |
-| `upload_wanted` | 1 while the occurrence needs an upload operation that has not been queued: the set's queue was at its bound, or an earlier plan fell away and it is to be planned again. |
+| `upload_wanted` | 1 while the occurrence needs an upload operation that has not been queued: the queue of its set for its destination mailbox was at its bound, its mapping is paused, or an earlier plan fell away and it is to be planned again. |
 
 ### Destination side
 
@@ -228,9 +228,12 @@ Enforced by unique indexes, so they hold even after a crash or a programming err
 
 Indexes that exist for speed, not for rules: `ix_operation_turn (mailbox_id, state, lane, account_id,
 mapping_priority DESC, priority)` lets the next operation be read in the order it is wanted without
-sorting the queue; `ix_operation_item`, `ix_operation_set`; `ix_item_move_pending`,
-`ix_item_upload_wanted` and `ix_operation_declined` (partial) make the per-pass derivation of pending
-work proportional to the work that is pending.
+sorting the queue; `ix_operation_item`; `ix_operation_set (set_id, kind, state, mailbox_id)` gives the
+number of uploads waiting per set and mailbox from the index alone; `ix_item_move_pending`,
+`ix_item_upload_wanted (set_id, lane, folder_id, received DESC)` and `ix_operation_declined` (partial)
+make the per-pass derivation of pending work proportional to the work that is pending. Items that wait
+for an upload are read per source folder, newest first, so mail that waits for a mailbox whose queue is
+full, or for a paused mapping, is not read through to find mail that waits for another.
 
 Rules kept by the code rather than the schema:
 
@@ -318,7 +321,7 @@ stateDiagram-v2
 | Safety stop | While it is engaged nothing but uncertain operations is picked (their inspection only reads), so no upload, folder creation, move, soft deletion or flag change is sent. Waiting operations keep their state and their retry budget. |
 | Manual actions | Retry is allowed from *Retryable* and *Failed*, and releases *Blocked* operations whose `error_class` is a fixable cause; saving the set's mappings releases those too. Cancel is allowed from *Planned*, *Retryable*, *Blocked* and *Failed*; never from *InFlight* or *Uncertain*. A cancelled upload (reason `cancelled by the engineer`) marks its source occurrence `Declined`; Retry on that cancelled operation asks for the upload again. A cancelled or rejected move clears `move_pending`: the copy stays where it is and the stale location is reported by verification. |
 | Order | Uncertain first; then live and move lanes; one historical operation is let through after every `liveBurst` live ones. Within those: higher `mapping_priority` first (every eighth turn goes to the longest-waiting operation of a lower priority), source accounts that share the mailbox in turn, newest received first. Operations of paused or disabled sets are left out of the selection. |
-| Bounds | At most `maxQueuedUploadsPerSet` planned uploads per set are queued; further historical items wait with `upload_wanted = 1` and are queued as the queue drains. Live mail is not bounded. Destination writes are also limited per tenant (`perTenantConcurrency`) and source fetches per account (`perSourceConcurrency`). |
+| Bounds | At most `maxQueuedUploadsPerSet` planned uploads are queued per set and destination mailbox, counting only uploads that can run (those of a paused mapping are left out, and no further history is queued for a paused mapping); further historical items wait with `upload_wanted = 1` and are queued as the queue drains or the mapping runs again. Live mail is not bounded. Destination writes are also limited per tenant (`perTenantConcurrency`) and source fetches per account (`perSourceConcurrency`). |
 
 How these states appear to the engineer is described in
 [troubleshooting.md](troubleshooting.md) and [cutover-checklist.md](cutover-checklist.md).

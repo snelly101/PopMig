@@ -158,8 +158,11 @@ public sealed record EngineSettings
     /// <summary>Parallel destination writes across all mailboxes of one Microsoft 365 tenant (1 to 16).</summary>
     public int PerTenantConcurrency { get; init; } = 4;
     /// <summary>
-    /// Upper bound on planned uploads waiting per replication set. When it is reached, historical items stay in
-    /// the inventory (nothing is dropped) and are planned as the queue drains. New mail is never held back by it.
+    /// Upper bound on planned uploads waiting per replication set and destination mailbox. When it is reached,
+    /// historical items stay in the inventory (nothing is dropped) and are planned as the queue drains. New mail
+    /// is never held back by it. Only uploads that can run are counted: those of a paused mapping are left out,
+    /// and no further history is queued for a paused mapping, so work that waits never takes the place of work
+    /// that can run. The name is kept for saved settings; the bound is no longer shared by a whole set.
     /// </summary>
     public int MaxQueuedUploadsPerSet { get; init; } = 20000;
     /// <summary>0 = unlimited.</summary>

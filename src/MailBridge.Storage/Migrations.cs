@@ -11,6 +11,7 @@ public static class Migrations
     [
         (1, "initial schema", V1),
         (2, "pending moves, departure causes, listing schedule, operation ordering", V2),
+        (3, "upload queue bounded per set and mailbox", V3),
     ];
 
     public static int Apply(Database db)
@@ -261,5 +262,18 @@ public static class Migrations
         -- The order in which ready work is taken, per mailbox, lane and source account: highest mapping priority,
         -- then newest mail. Reading in index order keeps picking the next operation cheap however long the queue is.
         CREATE INDEX ix_operation_turn ON operation(mailbox_id, state, lane, account_id, mapping_priority DESC, priority);
+        """;
+
+    private const string V3 = """
+        -- The bound on waiting uploads is kept per replication set and destination mailbox. With the mailbox in
+        -- the index, the number of uploads waiting per mailbox is read from the index alone on every pass.
+        DROP INDEX ix_operation_set;
+        CREATE INDEX ix_operation_set ON operation(set_id, kind, state, mailbox_id);
+
+        -- Items that wait for an upload are read per source folder, newest first. Mail that waits for one
+        -- destination mailbox, or for a paused mapping, is then never read through to find mail that waits
+        -- for another: the folders of a mailbox that has room are read directly.
+        DROP INDEX ix_item_upload_wanted;
+        CREATE INDEX ix_item_upload_wanted ON tracked_item(set_id, lane, folder_id, received DESC) WHERE upload_wanted = 1 AND state = 0;
         """;
 }

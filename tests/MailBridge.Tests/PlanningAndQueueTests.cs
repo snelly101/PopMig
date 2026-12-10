@@ -467,6 +467,105 @@ public class PlanningAndQueueTests
         Assert.True(rig.Engine.Status().UpToDate);
     }
 
+    [Theory]
+    [InlineData(false)]   // the mailbox waits for sign-in
+    [InlineData(true)]    // the mailbox is over quota
+    public async Task Mailbox_that_cannot_be_written_to_does_not_hold_up_history_for_another_mailbox_of_the_same_set_and_loses_nothing(bool quota)
+    {
+        const string goodId = "good@new.example", stuckId = "stuck@new.example";
+        await using var rig = new Rig();
+        var src = rig.AddSource(S);
+        var good = rig.AddMailbox(goodId);
+        var stuck = rig.AddMailbox(stuckId);
+        src.Folder("For good"); src.Folder("For stuck");
+        rig.AddSet("s");
+        rig.Map("s", S, "For good", goodId, "History");
+        rig.Map("s", S, "For stuck", stuckId, "History");
+        rig.Store.Settings = rig.Store.Settings with { MaxQueuedUploadsPerSet = 5 };
+        for (var i = 0; i < 12; i++) src.Deliver("For good", Mime.Build($"good {i:00}"));     // older
+        for (var i = 0; i < 12; i++) src.Deliver("For stuck", Mime.Build($"stuck {i:00}"));   // newer: first in line for every free place
+        if (quota) stuck.NextAppend = Fault.Quota; else stuck.AuthFailure = true;
+
+        for (var round = 0; round < 3; round++) { await rig.SyncAsync(); rig.Time.Advance(TimeSpan.FromMinutes(2)); }
+        long Queued(string mailbox) => rig.Count("SELECT COUNT(*) FROM operation WHERE mailbox_id=? AND kind=? AND state IN (0,4)", mailbox, OperationKind.Upload);
+        Assert.Equal(12, good.Count("History"));                 // the healthy mailbox got all of its history
+        Assert.Equal(0, stuck.Total);
+        Assert.Equal(5, Queued(stuckId));                        // the stuck one holds its own share of the queue and no more
+        Assert.Equal(0, Queued(goodId));
+        var waiting = rig.Engine.Status();
+        Assert.Equal(7, waiting.AwaitingQueueSpace);             // the rest of its history is in the inventory, not dropped
+        Assert.False(waiting.UpToDate);
+        Assert.Equal(quota ? "quota" : "auth-required", waiting.Targets.Single(t => t.Id == stuckId).State);
+
+        // The cause is removed: the engineer signs in again, or the quota is raised and the wait is over.
+        if (quota) rig.Time.Advance(TimeSpan.FromMinutes(31));
+        else
+        {
+            stuck.AuthFailure = false;
+            await rig.Engine.AccountChangedAsync(stuckId);
+        }
+        await rig.SyncAsync();
+        Assert.Equal(12, stuck.Count("History"));
+        Assert.Equal(12, good.AppendCalls);
+        Assert.Equal(quota ? 13 : 12, stuck.AppendCalls);        // the one refused for quota was sent again; nothing else twice
+        Assert.Equal(0, rig.Engine.Status().AwaitingQueueSpace);
+        Assert.True(rig.Engine.Status().UpToDate);
+    }
+
+    [Fact]
+    public async Task Paused_mapping_does_not_hold_up_history_for_another_mapping_of_the_same_set_and_resumes_its_own()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        rig.Store.Settings = rig.Store.Settings with { MaxQueuedUploadsPerSet = 5 };
+        for (var i = 0; i < 10; i++) src.Deliver("A", Mime.Build($"a {i}"));   // older
+        for (var i = 0; i < 10; i++) src.Deliver("B", Mime.Build($"b {i}"));   // newer: they take the five places
+        await rig.ScanAndCorrelateAsync();
+        Assert.Equal(5, rig.Count("SELECT COUNT(*) FROM operation o JOIN tracked_item i ON i.id=o.tracked_item_id JOIN source_folder f ON f.id=i.folder_id WHERE f.path='B' AND o.state=0"));
+
+        rig.Engine.Pause("engineer", mappingId: $"s:{S}:B");
+        for (var round = 0; round < 3; round++) { await rig.SyncAsync(); rig.Time.Advance(TimeSpan.FromMinutes(2)); }
+        Assert.Equal(10, dst.Count("A"));                        // the running mapping was not kept waiting by the paused one
+        Assert.Equal(0, dst.Count("B"));
+        Assert.Equal(5, rig.Count("SELECT COUNT(*) FROM operation WHERE kind=? AND state IN (0,4)", OperationKind.Upload));   // the paused work stays as it was: no more is queued for it
+        Assert.Equal(5, rig.Engine.Status().AwaitingQueueSpace);
+        Assert.False(rig.Engine.Status().UpToDate);
+
+        rig.Engine.Resume("engineer", mappingId: $"s:{S}:B");
+        await rig.SyncAsync();
+        Assert.Equal(10, dst.Count("B"));                        // nothing was dropped while it was paused
+        Assert.Equal(20, dst.AppendCalls);
+        Assert.Equal(0, rig.Engine.Status().AwaitingQueueSpace);
+        Assert.True(rig.Engine.Status().UpToDate);
+    }
+
+    [Fact]
+    public async Task History_waiting_in_several_folders_of_one_mailbox_is_queued_newest_first_across_them()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        rig.Store.Settings = rig.Store.Settings with { MaxQueuedUploadsPerSet = 4 };
+        var received = new DateTimeOffset(2025, 6, 1, 8, 0, 0, TimeSpan.Zero);
+        for (var i = 0; i < 12; i++) src.Deliver(i % 2 == 0 ? "A" : "B", Mime.Build($"{i:00}"), received: received.AddHours(i));
+        src.Deliver("C", Mime.Build("no date"), received: DateTimeOffset.UnixEpoch);   // older than everything
+        await rig.ScanAndCorrelateAsync();
+        await rig.ExecuteAsync(D);                               // the four newest, planned when they were first seen
+        Assert.Equal(["09", "11"], dst.Subjects("B"));
+        Assert.Equal(["08", "10"], dst.Subjects("A"));
+
+        await rig.Engine.CorrelateAsync(default);                // the next four come from the items that waited, read folder by folder
+        await rig.ExecuteAsync(D);
+        Assert.Equal(["05", "07", "09", "11"], dst.Subjects("B"));
+        Assert.Equal(["04", "06", "08", "10"], dst.Subjects("A"));
+        Assert.Equal(0, dst.Count("C"));
+        Assert.Equal(5, rig.Engine.Status().AwaitingQueueSpace);
+
+        await rig.SyncAsync();
+        Assert.Equal(6, dst.Count("A")); Assert.Equal(6, dst.Count("B")); Assert.Equal(1, dst.Count("C"));
+        Assert.Equal(13, dst.AppendCalls);
+        Assert.True(rig.Engine.Status().UpToDate);
+    }
+
     [Fact]
     public async Task Source_fetches_run_in_parallel_up_to_the_setting_and_follow_a_change_without_restart()
     {

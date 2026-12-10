@@ -23,23 +23,59 @@ public sealed class CorrelationService(EngineContext ctx)
     private Database Db => ctx.Store.Db;
 
     /// <summary>State of one pass over one replication set.</summary>
-    private sealed class Pass(Store store, ReplicationSet set, long room)
+    private sealed class Pass(Store store, ReplicationSet set, long bound, Func<Dictionary<string, long>> countQueued)
     {
         private readonly Dictionary<long, FolderRow?> _folders = new();
+        private Dictionary<string, long>? _queued;
         public ReplicationSet Set { get; } = set;
-        /// <summary>Free places in the set's upload queue for historical work. Live mail never consults it.</summary>
-        public long Room = room;
         public int News, Copies, Moves, Ambiguous, Deferred, Planned;
         /// <summary>Folder rows are read when first needed, so a folder discovered while the pass runs is simply found.</summary>
         public FolderRow? Folder(long id) => _folders.TryGetValue(id, out var f) ? f : _folders[id] = store.Folder(id);
+
+        /// <summary>
+        /// Free places for historical uploads to one destination mailbox. The bound is kept per replication set
+        /// and mailbox, and only uploads that can run are counted (see <see cref="QueuedUploads"/>). Live mail
+        /// never consults it. The count is read when a pass first needs it.
+        /// </summary>
+        public long Room(string mailboxId) => bound - (_queued ??= countQueued()).GetValueOrDefault(mailboxId);
+
+        public void Took(string mailboxId) => (_queued ??= countQueued())[mailboxId] = _queued.GetValueOrDefault(mailboxId) + 1;
     }
 
     private sealed record OpBrief(long Id, OperationState State, string? Reason);
 
-    private Pass NewPass(ReplicationSet set)
+    /// <summary>What became of an occurrence that was to be planned.</summary>
+    private enum Planning
     {
-        var queued = Db.Scalar<long>("SELECT COUNT(*) FROM operation WHERE set_id=? AND kind=? AND state IN (0,4)", set.Id, OperationKind.Upload);
-        return new Pass(Store, set, Math.Max(1, ctx.Settings.MaxQueuedUploadsPerSet) - queued);
+        /// <summary>An upload operation was queued.</summary>
+        Queued,
+        /// <summary>History that has to wait: its mapping is paused, or the queue for its mailbox is at its bound. It is marked as wanting an upload.</summary>
+        Waiting,
+        /// <summary>Nothing to queue: left out on purpose, no longer in scope, or an operation for it exists already.</summary>
+        NotNeeded,
+    }
+
+    private Pass NewPass(ReplicationSet set) => new(Store, set, Math.Max(1, ctx.Settings.MaxQueuedUploadsPerSet), () => QueuedUploads(set));
+
+    /// <summary>
+    /// Uploads of a set that wait in the queue, per destination mailbox, counting only those that can run. An
+    /// upload of a paused mapping cannot: it is left out, so that it never takes the place of work that can.
+    /// Uploads to a mailbox that cannot be written to (sign-in needed, over quota, unreachable) only ever fill
+    /// that mailbox's own share, because the bound is kept per mailbox.
+    /// </summary>
+    private Dictionary<string, long> QueuedUploads(ReplicationSet set)
+    {
+        var queued = Db.Query("SELECT mailbox_id, COUNT(*) FROM operation WHERE set_id=? AND kind=0 AND state IN (0,4) GROUP BY mailbox_id", r => (Mailbox: r.S(0), Count: r.L(1)), set.Id)
+            .ToDictionary(x => x.Mailbox, x => x.Count);
+        if (queued.Count == 0) return queued;
+        var paused = ctx.Coverage(set.Id).Where(c => c.Value.Mapping.Paused).Select(c => c.Key).ToList();
+        foreach (var chunk in paused.Chunk(300))
+            foreach (var (mailbox, count) in Db.Query($"""
+                SELECT o.mailbox_id, COUNT(*) FROM operation o JOIN tracked_item i ON i.id=o.tracked_item_id
+                WHERE o.set_id=? AND o.kind=0 AND o.state IN (0,4) AND i.folder_id IN ({string.Join(",", chunk)}) GROUP BY o.mailbox_id
+                """, r => (r.S(0), r.L(1)), set.Id))
+                queued[mailbox] = queued.GetValueOrDefault(mailbox) - count;
+        return queued;
     }
 
     /// <param name="sweep">
@@ -193,24 +229,26 @@ public sealed class CorrelationService(EngineContext ctx)
 
     /// <summary>
     /// Queue the upload of a classified occurrence to the folder its location resolves to now. Historical work
-    /// respects the bound on the set's queue: when it is full the occurrence is marked as wanting an upload and
-    /// is queued as the queue drains. Returns true when an operation was queued.
+    /// respects the bound on the queue for its destination mailbox, and is not queued at all while its mapping
+    /// is paused: the occurrence is then marked as wanting an upload and is queued when there is room, or when
+    /// the mapping runs again. Nothing is dropped, and work that cannot run never takes the place of work that can.
     /// </summary>
-    private bool PlanUpload(Pass pass, ItemRow item, Lane? lane = null, string reason = "upload to mapped folder")
+    private Planning PlanUpload(Pass pass, ItemRow item, Lane? lane = null, string reason = "upload to mapped folder")
     {
-        if (item.Disposition != Disposition.None) return false;
+        if (item.Disposition != Disposition.None) return Planning.NotNeeded;
         var f = pass.Folder(item.FolderId);
         var target = f == null ? null : ctx.Mapping.Resolve(pass.Set.Id, EngineContext.ToRef(f));
-        if (target == null) return false;
+        if (target == null) return Planning.NotNeeded;
         var into = lane ?? item.Lane;
-        if (into == Lane.Historical && pass.Room <= 0)
+        if (into == Lane.Historical && (target.Mapping.Paused || pass.Room(target.TargetMailboxId) <= 0))
         {
-            Db.Exec("UPDATE tracked_item SET upload_wanted=1 WHERE id=?", item.Id);
-            return false;
+            Db.Exec("UPDATE tracked_item SET upload_wanted=1 WHERE id=? AND upload_wanted=0", item.Id);
+            return Planning.Waiting;
         }
         var id = Store.Enqueue(OperationKind.Upload, item, target.TargetMailboxId, into, pass.Set.Revision, null, target.TargetPath, reason, mappingPriority: target.Mapping.Priority);
-        if (id != null && into == Lane.Historical) pass.Room--;
-        return id != null;
+        if (id == null) return Planning.NotNeeded;
+        if (into == Lane.Historical) pass.Took(target.TargetMailboxId);
+        return Planning.Queued;
     }
 
     /// <summary>
@@ -434,24 +472,133 @@ public sealed class CorrelationService(EngineContext ctx)
     private void Decline(long itemId, string decision) =>
         Db.Exec("UPDATE tracked_item SET disposition=?, upload_wanted=0, reason=? WHERE id=?", Disposition.Declined, $"Left out by an engineer's decision ({decision}).", itemId);
 
-    /// <summary>Queue uploads that were waiting: live mail always, historical mail while the set's queue has room.</summary>
+    /// <summary>
+    /// Queue uploads that were waiting. Live mail always. Historical mail per destination mailbox while the
+    /// queue for that mailbox has room, newest first, and only from mappings that are running: what waits for a
+    /// paused mapping, or for a mailbox whose queue is full, is not even read, so it cannot hold up the rest.
+    /// </summary>
     private void DrainWanted(Pass pass)
     {
         var set = pass.Set;
-        var waiting = Db.Query($"SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND upload_wanted=1 AND state=0 AND lane<>?", Store.MapItem, set.Id, Lane.Historical);
-        if (pass.Room > 0)
-            waiting.AddRange(Db.Query($"SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND upload_wanted=1 AND state=0 AND lane=? ORDER BY received DESC LIMIT ?", Store.MapItem, set.Id, Lane.Historical, pass.Room));
-        foreach (var page in waiting.Chunk(2000))
+        // The lanes are named one by one so that the index is searched, not read through past the waiting history.
+        var live = Db.Query($"SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND upload_wanted=1 AND state=0 AND lane IN ({NotHistorical})", Store.MapItem, set.Id);
+        foreach (var page in live.Chunk(2000))
             Db.Tx(() =>
             {
-                foreach (var item in page)
-                {
-                    if (item.Lane == Lane.Historical && pass.Room <= 0) break;
-                    if (item.Classified && Store.BindingForItem(item.Id) == null && PlanUpload(pass, item, reason: "upload to mapped folder (queued when the queue had room, or planned again)")) pass.Planned++;
-                    // Whatever happened (queued, a live operation already exists, no longer in scope), it is no longer waiting.
-                    Db.Exec("UPDATE tracked_item SET upload_wanted=0 WHERE id=?", item.Id);
-                }
+                foreach (var item in page) Requeue(pass, item);
             });
+
+        var waitingIn = FoldersWithWaitingHistory(set.Id);
+        if (waitingIn.Count == 0) return;
+        var coverage = ctx.Coverage(set.Id);
+        // No longer in scope (folder gone or unmapped): no longer waiting. Mapped again later, the sweep finds them.
+        foreach (var chunk in waitingIn.Where(id => !coverage.ContainsKey(id)).Chunk(300))
+            Db.Exec($"UPDATE tracked_item SET upload_wanted=0 WHERE set_id=? AND lane={(int)Lane.Historical} AND upload_wanted=1 AND state=0 AND folder_id IN ({string.Join(",", chunk)})", set.Id);
+
+        foreach (var mailbox in waitingIn.Where(id => coverage.TryGetValue(id, out var t) && !t.Mapping.Paused).GroupBy(id => coverage[id].TargetMailboxId))
+        {
+            if (pass.Room(mailbox.Key) <= 0) continue;
+            var waiting = new WaitingHistory(Db, set.Id, mailbox.ToList());
+            var more = true;
+            while (more)
+                Db.Tx(() =>
+                {
+                    for (var n = 0; n < 2000; n++)
+                    {
+                        if (pass.Room(mailbox.Key) <= 0 || waiting.Next() is not { } item) { more = false; return; }
+                        if (Requeue(pass, item) == Planning.Waiting) waiting.StillWaiting(item);
+                    }
+                });
+        }
+    }
+
+    private static readonly string NotHistorical = string.Join(",", Enum.GetValues<Lane>().Where(l => l != Lane.Historical).Select(l => (int)l));
+
+    /// <summary>Plan an occurrence that was marked as wanting an upload. Unless it has to go on waiting, the mark is removed.</summary>
+    private Planning Requeue(Pass pass, ItemRow item)
+    {
+        var outcome = item.Classified && Store.BindingForItem(item.Id) == null
+            ? PlanUpload(pass, item, reason: "upload to mapped folder (queued when the queue had room, or planned again)")
+            : Planning.NotNeeded;
+        if (outcome == Planning.Queued) pass.Planned++;
+        // Whatever else happened (a live operation already exists, no longer in scope), it is no longer waiting.
+        if (outcome != Planning.Waiting) Db.Exec("UPDATE tracked_item SET upload_wanted=0 WHERE id=?", item.Id);
+        return outcome;
+    }
+
+    /// <summary>
+    /// The source folders of a set that hold historical items waiting for an upload. Read by stepping from one
+    /// folder to the next in the index, so the cost follows the number of folders, not the size of the backlog.
+    /// </summary>
+    private List<long> FoldersWithWaitingHistory(string setId)
+    {
+        var lane = (int)Lane.Historical;
+        return Db.Query($"""
+            WITH RECURSIVE f(id) AS (
+                SELECT MIN(folder_id) FROM tracked_item WHERE set_id=? AND lane={lane} AND upload_wanted=1 AND state=0
+                UNION ALL
+                SELECT (SELECT MIN(folder_id) FROM tracked_item WHERE set_id=? AND lane={lane} AND upload_wanted=1 AND state=0 AND folder_id>f.id) FROM f WHERE f.id IS NOT NULL)
+            SELECT id FROM f WHERE id IS NOT NULL
+            """, r => r.L(0), setId, setId);
+    }
+
+    /// <summary>
+    /// The historical items of some folders that wait for an upload, newest first across those folders. Each
+    /// folder is read in index order a few items at a time, and the next item is always the newest one at the
+    /// head of any folder. An item that was handed out is expected to have its mark removed before more are
+    /// read, unless the caller reports that it is <see cref="StillWaiting"/>.
+    /// </summary>
+    private sealed class WaitingHistory
+    {
+        private sealed class Cursor(long folder)
+        {
+            public long Folder { get; } = folder;
+            public Queue<ItemRow> Buffer { get; } = new();
+            public int Size = 1, Kept;
+            public bool More = true;
+        }
+
+        private readonly Database _db;
+        private readonly string _setId;
+        private readonly Dictionary<long, Cursor> _cursors = new();
+        private readonly PriorityQueue<Cursor, (long Newest, long Id)> _heads = new();
+        private Cursor? _handedOut;
+
+        public WaitingHistory(Database db, string setId, IReadOnlyList<long> folders)
+        {
+            _db = db; _setId = setId;
+            foreach (var folder in folders) Offer(_cursors[folder] = new Cursor(folder));
+        }
+
+        /// <summary>Put a folder back among the candidates with its next item at the head, reading more of the folder when needed.</summary>
+        private void Offer(Cursor c)
+        {
+            if (c.Buffer.Count == 0 && c.More)
+            {
+                var rows = _db.Query($"""
+                    SELECT {Store.ItemCols} FROM tracked_item WHERE set_id=? AND lane={(int)Lane.Historical} AND folder_id=? AND upload_wanted=1 AND state=0
+                    ORDER BY received DESC, id LIMIT ? OFFSET ?
+                    """, Store.MapItem, _setId, c.Folder, c.Size, c.Kept);
+                c.More = rows.Count == c.Size;
+                c.Size = Math.Min(256, c.Size * 8);
+                foreach (var row in rows) c.Buffer.Enqueue(row);
+            }
+            // Mail without a received time sorts last, as it does in the index.
+            if (c.Buffer.TryPeek(out var head)) _heads.Enqueue(c, (head.Received is { } at ? -at.ToUnixTimeMilliseconds() : long.MaxValue, head.Id));
+        }
+
+        public ItemRow? Next()
+        {
+            // The folder of the item handed out last is looked at again only now: by now that item has had its
+            // mark removed, or was reported as still waiting, so reading on in its folder cannot return it again.
+            if (_handedOut != null) { Offer(_handedOut); _handedOut = null; }
+            if (!_heads.TryDequeue(out var c, out _)) return null;
+            _handedOut = c;
+            return c.Buffer.Dequeue();
+        }
+
+        /// <summary>The item keeps its mark: it stays at the front of its folder, and later reads step over it.</summary>
+        public void StillWaiting(ItemRow item) => _cursors[item.FolderId].Kept++;
     }
 
     /// <summary>

@@ -219,12 +219,27 @@ the wanted order; its cost does not grow with the queue.
 | Write connections per destination mailbox | `PerMailboxConcurrency` (1–8) | 2 |
 | Concurrent destination writes across all mailboxes of one tenant | `PerTenantConcurrency` (1–16) | 4 |
 | Concurrent message fetches per source account | `PerSourceConcurrency` (1–8) | 2 |
-| Planned uploads waiting per replication set | `MaxQueuedUploadsPerSet` | 20,000 |
+| Planned uploads waiting per replication set and destination mailbox | `MaxQueuedUploadsPerSet` | 20,000 |
 | Largest message uploaded | mailbox setting `maxMessageBytes`, or the server's `APPENDLIMIT`, the lower when both exist | 35 MiB |
 
 The concurrency limits are read each time work asks to start, so a changed setting takes effect without a
-restart. When a set's upload queue is at its bound, historical items stay classified in the inventory
-(nothing is dropped) and are queued, newest first, as the queue drains; new mail is never held back by it.
+restart.
+
+The bound on the upload queue is kept **per replication set and destination mailbox**, and it counts only
+uploads that can run. When the queue for a mailbox is at its bound, historical items stay classified in
+the inventory (nothing is dropped) and are queued, newest first across their folders, as it drains; new
+mail is never held back by it. Work that cannot run now never takes the places of work that can:
+
+- A mailbox that cannot be written to (sign-in needed, over quota, unreachable, disabled) only ever fills
+  its own share. Another mailbox of the same set keeps its full bound.
+- Uploads of a **paused mapping** are not counted, and no further history is queued for a paused mapping:
+  it waits in the inventory and is queued when the mapping runs again. The other mappings of the set keep
+  flowing into the same mailbox.
+- A paused or disabled set is not planned at all and is left out when the next operation is picked. The
+  safety stop holds every write alike, so there is no runnable work whose place could be taken.
+
+Items that wait are read per source folder (index `ix_item_upload_wanted`), so mail waiting for a stuck
+mailbox or a paused mapping is not even read when work is queued for the others.
 
 Each account has its own circuit breaker; authentication, quota, throttling and outage on one account do
 not stop the others. A message the destination cannot take, a capability the server lacks and a full
