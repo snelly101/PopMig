@@ -326,8 +326,10 @@ time. The Subject column appears only when subject logging is on.
 
 The column **Next action and reason** says for every operation what happens to it next: retried
 at a stated time and which attempt that will be; held because MailBridge, its replication set or
-its mapping is paused, or by the safety stop; waiting for an approval, for an engineer's decision
-or for a fix outside MailBridge; given up after the configured number of attempts; or finished.
+its mapping is paused, because its mailbox is disabled, or by the safety stop; waiting because its
+mailbox needs a sign-in, is full or cannot be reached; waiting for an approval, for an engineer's
+decision or for a fix outside MailBridge; given up after the configured number of attempts; or
+finished.
 While everything is held, a line above the list says why.
 
 * Tick operations, then **Retry ticked** or **Cancel ticked…**. **Retry all failed…** queues every

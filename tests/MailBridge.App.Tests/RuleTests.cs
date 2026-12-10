@@ -16,6 +16,25 @@ public class RuleTests
         int attempts = 0, DateTimeOffset? next = null, long? approval = null) =>
         new(1, kind, state, lane, "set", "src", "Inbox", "mbx", null, "Inbox", 1024, attempts, T0, T0, next, reason, errorClass, error, null, approval);
 
+    // ---- dates ----
+
+    [Fact]
+    public void Dates_follow_the_windows_regional_setting_so_a_british_computer_shows_the_day_first()
+    {
+        var before = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            var ninth = new DateTimeOffset(new DateTime(2026, 12, 9, 21, 42, 0, DateTimeKind.Local));
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("en-GB");
+            Assert.Equal("09/12/2026 21:42", Format.Date(ninth));
+            Assert.Equal("09/12/2026 21:42:00", Format.DateSeconds(ninth));
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("en-US");
+            Assert.StartsWith("12/9/2026", Format.Date(ninth));
+            Assert.Equal(Format.None, Format.Date(null));
+        }
+        finally { System.Globalization.CultureInfo.CurrentCulture = before; }
+    }
+
     // ---- queue: the next action ----
 
     [Fact]
@@ -38,6 +57,19 @@ public class RuleTests
         var stopped = OperationRow.Describe(Op("Planned"), new QueueHolds(false, true, new HashSet<string> { "another" }), T0);
         Assert.Contains("Held by the safety stop", stopped);
         Assert.Contains("nothing is written to Microsoft 365 until it is switched off in Settings", stopped);
+        // A disabled mailbox holds its operations whatever else is going on; the engine does not touch them.
+        var mailboxes = new Dictionary<string, string> { ["mbx"] = "disabled", ["other"] = "auth-required" };
+        var disabled = OperationRow.Describe(Op("Planned"), new QueueHolds(false, true, new HashSet<string>(), mailboxes), T0);
+        Assert.Contains("its Microsoft 365 mailbox is disabled", disabled);
+        Assert.Contains("enabled under Microsoft 365 Accounts", disabled);
+        // A mailbox that needs a sign-in, is full or cannot be reached is what has to change first; another mailbox's trouble is not mentioned.
+        QueueHolds Mailbox(string id, string state) => new(false, false, new HashSet<string>(), new Dictionary<string, string> { [id] = state });
+        Assert.Contains("Waiting for a sign-in", OperationRow.Describe(Op("Planned"), Mailbox("mbx", "auth-required"), T0));
+        Assert.Contains("mailbox is full", OperationRow.Describe(Op("Planned", "Historical"), Mailbox("mbx", "quota"), T0));
+        Assert.Contains("cannot be reached at the moment", OperationRow.Describe(Op("Planned"), Mailbox("mbx", "unavailable"), T0));
+        Assert.StartsWith("Next in line", OperationRow.Describe(Op("Planned"), Mailbox("other", "auth-required"), T0));
+        // An attempt that already has its time keeps saying when it is retried.
+        Assert.StartsWith("Retried in 1 min", OperationRow.Describe(Op("Retryable", error: "sign-in required", attempts: 1, next: T0.AddMinutes(1)), Mailbox("mbx", "auth-required"), T0));
         // A hold applies to an attempt that is waiting for its time as well.
         Assert.Contains("Held by the safety stop", OperationRow.Describe(Op("Retryable", error: "timeout", attempts: 1, next: T0.AddMinutes(1)), new QueueHolds(false, true, new HashSet<string>()), T0));
     }

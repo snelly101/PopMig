@@ -10,10 +10,16 @@ namespace MailBridge.App.ViewModels;
 
 public sealed record QueueTab(string Key, string Label, string? State, string? Kind, string? Lane, string Help);
 
-/// <summary>What holds the whole queue, or one replication set, back at the moment. Taken from the engine status and the sets.</summary>
-public sealed record QueueHolds(bool Paused, bool SafetyStop, IReadOnlySet<string> PausedSets)
+/// <summary>
+/// What holds the whole queue, one replication set or one mailbox back at the moment. Taken from the engine status,
+/// the sets and the mailbox list. Mailboxes: the mailboxes that cannot be written to now, by id, with the state the
+/// agent reports for them ("disabled", "auth-required", "quota", "unavailable").
+/// </summary>
+public sealed record QueueHolds(bool Paused, bool SafetyStop, IReadOnlySet<string> PausedSets, IReadOnlyDictionary<string, string>? Mailboxes = null)
 {
     public static readonly QueueHolds None = new(false, false, new HashSet<string>());
+
+    public string? MailboxState(string mailboxId) => Mailboxes != null && Mailboxes.TryGetValue(mailboxId, out var state) ? state : null;
 }
 
 public sealed partial class OperationRow : ObservableObject
@@ -98,12 +104,21 @@ public sealed partial class OperationRow : ObservableObject
         // Queued or waiting for another attempt: what holds it, otherwise when it runs.
         if (holds.Paused) return "Held: MailBridge is paused. Continues after Resume.";
         if (holds.PausedSets.Contains(v.SetId)) return "Held: its replication set is paused or disabled. Continues when the set is active again.";
+        var mailbox = holds.MailboxState(v.Mailbox);
+        if (mailbox == "disabled") return "Held: its Microsoft 365 mailbox is disabled. Continues when the mailbox is enabled under Microsoft 365 Accounts.";
         if (holds.SafetyStop) return "Held by the safety stop: nothing is written to Microsoft 365 until it is switched off in Settings.";
         if (v.State == nameof(OperationState.Retryable))
         {
             var when = v.NextAttempt is { } at && at > now ? $"{Format.Until(at, now)} (at {at.ToLocalTime():t})" : "now";
             if (reason == "mapping is paused") return $"Held: its mapping is paused. Checked again {when}.";
             return v.Error is { Length: > 0 } ? $"Retried {when}; attempt {Format.Count(v.Attempts + 1)}." : $"Tried again {when}.";
+        }
+        // The mailbox itself is in the way: that is what has to change before this operation can succeed.
+        switch (mailbox)
+        {
+            case "auth-required": return "Waiting for a sign-in: choose Sign in / Reauthenticate for its mailbox under Microsoft 365 Accounts. MailBridge then continues by itself.";
+            case "quota": return "Waiting: its Microsoft 365 mailbox is full. Free space or raise the quota; MailBridge tries again by itself.";
+            case "unavailable": return "Waiting: its Microsoft 365 mailbox cannot be reached at the moment. MailBridge tries again by itself.";
         }
         return v.Lane switch
         {
@@ -182,10 +197,12 @@ public sealed partial class QueueViewModel(AppServices services) : PageViewModel
         var sources = await Agent.CallAsync<List<SourceView>>(Api.SourcesList);
         var status = await Agent.CallAsync<EngineStatus>(Api.Status);
         var sets = await Agent.CallAsync<List<SetView>>(Api.SetsList);
+        var mailboxes = await Agent.CallAsync<List<MailboxView>>(Api.MailboxesList);
         var page = await Agent.CallAsync<QueuePage>(Api.QueueList, new QueueArgs(tab.State, null, tab.Kind, PageSize, Offset, tab.Lane));
         if (!ReferenceEquals(tab, Tab)) return;
         ShowSubjects = settings.LogSubjects;
-        var holds = new QueueHolds(status.Paused, status.SafetyStop, sets.Where(s => s.Set.Paused || !s.Set.Enabled).Select(s => s.Set.Id).ToHashSet());
+        var holds = new QueueHolds(status.Paused, status.SafetyStop, sets.Where(s => s.Set.Paused || !s.Set.Enabled).Select(s => s.Set.Id).ToHashSet(),
+            mailboxes.Where(m => !m.Mailbox.Enabled || m.State is "auth-required" or "quota" or "unavailable").ToDictionary(m => m.Mailbox.Id, m => m.Mailbox.Enabled ? m.State : "disabled"));
         HoldText = status.Paused ? "MailBridge is paused: nothing in the queue is carried out until Resume."
             : status.SafetyStop ? "The safety stop is on: every write to Microsoft 365 is halted, so queued operations wait. Scanning continues and uncertain writes are still checked."
             : "";
