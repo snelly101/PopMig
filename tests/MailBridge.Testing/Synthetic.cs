@@ -72,6 +72,20 @@ public sealed class ConcurrencyMeter
     }
 }
 
+/// <summary>
+/// Holds work in flight until a test lets it through, so that what runs at once can be observed exactly instead
+/// of being guessed from timings: a number of callers at a time with <see cref="Release"/>, or everyone from
+/// then on with <see cref="Open"/>.
+/// </summary>
+public sealed class Hold
+{
+    private readonly SemaphoreSlim _gate = new(0);
+    private volatile bool _open;
+    public Task WaitAsync(CancellationToken ct) => _open ? Task.CompletedTask : _gate.WaitAsync(ct);
+    public void Release(int callers = 1) => _gate.Release(callers);
+    public void Open() { _open = true; _gate.Release(1_000_000); }
+}
+
 public sealed class SynItem
 {
     public required string Id { get; init; }
@@ -127,6 +141,8 @@ public sealed class SyntheticStore
     public ConcurrencyMeter Fetches { get; } = new();
     /// <summary>Makes every message fetch take this long, so concurrent fetches overlap observably.</summary>
     public TimeSpan FetchDelay { get; set; }
+    /// <summary>When set, every message fetch waits here, counted as in flight, until the test lets it through.</summary>
+    public Hold? FetchHold { get; set; }
     /// <summary>Called (outside the store's lock) each time metadata for a page of items has been read: folder path and page size.</summary>
     public Action<string, int>? MetadataPageRead { get; set; }
     /// <summary>Calls to list the folders of the account.</summary>
@@ -317,6 +333,7 @@ public sealed class SyntheticSource(SyntheticStore store, SourceKind kind = Sour
         Guard();
         using var inFlight = store.Fetches.Enter();
         if (store.FetchDelay > TimeSpan.Zero) await Task.Delay(store.FetchDelay, ct);
+        if (store.FetchHold is { } hold) await hold.WaitAsync(ct);
         lock (store.Gate)
         {
             store.CountFetch();
@@ -367,8 +384,10 @@ public sealed class SyntheticMailbox
     public bool AuthFailure { get; set; }
     public Fault NextAppend { get; set; }
     public Fault NextMove { get; set; }
-    public int AppendCalls { get; private set; }
-    public int MoveCalls { get; private set; }
+    private int _appendCalls, _moveCalls;
+    /// <summary>Counted exactly, however many writes run at once.</summary>
+    public int AppendCalls => Volatile.Read(ref _appendCalls);
+    public int MoveCalls => Volatile.Read(ref _moveCalls);
     public int FlagCalls { get; internal set; }
     public int FoldersCreated { get; internal set; }
     /// <summary>Writes in flight against this mailbox. Mailboxes of one tenant share a meter (see <see cref="TenantWrites"/>).</summary>
@@ -377,6 +396,8 @@ public sealed class SyntheticMailbox
     public ConcurrencyMeter TenantWrites { get; set; } = new();
     /// <summary>Makes every write take this long, so concurrent writes overlap observably.</summary>
     public TimeSpan WriteDelay { get; set; }
+    /// <summary>When set, every write waits here, counted as in flight, until the test lets it through.</summary>
+    public Hold? WriteHold { get; set; }
     /// <summary>
     /// Called, outside the mailbox's lock, whenever something is about to be read from the mailbox, with the name
     /// of the read (GetFolder, FetchIndex, ListUids, FetchMime, FetchOne). A test uses it to change the world
@@ -425,6 +446,20 @@ public sealed class SyntheticMailbox
 
     public void UserDelete(string path, uint uid) { lock (Gate) Folders[path].Messages.RemoveAll(m => m.Uid == uid); }
 
+    /// <summary>
+    /// Another message takes the place of one, under the same identifiers: what a restore from a backup or a
+    /// repair tool can leave behind. The folder's UIDVALIDITY does not change, so only the content tells.
+    /// </summary>
+    public void UserReplace(string path, uint uid, byte[] data)
+    {
+        lock (Gate)
+        {
+            var messages = Folders[path].Messages;
+            var at = messages.FindIndex(m => m.Uid == uid);
+            messages[at] = new SynMessage { Uid = uid, Data = data, Flags = messages[at].Flags, InternalDate = messages[at].InternalDate };
+        }
+    }
+
     public void ResetUidValidity(string path)
     {
         lock (Gate)
@@ -451,8 +486,8 @@ public sealed class SyntheticMailbox
     }
     public int Total { get { lock (Gate) return Folders.Values.Sum(f => f.Messages.Count); } }
 
-    internal void CountAppend() => AppendCalls++;
-    internal void CountMove() => MoveCalls++;
+    internal void CountAppend() => Interlocked.Increment(ref _appendCalls);
+    internal void CountMove() => Interlocked.Increment(ref _moveCalls);
     public void ResetHang() { Hang = new(); HangReached = new(); }
 }
 
@@ -533,6 +568,7 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
         using var write = box.Writes.Enter();
         using var tenantWrite = box.TenantWrites.Enter();
         if (box.WriteDelay > TimeSpan.Zero) await Task.Delay(box.WriteDelay, ct);
+        if (box.WriteHold is { } hold) await hold.WaitAsync(ct);
         await ApplyFaultBeforeAsync(fault, ct);
         using var ms = new MemoryStream();
         await mime.CopyToAsync(ms, ct);
@@ -558,6 +594,7 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
         using var write = box.Writes.Enter();
         using var tenantWrite = box.TenantWrites.Enter();
         if (box.WriteDelay > TimeSpan.Zero) await Task.Delay(box.WriteDelay, ct);
+        if (box.WriteHold is { } hold) await hold.WaitAsync(ct);
         await ApplyFaultBeforeAsync(fault, ct);
         uint newUid, validity;
         lock (box.Gate)

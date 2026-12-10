@@ -606,48 +606,66 @@ public class PlanningAndQueueTests
         var (rig, src, dst) = Rigs.Abc();
         await using var _ = rig;
         var folders = new[] { "A", "B", "C" };
-        src.FetchDelay = TimeSpan.FromMilliseconds(80);
-        async Task RunAsync(int items, int workers)
-        {
-            for (var i = 0; i < items; i++) src.Deliver(folders[i % 3], Mime.Build($"fetch {Guid.NewGuid():N}"));
-            await rig.ScanAndCorrelateAsync();
-            src.Fetches.Reset();
-            await Task.WhenAll(Enumerable.Range(0, workers).Select(_ => Task.Run(() => rig.ExecuteAsync(D))));
-        }
+        for (var i = 0; i < 30; i++) src.Deliver(folders[i % 3], Mime.Build($"fetch {i:00}"));
+        await rig.ScanAndCorrelateAsync();
+        rig.Store.Settings = rig.Store.Settings with { PerSourceConcurrency = 2, PerTenantConcurrency = 16 };
 
-        rig.Store.Settings = rig.Store.Settings with { PerSourceConcurrency = 3, PerTenantConcurrency = 16 };
-        await RunAsync(18, 6);
-        Assert.Equal(3, src.Fetches.Peak);
-        Assert.Equal(18, dst.Total);
+        // Every fetch waits until it is let through, so what is in flight is counted, not guessed from timings.
+        var hold = src.FetchHold = new Hold();
+        var workers = Enumerable.Range(0, 10).Select(_ => Task.Run(() => rig.ExecuteAsync(D))).ToList();
+        await Rigs.UntilAsync(() => src.Fetches.Now == 2);       // ten workers want to fetch; two may
+        await Task.Delay(700);                                   // longer than a waiting worker takes to look at the limit again
+        Assert.Equal(2, src.Fetches.Peak);
 
-        rig.Store.Settings = rig.Store.Settings with { PerSourceConcurrency = 1 };   // same engine, no restart
-        await RunAsync(6, 6);
+        // Raised while those two are still being fetched: more are let in, and nothing had to finish or restart for it.
+        rig.Store.Settings = rig.Store.Settings with { PerSourceConcurrency = 5 };
+        await Rigs.UntilAsync(() => src.Fetches.Now == 5);
+        Assert.Equal(0, dst.Total);                              // the first two are still in flight
+        await Task.Delay(700);
+        Assert.Equal(5, src.Fetches.Peak);
+
+        // Lowered while five are in flight: none is cut off, the excess drains, and from then on one runs at a time.
+        rig.Store.Settings = rig.Store.Settings with { PerSourceConcurrency = 1 };
+        hold.Release(5);
+        await Rigs.UntilAsync(() => dst.Total == 5 && src.Fetches.Now == 1);
+        src.Fetches.Reset();
+        hold.Open();
+        await Task.WhenAll(workers);
         Assert.Equal(1, src.Fetches.Peak);
+        Assert.Equal(30, dst.Total);
 
-        rig.Store.Settings = rig.Store.Settings with { PerSourceConcurrency = 50 };  // out of range: held to the maximum of 8
-        await RunAsync(36, 12);
+        // A value out of range is held to the maximum of 8.
+        for (var i = 0; i < 24; i++) src.Deliver(folders[i % 3], Mime.Build($"more {i:00}"));
+        await rig.ScanAndCorrelateAsync();
+        rig.Store.Settings = rig.Store.Settings with { PerSourceConcurrency = 50 };
+        hold = src.FetchHold = new Hold();
+        src.Fetches.Reset();
+        workers = Enumerable.Range(0, 14).Select(_ => Task.Run(() => rig.ExecuteAsync(D))).ToList();
+        await Rigs.UntilAsync(() => src.Fetches.Now == 8);
+        await Task.Delay(700);
         Assert.Equal(8, src.Fetches.Peak);
-        Assert.Equal(60, dst.Total);
-        Assert.Equal(60, dst.AppendCalls);
+        hold.Open();
+        await Task.WhenAll(workers);
+        Assert.Equal(54, dst.Total);
+        Assert.Equal(54, dst.AppendCalls);
     }
 
     [Fact]
     public async Task Destination_writes_are_capped_per_tenant_across_its_mailboxes_and_follow_the_setting()
     {
+        const string one = "one@contoso.example", two = "two@contoso.example", solo = "solo@fabrikam.example";
         await using var rig = new Rig();
         var src = rig.AddSource(S);
         var mailboxes = new Dictionary<string, SyntheticMailbox>
         {
-            ["one@contoso.example"] = rig.AddMailbox("one@contoso.example", "contoso"),
-            ["two@contoso.example"] = rig.AddMailbox("two@contoso.example", "contoso"),
-            ["solo@fabrikam.example"] = rig.AddMailbox("solo@fabrikam.example", "fabrikam"),
+            [one] = rig.AddMailbox(one, "contoso"),
+            [two] = rig.AddMailbox(two, "contoso"),
+            [solo] = rig.AddMailbox(solo, "fabrikam"),
         };
         rig.AddSet("s");
         // Several destination folders per mailbox, so that the one-writer-per-folder rule is not what limits the writes.
         var sourceFolders = new List<string>();
-        foreach (var (id, box) in mailboxes)
-        {
-            box.WriteDelay = TimeSpan.FromMilliseconds(60);
+        foreach (var id in mailboxes.Keys)
             for (var f = 0; f < 4; f++)
             {
                 var path = $"{id.Split('@')[0]} {f}";
@@ -655,25 +673,38 @@ public class PlanningAndQueueTests
                 sourceFolders.Add(path);
                 rig.Map("s", S, path, id, $"Folder {f}");
             }
-        }
-        async Task RunAsync(int perFolder)
-        {
-            for (var i = 0; i < perFolder; i++) foreach (var path in sourceFolders) src.Deliver(path, Mime.Build($"write {Guid.NewGuid():N}"));
-            await rig.ScanAndCorrelateAsync();
-            foreach (var meter in rig.TenantWrites.Values) meter.Reset();
-            await Task.WhenAll(mailboxes.Keys.SelectMany(id => Enumerable.Range(0, 4).Select(_ => Task.Run(() => rig.ExecuteAsync(id)))));
-        }
-
+        for (var i = 0; i < 3; i++) foreach (var path in sourceFolders) src.Deliver(path, Mime.Build($"write {path} {i}"));
+        await rig.ScanAndCorrelateAsync();
         rig.Store.Settings = rig.Store.Settings with { PerTenantConcurrency = 2, PerSourceConcurrency = 8 };
-        await RunAsync(3);
-        Assert.Equal(2, rig.TenantWrites["contoso"].Peak);       // eight workers on two mailboxes, two writes at once
-        Assert.InRange(rig.TenantWrites["fabrikam"].Peak, 1, 2); // the other tenant has its own allowance
-        Assert.Equal(24, mailboxes["one@contoso.example"].Total + mailboxes["two@contoso.example"].Total);
 
-        rig.Store.Settings = rig.Store.Settings with { PerTenantConcurrency = 3 };   // raised while running
-        await RunAsync(3);
-        Assert.Equal(3, rig.TenantWrites["contoso"].Peak);
-        Assert.Equal(72, mailboxes.Values.Sum(b => b.Total));
-        Assert.Equal(72, mailboxes.Values.Sum(b => b.AppendCalls));
+        // Writes to the two mailboxes of one tenant wait until they are let through; the other tenant's are not held.
+        var hold = mailboxes[one].WriteHold = mailboxes[two].WriteHold = new Hold();
+        var contoso = rig.TenantWrites["contoso"];
+        long Written() => mailboxes[one].Total + mailboxes[two].Total;
+        var workers = mailboxes.Keys.SelectMany(id => Enumerable.Range(0, 4).Select(_ => Task.Run(() => rig.ExecuteAsync(id)))).ToList();
+        await Rigs.UntilAsync(() => contoso.Now == 2);           // eight workers on the tenant's two mailboxes, two writes at once
+        await Rigs.UntilAsync(() => mailboxes[solo].Total == 12);   // the other tenant has its own allowance and was not kept waiting
+        await Task.Delay(700);                                   // longer than a waiting worker takes to look at the limit again
+        Assert.Equal(2, contoso.Peak);
+        Assert.Equal(0, Written());
+
+        // Raised while two writes are in flight: more are let in at once.
+        rig.Store.Settings = rig.Store.Settings with { PerTenantConcurrency = 4 };
+        await Rigs.UntilAsync(() => contoso.Now == 4);
+        Assert.Equal(0, Written());
+        await Task.Delay(700);
+        Assert.Equal(4, contoso.Peak);
+
+        // Lowered while four are in flight: none is cut off, and from then on the tenant gets one write at a time.
+        rig.Store.Settings = rig.Store.Settings with { PerTenantConcurrency = 1 };
+        hold.Release(4);
+        await Rigs.UntilAsync(() => Written() == 4 && contoso.Now == 1);
+        contoso.Reset();
+        hold.Open();
+        await Task.WhenAll(workers);
+        Assert.Equal(1, contoso.Peak);
+        Assert.Equal(24, Written());
+        Assert.Equal(36, mailboxes.Values.Sum(b => b.Total));
+        Assert.Equal(36, mailboxes.Values.Sum(b => b.AppendCalls));
     }
 }

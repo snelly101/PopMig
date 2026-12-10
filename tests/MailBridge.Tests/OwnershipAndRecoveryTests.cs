@@ -580,7 +580,7 @@ public class OwnershipAndRecoveryTests
     }
 
     [Fact]
-    public async Task Flag_update_is_not_sent_when_the_owned_copy_was_replaced_in_the_destination()
+    public async Task Flag_update_is_not_sent_when_the_owned_copy_was_removed_from_the_destination()
     {
         var (rig, src, dst) = Rigs.Single(set: s => s with { Switches = s.Switches with { ReadState = true } });
         await using var _ = rig;
@@ -591,6 +591,64 @@ public class OwnershipAndRecoveryTests
         m.Flags = MailFlags.Seen;
         await rig.SyncAsync();
         Assert.Equal(0, dst.FlagCalls);
+        Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));
+        Assert.Equal(1, rig.Bindings(Ownership.UserModified));
+    }
+
+    [Fact]
+    public async Task Flag_update_is_not_sent_when_the_owned_copy_was_replaced_in_the_destination()
+    {
+        var (rig, src, dst) = Rigs.Single(set: s => s with { Switches = s.Switches with { ReadState = true } });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("migrated"));
+        await rig.SyncAsync();
+        // Another message is at the recorded place now: same folder, same identifiers, different mail.
+        var uid = dst.Folders["INBOX"].Messages.Single().Uid;
+        dst.UserReplace("INBOX", uid, Mime.Build("someone else's mail"));
+        m.Flags = MailFlags.Seen;                                // the user reads the message at the source
+        await rig.SyncAsync();
+
+        var there = dst.Folders["INBOX"].Messages.Single();
+        Assert.Equal(uid, there.Uid);                            // the identifier alone would have matched
+        Assert.Equal("someone else's mail", Rigs.Subject(there));
+        Assert.Equal(MailFlags.None, there.Flags);               // the fingerprint did not: nothing was written to it
+        Assert.Equal(0, dst.FlagCalls);
+        Assert.Equal(1, rig.Ops(OperationKind.SyncFlags, OperationState.Cancelled));
+        Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));
+        Assert.Equal(1, rig.Bindings(Ownership.UserModified));
+        Assert.Equal(0, rig.Bindings(Ownership.Created));
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM evidence WHERE kind='destination-changed'"));
+    }
+
+    [Theory]
+    [InlineData(false)]   // the source message is filed: the copy would be moved
+    [InlineData(true)]    // the source message is deleted under Full Mirror: the copy would go to Deleted Items
+    public async Task Move_or_soft_deletion_is_not_sent_when_another_message_is_at_the_recorded_place(bool softDelete)
+    {
+        var (rig, src, dst) = Rigs.Abc(ReplicationPolicy.FullMirror, s => s with { Switches = s.Switches with { DeletionHandling = true }, SoftDeleteGraceHours = 24 });
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("migrated"));
+        await rig.SyncAsync();
+        var uid = dst.Folders["INBOX"].Messages.Single().Uid;
+        dst.UserReplace("INBOX", uid, Mime.Build("someone else's mail"));
+        if (softDelete)
+        {
+            src.Delete("Inbox", m);
+            await rig.SyncAsync();
+            await rig.SettleAsync();
+            rig.Time.Advance(TimeSpan.FromHours(25));
+            await rig.SyncAsync();
+            rig.Engine.Correlation.DecideApproval(rig.Count("SELECT id FROM approval WHERE kind='soft-delete' AND status='pending'"), true, "engineer", "customer confirmed");
+        }
+        else src.Move("Inbox", m, "A");
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        Assert.Equal(["someone else's mail"], dst.Subjects("INBOX"));   // untouched, where it is
+        Assert.Equal(1, dst.Total);
+        Assert.Equal(0, dst.MoveCalls);
+        Assert.Equal(1, dst.AppendCalls);                        // and the message is not uploaded a second time either
+        Assert.Equal(1, rig.Ops(softDelete ? OperationKind.SoftDelete : OperationKind.Move, OperationState.Cancelled));
         Assert.Equal(1, rig.OpenConflicts(ConflictKind.DestinationChanged));
         Assert.Equal(1, rig.Bindings(Ownership.UserModified));
     }
