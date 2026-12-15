@@ -8,7 +8,8 @@ user's computer; there is no backend, no telemetry and no inbound listener. Sour
 > **Status: not production ready.** The code builds and its tests pass on Linux (including end-to-end runs
 > against a real IMAP/POP3 server) and on a real Windows machine (including rendering every screen of the desktop
 > application and a smoke test of the published executables). **It has not yet been run with Classic Outlook, a
-> real PST, a real Microsoft sign-in or Exchange Online, and the MSI has not been built.** Simulated tests are
+> real PST, a real Microsoft sign-in or Exchange Online.** The MSI is built by the Windows workflow and has been
+> installed, upgraded and removed on its build machine only, never on an engineer's or a customer's PC. Simulated tests are
 > not live proof. See [docs/test-matrix.md](docs/test-matrix.md) for what is proven at which level and the live
 > steps that remain, and [docs/known-limitations.md](docs/known-limitations.md).
 

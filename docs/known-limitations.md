@@ -12,10 +12,11 @@ Status at 2026-12-10. Read with [test-matrix.md](test-matrix.md) and [../TASKS.m
   executables (x64 and x86) have been started on Windows without Outlook and answer correctly, nothing more.
 - **No real PST has been read.** The PST connector is tested against a fake of the reader library.
 - **No real Microsoft sign-in has been performed**, for a destination or for a Microsoft-hosted IMAP/POP3 source.
-- **The MSI has never been built**, so installation, upgrade and removal through it are untested. The scripts
-  themselves parse and their decision logic passes its tests under Windows PowerShell 5.1.
-- **Deleting user data with `Uninstall-MailBridge.ps1 -RemoveUserData`** has only been exercised by its
-  link-safety tests, never as part of a real uninstall.
+- **The MSI has only been used on the build machine.** The Windows workflow builds it and installs, upgrades and
+  removes it there with the deployment scripts (elevated, in an interactive session). It has not been installed
+  on an engineer's or a customer's PC, by an RMM as SYSTEM, across a reboot, or with a second Windows user.
+- **Deleting user data with `Uninstall-MailBridge.ps1 -RemoveUserData`** has been exercised on the build machine
+  (refused without the confirmation text, carried out with it) and by its link-safety tests, nowhere else.
 - The desktop application has been rendered and smoke-tested on Windows automatically; nobody has yet used it by
   hand (keyboard-only use, drag and drop, display scaling above 100 %, the sign-in window).
 - Binaries are unsigned unless the build is given signing configuration.

@@ -2,7 +2,8 @@
 <!--
   SnelsonServer MailBridge: per-machine x64 MSI (WiX v7, WixToolset.Sdk 7.0.1).
 
-  NOT YET BUILT OR INSTALLED ANYWHERE. Authored on a Linux host; see README.md for the
+  Built by the Windows validation workflow, which also installs, upgrades and removes it on its build machine
+  (scripts\ci\Smoke-Installer.ps1). Not yet installed on a real PC or by an RMM as SYSTEM; see README.md for the
   "Not yet validated on Windows" checklist.
 
   Layout installed:

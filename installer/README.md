@@ -3,13 +3,13 @@
 Per-machine, x64 Windows Installer package for *SnelsonServer MailBridge – Microsoft 365 Email
 Migration*, authored with WiX Toolset 7 (`WixToolset.Sdk` 7.0.1).
 
-> **Status: authored, not built.** Everything in this directory, `scripts/build.ps1` and
-> `deploy/*.ps1` was written on a Linux host. WiX cannot run there and PowerShell was not
-> available, so **no MSI has been built, nothing has been installed, and no PowerShell script has
-> been executed or even parsed by PowerShell**. What was and was not checked is listed under
-> [Validation performed](#validation-performed) and
-> [Not yet validated on Windows](#not-yet-validated-on-windows). Treat the first Windows build as
-> a commissioning exercise and expect to fix small things.
+> **Status: built and exercised on a build machine, not yet on a real PC.** The Windows validation
+> workflow (`.github/workflows/windows-validation.yml`) parses and tests the scripts under Windows
+> PowerShell 5.1, builds the MSI with WiX 7, and installs, upgrades and removes it on its build machine
+> with the scripts in `deploy/` (first passing run: 2026-12-15). That machine is a clean server image with
+> an elevated, interactive session. Installation by an RMM as SYSTEM, a reboot, a second Windows user and
+> an unsigned package meeting SmartScreen have **not** been tried: the checklist under
+> [Not yet validated on Windows](#not-yet-validated-on-windows) still applies for those.
 
 ## Files
 

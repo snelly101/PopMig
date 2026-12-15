@@ -8,7 +8,7 @@
   Normally invoked by scripts\build.ps1. See installer\README.md for the properties, the WiX
   licence / Open Source Maintenance Fee position and the list of things not yet validated on Windows.
 
-  NOT YET BUILT: this project was authored on a Linux host where WiX cannot run.
+  Built and exercised by .github/workflows/windows-validation.yml (first built 2026-12-15).
 -->
 <Project Sdk="WixToolset.Sdk/7.0.1" InitialTargets="MailBridgeCheckInputs">
 

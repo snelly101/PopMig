@@ -7,7 +7,7 @@ Date of these results: 2026-12-10. Two environments were used:
   desktop session, driven by [.github/workflows/windows-validation.yml](../.github/workflows/windows-validation.yml).
 
 **No test has been run against Classic Outlook, a real PST file, an interactive Microsoft sign-in or Exchange
-Online, and the MSI has not been built.** Nothing below is live proof of those. Production readiness must not be
+Online.** The MSI has been built and installed, upgraded and removed on the Windows build machine only. Nothing below is live proof of those. Production readiness must not be
 declared until the live steps at the end pass.
 
 Evidence levels used in the tables:
@@ -55,7 +55,7 @@ two MSI packages and runs `scripts\ci\Smoke-Installer.ps1`. Totals are in
 | Shared mailbox, expired token, quota, IMAP blocked | Actionable status and unaffected jobs continue | `Destination_refusals_pause_work_without_data_loss_…`, `Mailbox_that_cannot_be_written_to_does_not_hold_up_history_for_another_mailbox_…`, `Messages_the_destination_cannot_take_do_not_stop_the_mailbox`, `Wrong_password_is_reported_as_authentication_required_…` | Synthetic; real protocol for the password case | Pass. **Shared mailbox with a delegate token: not run** (L7) |
 | HTML, Unicode, inline images, BCC, attached email, large file | Correct content and documented fidelity exceptions | `Fidelity_html_unicode_inline_image_bcc_attached_email_and_large_attachment_arrive_byte_identical`, `Destination_append_preserves_bytes_flags_and_internal_date_…`, MIME builder tests including signed and encrypted items, `Message_with_a_winmail_dat_part_…` | Real protocol; unit | Pass for IMAP/POP3 sources (byte-identical). Outlook and PST rebuild MIME; exceptions in [known-limitations.md](known-limitations.md); real conversion not run (L3, L6) |
 | Outlook x86 and x64, lock, reboot and sleep | Correct session recovery and visible gaps | Outlook `Bitness_…`, `A_crash_fails_everything_waiting_…`, `Published_helper_starts_and_answers_and_reports_outlook_honestly` (x64 and x86), `Sleep_gap_without_a_restart_is_recorded_blocks_cutover_and_is_cleared_…` | Faked boundary; real Windows for the helper executables without Outlook; synthetic | Pass at those levels. **Real x86/x64 Outlook, lock, sleep, reboot: not run** (L9) |
-| Silent installation, upgrade, removal and stale heartbeat | Preserved state, reliable health reporting, clean shutdown | `deploy/tests/Test-DeployLogic.ps1` (35 under Windows PowerShell 5.1), `scripts/ci/Smoke-PublishedApp.ps1`, shutdown and time-limit tests in `tests/MailBridge.Host.Tests`, local-state removal tests | Real Windows for scripts, health, command line and whole-application shutdown | Pass at that level. **MSI not built; install, upgrade and uninstall not run** (L1, L10) |
+| Silent installation, upgrade, removal and stale heartbeat | Preserved state, reliable health reporting, clean shutdown | `scripts/ci/Smoke-Installer.ps1` (MSI built with WiX 7, then `Install-`, `Detect-`, `Upgrade-`, `Uninstall-MailBridge.ps1` and `Get-MailBridgeHealth.ps1` against the installed product), `deploy/tests/Test-DeployLogic.ps1` (35 under Windows PowerShell 5.1), `scripts/ci/Smoke-PublishedApp.ps1`, shutdown and time-limit tests in `tests/MailBridge.Host.Tests` | Real Windows | Pass on the build machine: install with hash check and client id, detection, start-at-sign-in entry, health folder, repeat install does nothing, installed application starts its agent, health script reports OK, upgrade 0.0.9 → 0.1.0 while running keeps the state and leaves one registered product, uninstall keeps user data, data removal refused without the confirmation text and done with it. **Not run on a real PC or as SYSTEM from an RMM** (L1, L10) |
 
 ## Additional required tests
 
@@ -119,7 +119,7 @@ Never use customer data for these.
 
 | Step | What to do | Pass when |
 |---|---|---|
-| L0 | Accept the WiX licence terms for the repository (variable `MAILBRIDGE_WIX_ACCEPT_EULA` = `wix7`) and let the Windows workflow run, or run `.\scripts\build.ps1 -AcceptWixEula` on a Windows PC | The MSI is produced; the workflow's install, upgrade and uninstall test passes |
+| L0 | Download `MailBridge-msi-build<number>` from the latest green *Windows validation* run on GitHub (or run `.\scripts\build.ps1 -AcceptWixEula` on a Windows PC) | You have the MSI that the run installed, upgraded to and removed on its build machine |
 | L1 | `.\deploy\Install-MailBridge.ps1 -InstallerPath <msi> -EntraClientId <guid>`; sign in to Windows as the test user; `MailBridge.exe --status --json` | Exit 0 or 4; the agent is running; the tray icon is present |
 | L2 | **Microsoft 365 Accounts → Add → Sign in** on a PC whose Outlook has no profile for that mailbox; then **Write test** | Sign-in succeeds; **Test** lists the folders; the write test reports what Exchange Online supports (append identity, server-side move, flags, dates) |
 | L3 | **Source Accounts → Discover**; map the POP3 account's Inbox to a 365 folder; start | History appears in the 365 folder; open several messages in Outlook on the web and compare with the originals (HTML, attachments, dates, read state) |

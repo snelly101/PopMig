@@ -3,7 +3,8 @@
 Status at 2026-12-10. **Not production ready.** The code has been reviewed against the specification by
 independent audits, the defects they found have been fixed with regression tests, and it has been built and
 exercised on a real Windows machine. It has **not** been run with Classic Outlook, a real PST file, a real
-Microsoft sign-in or Exchange Online, and the MSI has not been built. Every item under "Live validation" is open.
+Microsoft sign-in or Exchange Online. The MSI is built on GitHub and has been installed, upgraded and removed on the
+build machine only. Every item under "Live validation" is open.
 
 ## Test totals
 
@@ -42,8 +43,11 @@ line, reports, health snapshot and script, whole-application shutdown): passing.
 
 ## Live validation (open; steps in docs/test-matrix.md)
 
-- [ ] MSI build, install, upgrade, uninstall. Automated in the Windows workflow but switched off until the
-      repository owner accepts the WiX licence terms (repository variable `MAILBRIDGE_WIX_ACCEPT_EULA` = `wix7`).
+- [x] MSI build, install, upgrade (state kept), uninstall, data removal only with the confirmation text: passing in
+      the Windows workflow since 2026-12-15 (run on commit `8b2fa1e`; the repository owner accepted the WiX licence
+      terms through the repository variable `MAILBRIDGE_WIX_ACCEPT_EULA`). Unsigned, and on the build machine only.
+- [ ] The MSI on a real PC: installed by an RMM as SYSTEM while a user is signed in, start at sign-in after a
+      reboot, upgrade and removal there, a second Windows user, SmartScreen with an unsigned package.
 - [ ] Microsoft sign-in and IMAP OAuth against a test tenant, with no Outlook profile for the mailbox; the write test there.
 - [ ] Classic Outlook, x86 and x64: discovery, history, live mail, copy versus move, rules, offline filing, sleep, reboot.
 - [ ] A real PST, including a signed (S/MIME) message; a disconnected PST.

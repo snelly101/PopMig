@@ -3,10 +3,11 @@
 How to install, upgrade, repair, roll back and remove *SnelsonServer MailBridge – Microsoft 365
 Email Migration* on Windows.
 
-> **Status.** The installer, the build scripts and the deployment scripts were written on a Linux
-> host and have **not yet been run on Windows**. The commands below are the intended, documented
-> interface. `installer/README.md` contains the checklist that must be completed on a test machine
-> ("Not yet validated on Windows") before these instructions are relied upon.
+> **Status.** The installer and the deployment scripts are built and exercised on a Windows build
+> machine by the *Windows validation* workflow (install, detection, upgrade, health, uninstall, data
+> removal). They have **not yet been used on a real PC or from an RMM running as SYSTEM**.
+> `installer/README.md` contains the checklist ("Not yet validated on Windows") to complete on a test
+> machine before these instructions are relied upon.
 
 ## At a glance
 
