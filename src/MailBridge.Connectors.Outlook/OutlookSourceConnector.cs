@@ -175,6 +175,17 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
         return list;
     }
 
+    /// <summary>How a note about a message rebuilt from its Outlook properties begins.</summary>
+    public const string RebuiltPrefix = "Rebuilt from Outlook item properties";
+
+    /// <summary>
+    /// What the engineer is told, once for the account, when no message of it can go through Outlook's own
+    /// converter. <paramref name="detail"/> is the technical cause as the helper found it.
+    /// </summary>
+    public static string RebuiltNote(string detail) =>
+        $"Messages read through Outlook are rebuilt from their Outlook properties (sender, recipients, dates, text, formatting and attachments), because Outlook's own MIME converter cannot be used here ({detail.Trim().TrimEnd('.')}). " +
+        "The copies are reconstructions, not the original message bytes: the content is kept, but the exact form of the original internet headers, and digital signatures, may differ.";
+
     public async Task<FetchedMessage?> FetchMimeAsync(string folderId, string itemId, CancellationToken ct)
     {
         Directory.CreateDirectory(_tempDirectory);
@@ -198,9 +209,15 @@ public sealed class OutlookSourceConnector : ISourceConnector, IChangeTokenProvi
                 throw new OutlookHelperException(ErrorCodes.Internal, "The Outlook helper reported success but produced an empty message.");
             }
             var notes = new List<string>(result.FidelityNotes);
-            if (!result.NativeConversion && !notes.Any(n => n.Contains("rebuilt", StringComparison.OrdinalIgnoreCase)))
-                notes.Insert(0, "Rebuilt from Outlook item properties (Outlook's own MIME converter was not used); the result is a reconstruction.");
-            return new FetchedMessage { Mime = stream, FidelityNotes = notes, OriginalBytes = false };
+            string? conversion = null;
+            if (!result.NativeConversion)
+            {
+                if (!string.IsNullOrWhiteSpace(result.ConversionDetail)) conversion = RebuiltNote(result.ConversionDetail);
+                // The converter failed for this message alone: that is a note on the message, and there always is one.
+                else if (!notes.Any(n => n.StartsWith(RebuiltPrefix, StringComparison.OrdinalIgnoreCase)))
+                    notes.Insert(0, RebuiltPrefix + " (Outlook's own MIME converter was not used); the result is a reconstruction.");
+            }
+            return new FetchedMessage { Mime = stream, FidelityNotes = notes, ConversionNote = conversion, OriginalBytes = false };
         }
         catch
         {

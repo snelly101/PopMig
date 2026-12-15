@@ -249,6 +249,13 @@ public sealed record FetchedMessage : IDisposable
     public required Stream Mime { get; init; }
     /// <summary>Fidelity exceptions noticed while producing the MIME (TNEF, protected content, fallback converter…).</summary>
     public IReadOnlyList<string> FidelityNotes { get; init; } = [];
+    /// <summary>
+    /// How the MIME was produced, when that is the same for every message of the source and worth telling the
+    /// engineer (for example: rebuilt from Outlook properties because Outlook's converter cannot be used on this
+    /// computer). It describes the source, not this message: it is reported once for the account, never as a
+    /// warning on each message. Null when there is nothing to say.
+    /// </summary>
+    public string? ConversionNote { get; init; }
     /// <summary>True when bytes are the provider's original RFC 5322 data rather than a conversion.</summary>
     public bool OriginalBytes { get; init; } = true;
     public void Dispose() => Mime.Dispose();

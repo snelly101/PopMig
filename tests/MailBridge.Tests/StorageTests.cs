@@ -244,4 +244,37 @@ public class StorageTests
         Assert.Equal(OperationState.Cancelled, rig.Store.Operation(id)!.State);
         Assert.Equal(Store.CancelledByEngineer, rig.Store.Operation(id)!.Reason);
     }
+
+    [Fact]
+    public void Upgrade_closes_the_per_message_rebuilt_from_outlook_warnings_and_keeps_the_ones_about_a_message()
+    {
+        var path = TempDb();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using (var v6 = new Database(path))
+        {
+            // A database exactly as version 6 of the schema left it, in the middle of a migration through Outlook.
+            v6.Exec("CREATE TABLE schema_version(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)");
+            foreach (var (version, name, sql) in Migrations.All.Where(m => m.Version <= 6))
+                v6.Tx(() =>
+                {
+                    v6.Exec(sql);
+                    v6.Exec("INSERT INTO schema_version(version,name,applied_at) VALUES(?,?,0)", version, name);
+                });
+            for (var item = 1; item <= 500; item++)
+                v6.Exec("INSERT INTO issue(at,last_at,severity,code,scope,message,tracked_item_id) VALUES(1,1,1,'fidelity','item',?,?)",
+                    "Rebuilt from Outlook item properties because Outlook's own MIME converter could not be used (Outlook's message object cannot be used from another process (IMessage unavailable, 0x80004002)). The result is a reconstruction, not the original message bytes.", item);
+            v6.Exec("INSERT INTO issue(at,last_at,severity,code,scope,message,tracked_item_id) VALUES(1,1,1,'fidelity','item','Rebuilt from Outlook item properties (Outlook''s own MIME converter was not used); the result is a reconstruction.',501)");
+            v6.Exec("INSERT INTO issue(at,last_at,severity,code,scope,message,tracked_item_id) VALUES(1,1,1,'fidelity','item','Attachment ''scan.pdf'' could not be read (Outlook could not save it) and is NOT in the migrated copy.',502)");
+            v6.Exec("INSERT INTO issue(at,last_at,severity,code,scope,message) VALUES(1,1,2,'auth-required','src:old','Sign in again.')");
+        }
+
+        using var store = new Store(path, new ManualTime());
+
+        Assert.Equal(Migrations.All[^1].Version, store.Db.Scalar<long>("SELECT MAX(version) FROM schema_version"));
+        var open = store.Issues();
+        Assert.Equal(2, open.Count);                                                      // what needs a person's attention is visible again
+        Assert.Contains(open, i => i.Code == "fidelity" && i.ItemId == 502 && i.Message.Contains("scan.pdf"));
+        Assert.Contains(open, i => i.Code == "auth-required");
+        Assert.Equal(503, store.Db.Scalar<long>("SELECT COUNT(*) FROM issue"));           // closed, not erased
+    }
 }

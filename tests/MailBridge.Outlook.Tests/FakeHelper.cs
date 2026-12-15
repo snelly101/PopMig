@@ -54,6 +54,8 @@ public sealed class FakeItem
     public byte[] Mime { get; set; } = Encoding.ASCII.GetBytes("Subject: synthetic\r\nMessage-ID: <1@old.example>\r\n\r\nBody\r\n");
     public bool HeaderOnly { get; set; }
     public bool Native { get; set; } = true;
+    /// <summary>Why Outlook's converter cannot be used for any message (the helper's ConversionDetail).</summary>
+    public string? ConversionDetail { get; set; }
     public List<string> Notes { get; set; } = [];
 }
 
@@ -233,7 +235,7 @@ public sealed class FakeHelper : IHelperLauncher
                     File.WriteAllBytes(args.OutFile, item.Mime);
                     Interlocked.Increment(ref _owner.FilesWritten);
                     if (_owner.FetchWritesButNeverAnswers) break;
-                    Emit(OutlookProtocol.Success(id, new FetchMimeResult { NativeConversion = item.Native, FidelityNotes = item.Notes, Size = item.Mime.Length }));
+                    Emit(OutlookProtocol.Success(id, new FetchMimeResult { NativeConversion = item.Native, ConversionDetail = item.ConversionDetail, FidelityNotes = item.Notes, Size = item.Mime.Length }));
                     break;
                 }
                 case Ops.Subscribe:

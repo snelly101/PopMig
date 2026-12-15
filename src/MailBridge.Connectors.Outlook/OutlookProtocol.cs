@@ -320,6 +320,13 @@ public sealed class FetchMimeResult
 {
     /// <summary>True when Outlook's own converter produced the MIME; false when it was rebuilt from properties.</summary>
     public bool NativeConversion { get; set; }
+    /// <summary>
+    /// Why Outlook's own converter was not used, when the cause is the environment (it cannot work for any message
+    /// of this Outlook session) rather than this one message. Null otherwise; a cause that concerns this message
+    /// alone is one of the <see cref="FidelityNotes"/>.
+    /// </summary>
+    public string? ConversionDetail { get; set; }
+    /// <summary>Deviations that concern this message.</summary>
     public List<string> FidelityNotes { get; set; } = [];
     public long Size { get; set; }
 }

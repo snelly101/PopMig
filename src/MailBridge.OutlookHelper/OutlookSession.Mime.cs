@@ -179,6 +179,8 @@ internal sealed partial class OutlookSession
 
         // --- 1. Outlook's own converter ---
         string whyNotNative;
+        // Whether the cause lies in the environment (the same for every message) or in this one message.
+        var environmental = true;
         if (ProbeConverter(out var detail))
         {
             try
@@ -192,6 +194,7 @@ internal sealed partial class OutlookSession
             catch (NativeConversionException ex)
             {
                 whyNotNative = ex.Message;
+                environmental = ex.Structural;
                 TryDeleteFile(args.OutFile);
                 if (ex.Structural && ++_nativeFailures >= NativeFailuresBeforeGivingUp)
                 {
@@ -209,7 +212,10 @@ internal sealed partial class OutlookSession
         else whyNotNative = detail ?? "Outlook's converter is not available";
 
         // --- 2. Reconstruction from properties ---
-        notes.Add($"Rebuilt from Outlook item properties because Outlook's own MIME converter could not be used ({whyNotNative}). The result is a reconstruction, not the original message bytes.");
+        // A cause that is the same for every message is reported once for the account (ConversionDetail), not as a
+        // note on each of a hundred thousand messages. Only a converter failure of this one message is a note.
+        if (!environmental)
+            notes.Add($"Rebuilt from Outlook item properties because Outlook's own MIME converter could not be used ({whyNotNative}). The result is a reconstruction, not the original message bytes.");
         var work = Path.Combine(directory, "mbh-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
         try
@@ -224,7 +230,7 @@ internal sealed partial class OutlookSession
                 file.Flush();
                 size = file.Length;
             }
-            return new FetchMimeResult { NativeConversion = false, FidelityNotes = notes, Size = size };
+            return new FetchMimeResult { NativeConversion = false, ConversionDetail = environmental ? whyNotNative : null, FidelityNotes = notes, Size = size };
         }
         catch
         {

@@ -29,15 +29,32 @@ public sealed class ImapDestination(MailEndpoint endpoint, IMailAuthenticator au
     private ImapClient? _client;
     private DestinationCapabilities? _caps;
 
+    /// <summary>
+    /// Folders this connection has already located, by path. Locating a folder costs one LIST per path segment,
+    /// and a bulk upload asks for the same folder before and at every message: without this, most of the time of
+    /// an upload was spent finding a folder that had not moved. Only ever read or changed while <see cref="_gate"/>
+    /// is held. Emptied with the connection and after any failure, and an entry the server no longer knows is
+    /// dropped and looked up afresh (see <see cref="FolderIsGone"/>), so a folder renamed or removed in Microsoft 365
+    /// is noticed exactly as it was before.
+    /// </summary>
+    private readonly Dictionary<string, IMailFolder> _located = new(StringComparer.OrdinalIgnoreCase);
+
     private async Task<T> RunAsync<T>(string what, Func<ImapClient, Task<T>> work, CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
         try
         {
             if (_client is not { IsConnected: true, IsAuthenticated: true })
+            {
+                _located.Clear();
                 throw new ProviderUnavailableException($"The connection to {mailboxAddress} is not open.");
+            }
             try { return await work(_client); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { throw MailErrors.Translate(ex, what); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _located.Clear();   // whatever went wrong, nothing remembered is trusted afterwards
+                throw MailErrors.Translate(ex, what);
+            }
         }
         finally { _gate.Release(); }
     }
@@ -48,6 +65,7 @@ public sealed class ImapDestination(MailEndpoint endpoint, IMailAuthenticator au
         try
         {
             await ImapSessions.CloseAsync(_client);
+            _located.Clear();   // folder objects belong to the connection that found them
             // The default spool directory belongs to nobody else: once per run, clear out what a killed process left
             // there. A directory named by the host is the host's to clean (the engine empties its spool at start).
             if (string.IsNullOrWhiteSpace(tempDir) && Interlocked.Exchange(ref _defaultDirectorySwept, 1) == 0)
@@ -135,10 +153,50 @@ public sealed class ImapDestination(MailEndpoint endpoint, IMailAuthenticator au
         return (current, createdLeaf, createdAny);
     }
 
-    private static async Task<IMailFolder> RequireAsync(ImapClient client, string path, FolderAccess access, CancellationToken ct)
+    /// <summary>The folder at <paramref name="path"/>: the one this connection located earlier, or found now with LIST.</summary>
+    private async Task<IMailFolder?> LocateAsync(ImapClient client, string path, CancellationToken ct)
     {
-        var folder = await FindAsync(client, path, ct) ?? throw new IOException($"Destination folder '{path}' does not exist.");
-        await OpenAsync(folder, access, ct);
+        if (_located.TryGetValue(path, out var known)) return known;
+        var found = await FindAsync(client, path, ct);
+        if (found != null) _located[path] = found;
+        return found;
+    }
+
+    /// <summary>
+    /// The server refused a command that names a folder. For a folder located earlier that means "it may no longer
+    /// be there" (removed or renamed in Microsoft 365 since): the caller forgets it and looks again, as a first look would.
+    /// </summary>
+    private static bool FolderIsGone(Exception ex) => ex is FolderNotFoundException or ImapCommandException { Response: ImapCommandResponse.No };
+
+    private static IOException Missing(string path) => new($"Destination folder '{path}' does not exist.");
+
+    /// <summary>The folder at <paramref name="path"/>, open for reading; null when there is no such folder (any more).</summary>
+    private async Task<IMailFolder?> OpenForReadingAsync(ImapClient client, string path, CancellationToken ct)
+    {
+        var remembered = _located.ContainsKey(path);
+        var folder = await LocateAsync(client, path, ct);
+        if (folder == null) return null;
+        try { if (!folder.IsOpen) await folder.OpenAsync(FolderAccess.ReadOnly, ct); }
+        catch (Exception ex) when (remembered && FolderIsGone(ex))
+        {
+            _located.Remove(path);
+            folder = await LocateAsync(client, path, ct);
+            if (folder != null && !folder.IsOpen) await folder.OpenAsync(FolderAccess.ReadOnly, ct);
+        }
+        return folder;
+    }
+
+    private async Task<IMailFolder> RequireAsync(ImapClient client, string path, FolderAccess access, CancellationToken ct)
+    {
+        var remembered = _located.ContainsKey(path);
+        var folder = await LocateAsync(client, path, ct) ?? throw Missing(path);
+        try { await OpenAsync(folder, access, ct); }
+        catch (Exception ex) when (remembered && FolderIsGone(ex))
+        {
+            _located.Remove(path);
+            folder = await LocateAsync(client, path, ct) ?? throw Missing(path);
+            await OpenAsync(folder, access, ct);
+        }
         return folder;
     }
 
@@ -169,27 +227,59 @@ public sealed class ImapDestination(MailEndpoint endpoint, IMailAuthenticator au
 
     public Task<DestFolderState?> GetFolderAsync(string path, CancellationToken ct) => RunAsync<DestFolderState?>($"Opening '{path}'", async client =>
     {
-        var folder = await FindAsync(client, path, ct);
+        if (await RememberedStateAsync(path, ct) is { } known) return known;
+        var folder = await LocateAsync(client, path, ct);
         return folder == null ? null : await StateAsync(folder, path, false, ct);
     }, ct);
 
     public Task<DestFolderState> EnsureFolderAsync(string path, CancellationToken ct) => RunAsync($"Creating '{path}'", async client =>
     {
+        if (await RememberedStateAsync(path, ct) is { } known) return known;
         var (folder, createdLeaf, _) = await EnsureAsync(client, path, ct);
+        _located[path] = folder;
         return await StateAsync(folder, path, createdLeaf, ct);
     }, ct);
+
+    /// <summary>
+    /// The state of a folder this connection located earlier, asked of the server now (one STATUS). Null when the
+    /// folder was not located before, or when the server no longer knows it: it is then forgotten, and the caller
+    /// looks for it (or creates it) from scratch.
+    /// </summary>
+    private async Task<DestFolderState?> RememberedStateAsync(string path, CancellationToken ct)
+    {
+        if (!_located.TryGetValue(path, out var known)) return null;
+        try { return await StateAsync(known, path, false, ct); }
+        catch (Exception ex) when (FolderIsGone(ex))
+        {
+            _located.Remove(path);
+            return null;
+        }
+    }
 
     // ---- writes --------------------------------------------------------------------------------
 
     public Task<AppendResult> AppendAsync(string path, Stream mime, MailFlags flags, DateTimeOffset internalDate, CancellationToken ct) => RunAsync($"Uploading to '{path}'", async client =>
     {
-        var folder = await FindAsync(client, path, ct) ?? throw new IOException($"Destination folder '{path}' does not exist.");
+        var remembered = _located.ContainsKey(path);
+        var folder = await LocateAsync(client, path, ct) ?? throw Missing(path);
         // MimeKit re-emits unmodified headers and content exactly as parsed, so signed and unusual messages
         // survive; only bare line feeds are normalised to CRLF, as IMAP requires. Content stays in the source
         // stream (no in-memory copy), which also lets the bandwidth limiter pace the upload.
         var message = await MimeMessage.LoadAsync(mime, mime.CanSeek ? MimeContentStorage.Source : MimeContentStorage.Memory, ct);
         var request = new AppendRequest(message, ImapSessions.FromFlags(flags), internalDate);
-        var uid = await folder.AppendAsync(FormatOptions.Default, request, ct);
+        UniqueId? uid;
+        try { uid = await folder.AppendAsync(FormatOptions.Default, request, ct); }
+        catch (Exception ex) when (remembered && FolderIsGone(ex))
+        {
+            // The server refused the upload: nothing was stored, and nothing is sent again from here. If the folder
+            // has gone since this connection located it, say so in the words a first look would have used.
+            _located.Remove(path);
+            bool gone;
+            try { gone = await FindAsync(client, path, ct) == null; }
+            catch (Exception look) when (look is not OperationCanceledException) { gone = false; }   // the refusal itself is what gets reported
+            if (gone) throw Missing(path);
+            throw;
+        }
         return new AppendResult(ReportedValidity(uid, folder), uid?.Id);
     }, ct);
 
@@ -250,17 +340,15 @@ public sealed class ImapDestination(MailEndpoint endpoint, IMailAuthenticator au
 
     public Task<IReadOnlyList<uint>> ListUidsAsync(string path, CancellationToken ct) => RunAsync<IReadOnlyList<uint>>($"Listing '{path}'", async client =>
     {
-        var folder = await FindAsync(client, path, ct);
+        var folder = await OpenForReadingAsync(client, path, ct);
         if (folder == null) return [];
-        if (!folder.IsOpen) await folder.OpenAsync(FolderAccess.ReadOnly, ct);
         return (await folder.SearchAsync(SearchQuery.All, ct)).Select(u => u.Id).ToList();
     }, ct);
 
     public Task<DestItemMeta?> FetchOneAsync(string path, uint uid, CancellationToken ct) => RunAsync<DestItemMeta?>($"Checking '{path}'", async client =>
     {
-        var folder = await FindAsync(client, path, ct);
+        var folder = await OpenForReadingAsync(client, path, ct);
         if (folder == null) return null;
-        if (!folder.IsOpen) await folder.OpenAsync(FolderAccess.ReadOnly, ct);
         var found = await folder.FetchAsync([new UniqueId(folder.UidValidity, uid)], IndexRequest, ct);
         return found.Count == 0 ? null : Meta(found[0]);
     }, ct);
@@ -271,9 +359,8 @@ public sealed class ImapDestination(MailEndpoint endpoint, IMailAuthenticator au
     /// </summary>
     public Task<Stream?> FetchMimeAsync(string path, uint uid, CancellationToken ct) => RunAsync<Stream?>($"Reading from '{path}'", async client =>
     {
-        var folder = await FindAsync(client, path, ct);
+        var folder = await OpenForReadingAsync(client, path, ct);
         if (folder == null) return null;
-        if (!folder.IsOpen) await folder.OpenAsync(FolderAccess.ReadOnly, ct);
         return await ImapSessions.DownloadToTempFileAsync(folder, new UniqueId(folder.UidValidity, uid), _tempDir, ct);
     }, ct);
 

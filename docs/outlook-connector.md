@@ -290,7 +290,11 @@ model and `PropertyAccessor` into `MapiMessageData` and `MapiMimeBuilder.Build` 
 * attachments saved by Outlook into the private work directory and streamed into the MIME; inline images keep
   their Content-ID; attached messages are expanded recursively (up to 8 levels) into `message/rfc822`.
 
-Every deviation is returned as a fidelity note, starting with one that says the message was rebuilt and why.
+Every deviation of a message is returned as a fidelity note on that message. That the message was rebuilt at all is
+not such a note when the cause is the environment (the converter cannot be used for any message of this Outlook
+session): the cause is then returned as `conversionDetail`, and the engine tells the engineer once for the source
+account (`fidelity-conversion`) instead of raising a warning on every message. Only a converter failure of one
+particular message is a note on that message.
 Known limits: not the original bytes; S/MIME signatures and encryption wrappers cannot be preserved; OLE objects
 and linked files are replaced by a visible "not migrated" marker and reported; Exchange addresses without an
 SMTP form keep the display name only; **attachment types that Outlook blocks (Level 1) are invisible to the

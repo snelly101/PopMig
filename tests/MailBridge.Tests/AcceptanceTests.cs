@@ -863,7 +863,7 @@ public class AcceptanceTests
         switch (write)
         {
             case LateWrite.Upload:
-                kind = OperationKind.Upload; lastRead = "FetchIndex";             // the folder's index, read under the folder lock just before the APPEND
+                kind = OperationKind.Upload; lastRead = "EnsureFolder";           // the state of the folder, asked for under the folder lock just before the APPEND
                 break;
             case LateWrite.MoveIntoNewFolder:
                 src.Move("Inbox", m, "A");                                        // the destination folder A does not exist yet
@@ -945,5 +945,120 @@ public class AcceptanceTests
         // Bounded work is asserted by counts and by the idle pass being far cheaper than the first. No absolute time
         // limit: synchronous=FULL makes every commit wait for the disk, and disks differ by an order of magnitude.
         Assert.True(sw.Elapsed < first / 5, $"idle pass {sw.Elapsed} vs initial {first}");
+    }
+
+    // ---- cost of looking at the destination before every write ---------------------------------------
+
+    [Fact]
+    public async Task Bulk_upload_looks_at_the_folder_before_every_write_but_reads_its_index_only_when_something_new_is_there()
+    {
+        var (rig, src, dst) = Abc();
+        await using var _ = rig;
+        dst.UserAdd("INBOX", Mime.Build("was already there"));
+        const int n = 300;
+        for (var i = 0; i < n; i++) src.Deliver("Inbox", Mime.Build($"bulk {i}"));
+        await rig.SyncAsync();
+
+        Assert.Equal(n, dst.AppendCalls);
+        Assert.Equal(n + 1, dst.Count("INBOX"));
+        Assert.True(dst.FolderLooks >= n, $"{dst.FolderLooks} looks for {n} writes");   // the look before every write is still made
+        Assert.Equal(1, dst.IndexFetches);                                                // the mail that was already there, read once
+        Assert.Equal(n, rig.Count("SELECT COUNT(*) FROM binding WHERE ownership=? AND state=?", Ownership.Created, BindingState.Active));
+    }
+
+    [Fact]
+    public async Task Mail_someone_else_puts_in_the_destination_between_two_uploads_is_read_before_the_next_write()
+    {
+        var (rig, src, dst) = Abc();
+        await using var _ = rig;
+        for (var i = 0; i < 5; i++) src.Deliver("Inbox", Mime.Build($"first {i}"));
+        await rig.SyncAsync();
+        Assert.Equal(0, dst.IndexFetches);                                                // an empty folder, then only MailBridge's own uploads
+
+        // Dual delivery: the same message reaches Microsoft 365 directly and, afterwards, the old account.
+        var twin = Mime.Build("arrives twice");
+        dst.UserAdd("INBOX", twin);
+        src.Deliver("Inbox", twin);
+        src.Deliver("Inbox", Mime.Build("after"));
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        Assert.Equal(6, dst.AppendCalls);                                                 // five, and "after": the twin was recognised
+        Assert.Equal(7, dst.Count("INBOX"));
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM binding WHERE ownership=?", Ownership.MatchedExisting));
+        Assert.InRange(dst.IndexFetches, 1, 2);                                           // read because the server was ahead of the index, not for every message
+    }
+
+    [Fact]
+    public async Task Upload_into_a_folder_whose_identifiers_were_reset_reads_the_folder_again()
+    {
+        var (rig, src, dst) = Abc();
+        await using var _ = rig;
+        for (var i = 0; i < 3; i++) src.Deliver("Inbox", Mime.Build($"before {i}"));
+        await rig.SyncAsync();
+        var fetches = dst.IndexFetches;
+
+        dst.ResetUidValidity("INBOX");
+        src.Deliver("Inbox", Mime.Build("after the reset"));
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        Assert.True(dst.IndexFetches > fetches);                                          // the index was void and was read afresh
+        Assert.Equal(4, dst.Count("INBOX"));
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM issue WHERE code='target-uidvalidity'"));
+    }
+
+    // ---- warnings about how messages were converted --------------------------------------------------
+
+    [Fact]
+    public async Task How_a_source_converts_every_message_is_one_warning_for_the_account_not_one_per_message()
+    {
+        var (rig, src, dst) = Abc();
+        await using var _ = rig;
+        src.ConversionNote = "Messages read through Outlook are rebuilt from their Outlook properties (the converter is not available).";
+        const int n = 60;
+        for (var i = 0; i < n; i++) src.Deliver("Inbox", Mime.Build($"rebuilt {i}"));
+        var damaged = src.Deliver("Inbox", Mime.Build("with a damaged attachment"));
+        damaged.FidelityNotes.Add("Attachment 'scan.pdf' could not be read (Outlook could not save it) and is NOT in the migrated copy.");
+        damaged.FidelityNotes.Add("The message has no Internet Message-ID; none was invented.");
+        await rig.SyncAsync();
+        Assert.Equal(n + 1, dst.Count("INBOX"));
+
+        // One warning about the account, however many messages it concerns.
+        var account = rig.Store.Issues().Where(i => i.Code == "fidelity-conversion").ToList();
+        var said = Assert.Single(account);
+        Assert.Equal("src:" + S, said.Scope);
+        Assert.Null(said.ItemId);
+        Assert.Equal(1, said.Occurrences);                                                // said once, not counted up with every message
+        Assert.Contains("rebuilt from their Outlook properties", said.Message);
+        Assert.False(string.IsNullOrWhiteSpace(said.Remediation));
+
+        // What concerns one message is one warning on that message, and says everything that was noticed.
+        var perMessage = rig.Store.Issues().Where(i => i.Code == "fidelity").ToList();
+        var note = Assert.Single(perMessage);
+        Assert.NotNull(note.ItemId);
+        Assert.Contains("scan.pdf", note.Message);
+        Assert.Contains("no Internet Message-ID", note.Message);
+        Assert.Equal(2, rig.Store.Issues().Count(i => i.Code.StartsWith("fidelity")));
+
+        // A different explanation later (Outlook was updated, say) replaces the warning instead of adding one.
+        src.ConversionNote = "Messages read through Outlook are rebuilt from their Outlook properties (another cause).";
+        src.Deliver("Inbox", Mime.Build("later"));
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        said = Assert.Single(rig.Store.Issues(), i => i.Code == "fidelity-conversion");
+        Assert.Contains("another cause", said.Message);
+    }
+
+    [Fact]
+    public async Task The_activity_list_says_where_the_time_of_an_upload_went()
+    {
+        var (rig, src, dst) = Abc();
+        await using var _ = rig;
+        src.Deliver("Inbox", Mime.Build("timed"));
+        await rig.SyncAsync();
+        Assert.Equal(1, dst.Count("INBOX"));
+        var detail = rig.Store.Db.Scalar<string>("SELECT detail FROM activity WHERE action='upload' AND outcome='done'");
+        Assert.Matches(@"reading the source \d+\.\d s, waiting for its turn \d+\.\d s, writing to Microsoft 365 \d+\.\d s", detail);
     }
 }

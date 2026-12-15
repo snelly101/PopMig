@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using MailBridge.Core;
 using MailBridge.Core.Mappings;
@@ -46,6 +47,8 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
     private readonly ConcurrentDictionary<string, int> _liveStreak = new();
     private readonly ConcurrentDictionary<string, int> _picks = new();
     private readonly ConcurrentDictionary<string, string> _lastAccount = new();
+    /// <summary>What has been said in this run about how each source account's messages are converted (account id to note).</summary>
+    private readonly ConcurrentDictionary<string, string> _conversionSaid = new();
     private readonly Random _jitter = new();
 
     private Store Store => ctx.Store;
@@ -500,12 +503,14 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
 
         // Phase 1 — read from the source. Nothing has been written anywhere yet, so any failure is safe to retry.
         FetchedMessage? fetched;
+        var readStarted = sw.ElapsedMilliseconds;
         try
         {
             fetched = await FetchFromSourceAsync(account, folder, item, ct);
             ctx.SourceBreaker(account.Id).Success();
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { throw new SourceSideException(ex); }
+        var readMs = sw.ElapsedMilliseconds - readStarted;
 
         if (fetched == null)
         {
@@ -554,8 +559,18 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
                 Store.RaiseIssue(IssueSeverity.Warning, "fidelity-malformed", "item", "A malformed message was uploaded byte-for-byte; its content could not be parsed for deep verification.", null, item.Id, op.Id);
             }
             mime.Position = 0;
-            foreach (var note in fetched.FidelityNotes)
-                Store.RaiseIssue(IssueSeverity.Warning, "fidelity", "item", note, "Compare this message at source and destination if the difference matters.", item.Id, op.Id);
+            // Everything noticed about this message is one warning on this message. (There is one open warning per
+            // message and cause, so notes raised one by one would replace each other.)
+            if (fetched.FidelityNotes.Count > 0)
+                Store.RaiseIssue(IssueSeverity.Warning, "fidelity", "item", string.Join(" ", fetched.FidelityNotes), "Compare this message at source and destination if the difference matters.", item.Id, op.Id);
+            // How every message of the account is converted is said once for the account, not on each message.
+            if (fetched.ConversionNote is { Length: > 0 } conversion && (!_conversionSaid.TryGetValue(account.Id, out var said) || said != conversion))
+            {
+                _conversionSaid[account.Id] = conversion;
+                Store.RaiseIssue(IssueSeverity.Warning, "fidelity-conversion", "src:" + account.Id, $"{account.Name}: {conversion}",
+                    "This is how mail is read through Outlook on this computer; nothing needs to be done for the copy to continue. Compare a few messages at source and destination. " +
+                    "Where the original bytes matter and the mail is still on its server, migrate that account from the server (IMAP or POP3) instead of through Outlook.");
+            }
 
             var internalDate = item.Received ?? item.HeaderDate ?? headerDate;
             if (internalDate == null)
@@ -567,8 +582,11 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
             // Phase 2 — destination. One writer per destination folder, so reconciliation windows cannot overlap, and
             // then one of the writes the tenant allows at a time. In that order: a place among the tenant's writes
             // is only ever held by work that is ready to write.
+            var waitStarted = sw.ElapsedMilliseconds;
             using var folderLock = await LockAsync(ct, $"dst:{mailbox.Id}|{path}");
             using var tenantSlot = await ctx.EnterTenantWriteAsync(mailbox, ct);
+            var writeStarted = sw.ElapsedMilliseconds;
+            var waitMs = writeStarted - waitStarted;
             ThrowIfWritesHalted();   // engaged while the message was being read or the lock was waited for; creating the folder is a write too
             var indexed = await index.SyncAsync(conn, mailbox.Id, path, target.Mapping.AutoCreateFolders, ct);
             if (indexed == null) { BlockForMissingFolder(op, mailbox, path); return; }
@@ -653,7 +671,10 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
                     Store.RaiseIssue(IssueSeverity.Warning, "fidelity-tnef", "item",
                         "A message was uploaded unchanged. It contains a winmail.dat attachment (TNEF): Outlook-specific formatting, and anything Outlook packed with it, is inside that attachment and may not be shown by other mail programs.",
                         "Nothing was lost in the upload. Open the message in Outlook if the formatting or the packed attachments are needed.", item.Id, op.Id);
-                Store.Activity(account.Name, folder.Path, "upload", "done", sw.ElapsedMilliseconds, size, item.Subject, $"→ {mailbox.MailboxAddress}/{path}");
+                // Where the time of this upload went, so that a slow copy can be traced to its cause from the activity list.
+                var writeMs = sw.ElapsedMilliseconds - writeStarted;
+                Store.Activity(account.Name, folder.Path, "upload", "done", sw.ElapsedMilliseconds, size, item.Subject,
+                    string.Create(CultureInfo.InvariantCulture, $"→ {mailbox.MailboxAddress}/{path} (reading the source {readMs / 1000.0:0.0} s, waiting for its turn {waitMs / 1000.0:0.0} s, writing to Microsoft 365 {writeMs / 1000.0:0.0} s)"));
             }
 
             if (result.Uid is { } newUid && result.UidValidity == indexed.UidValidity)

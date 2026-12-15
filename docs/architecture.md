@@ -193,6 +193,19 @@ not already claimed) before anything is sent again. The same path handles server
 lock per write. A move is never emulated with copy-and-delete: without `UID MOVE` the operation is
 blocked and reported.
 
+**What an upload costs on the wire.** The destination folder is looked at before every write, under its lock:
+one `STATUS` gives UIDVALIDITY and UIDNEXT. When UIDNEXT is the value the local index expects, nothing has
+arrived since the index was brought up to date, so the folder is not opened and its tail is not read; when the
+server is ahead (someone else put mail there, or it is the first look) the folder is opened and read from the
+first unindexed UID. A connection remembers the folders it has located instead of listing the path again for
+every command; an entry the server no longer knows is dropped and looked up afresh, and everything remembered
+is dropped after any failure and with the connection. In a bulk upload into one folder that is one `STATUS` and
+one `APPEND` per message (counted on the wire against the test server by
+`Bulk_upload_into_one_nested_folder_costs_one_status_and_one_append_per_message`; before 2026-12-15 it was
+fourteen commands per message for a folder three levels deep: nine `LIST`, `UNSELECT`, `STATUS`, `EXAMINE`,
+`UID FETCH`, `APPEND`). The activity list records, for every upload, the time spent reading the source, waiting
+for the folder and writing.
+
 Ownership after an inspection is claimed only on proof:
 
 | Situation | Candidate found by inspection | Result |

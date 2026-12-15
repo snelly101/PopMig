@@ -15,6 +15,7 @@ public static class Migrations
         (4, "evidence for deletion proposals", V4),
         (5, "cause recorded on operations blocked by earlier versions", V5),
         (6, "deletions proposed under earlier rules withdrawn", V6),
+        (7, "one warning per source, not per message, for mail rebuilt from Outlook properties", V7),
     ];
 
     public static int Apply(Database db)
@@ -327,5 +328,15 @@ public static class Migrations
         UPDATE operation SET state = 7, updated = CAST(strftime('%s','now') AS INTEGER) * 1000,
                reason = 'withdrawn: the evidence is assessed again under the current rules'
          WHERE kind = 2 AND state IN (0, 4, 5);
+        """;
+
+    private const string V7 = """
+        -- Until version 6 every message read through Outlook raised its own warning saying that it had been rebuilt
+        -- from Outlook properties: one row for each of, typically, tens of thousands of messages, all saying the same
+        -- thing about the computer rather than about the message, and burying the warnings that needed attention.
+        -- That is now said once for the source account. The per-message rows are closed; a warning that names
+        -- something about one message (an attachment that could not be read, for example) is left open.
+        UPDATE issue SET resolved = 1
+         WHERE resolved = 0 AND code = 'fidelity' AND message LIKE 'Rebuilt from Outlook item properties%';
         """;
 }

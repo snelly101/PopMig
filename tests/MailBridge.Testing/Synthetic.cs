@@ -96,6 +96,8 @@ public sealed class SynItem
     public string? StrongId { get; init; }
     /// <summary>Models a headers-only item whose body the mail client has not downloaded yet.</summary>
     public bool BodyPending { get; set; }
+    /// <summary>What the connector noticed about this message while converting it (an attachment it could not read…).</summary>
+    public List<string> FidelityNotes { get; } = [];
 }
 
 public sealed class SynFolder
@@ -147,6 +149,11 @@ public sealed class SyntheticStore
     public Hold? FetchHold { get; set; }
     /// <summary>Called (outside the store's lock) each time metadata for a page of items has been read: folder path and page size.</summary>
     public Action<string, int>? MetadataPageRead { get; set; }
+    /// <summary>
+    /// When set, every message is handed over as a conversion (not original bytes) with this account-wide
+    /// explanation of how it was produced: a source read through Outlook whose own converter cannot be used.
+    /// </summary>
+    public string? ConversionNote { get; set; }
     /// <summary>Calls to list the folders of the account.</summary>
     public int Discoveries { get; internal set; }
     /// <summary>Folder paths in the order their items were listed.</summary>
@@ -342,7 +349,14 @@ public sealed class SyntheticSource(SyntheticStore store, SourceKind kind = Sour
             store.CountFetch();
             var item = Find(folderId).Items.FirstOrDefault(i => i.Id == itemId);
             if (item is { BodyPending: true }) throw new ItemNotReadyException("The message has only been downloaded as headers so far.");
-            return item == null ? null : new FetchedMessage { Mime = new MemoryStream(item.Data, writable: false) };
+            if (item == null) return null;
+            return new FetchedMessage
+            {
+                Mime = new MemoryStream(item.Data, writable: false),
+                FidelityNotes = [.. item.FidelityNotes],
+                ConversionNote = store.ConversionNote,
+                OriginalBytes = store.ConversionNote == null && item.FidelityNotes.Count == 0,
+            };
         }
     }
 
@@ -387,10 +401,16 @@ public sealed class SyntheticMailbox
     public bool AuthFailure { get; set; }
     public Fault NextAppend { get; set; }
     public Fault NextMove { get; set; }
-    private int _appendCalls, _moveCalls;
+    private int _appendCalls, _moveCalls, _indexFetches, _folderLooks;
     /// <summary>Counted exactly, however many writes run at once.</summary>
     public int AppendCalls => Volatile.Read(ref _appendCalls);
     public int MoveCalls => Volatile.Read(ref _moveCalls);
+    /// <summary>Times a folder was opened and its messages read into the index (the expensive look).</summary>
+    public int IndexFetches => Volatile.Read(ref _indexFetches);
+    /// <summary>Times the state of a folder was asked for (the cheap look made before every write).</summary>
+    public int FolderLooks => Volatile.Read(ref _folderLooks);
+    internal void CountIndexFetch() => Interlocked.Increment(ref _indexFetches);
+    internal void CountFolderLook() => Interlocked.Increment(ref _folderLooks);
     public int FlagCalls { get; internal set; }
     public int FoldersCreated { get; internal set; }
     /// <summary>Writes in flight against this mailbox. Mailboxes of one tenant share a meter (see <see cref="TenantWrites"/>).</summary>
@@ -403,7 +423,7 @@ public sealed class SyntheticMailbox
     public Hold? WriteHold { get; set; }
     /// <summary>
     /// Called, outside the mailbox's lock, whenever something is about to be read from the mailbox, with the name
-    /// of the read (GetFolder, FetchIndex, ListUids, FetchMime, FetchOne). A test uses it to change the world
+    /// of the read (GetFolder, EnsureFolder, FetchIndex, ListUids, FetchMime, FetchOne). A test uses it to change the world
     /// between a read and the write that would follow it.
     /// </summary>
     public Action<string>? BeforeRead { get; set; }
@@ -519,6 +539,7 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
     public Task<DestFolderState?> GetFolderAsync(string path, CancellationToken ct)
     {
         Guard();
+        box.CountFolderLook();
         box.BeforeRead?.Invoke("GetFolder");
         lock (box.Gate) return Task.FromResult(box.Folders.TryGetValue(path, out var f) ? State(f, false) : null);
     }
@@ -526,6 +547,8 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
     public Task<DestFolderState> EnsureFolderAsync(string path, CancellationToken ct)
     {
         Guard();
+        box.CountFolderLook();
+        box.BeforeRead?.Invoke("EnsureFolder");
         lock (box.Gate)
         {
             var existed = box.Folders.ContainsKey(path);
@@ -624,6 +647,7 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
     public Task<IReadOnlyList<DestItemMeta>> FetchIndexAsync(string path, uint minUid, CancellationToken ct)
     {
         Guard();
+        box.CountIndexFetch();
         box.BeforeRead?.Invoke("FetchIndex");
         lock (box.Gate) return Task.FromResult<IReadOnlyList<DestItemMeta>>(box.Folders[path].Messages.Where(m => m.Uid >= minUid).Select(Meta).ToList());
     }

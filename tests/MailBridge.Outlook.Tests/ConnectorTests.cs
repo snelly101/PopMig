@@ -269,6 +269,36 @@ public sealed class ConnectorTests : IDisposable
     }
 
     [Fact]
+    public async Task A_converter_that_cannot_be_used_for_any_message_is_said_about_the_account_not_noted_on_each_message()
+    {
+        const string cause = "Outlook's message object cannot be used from another process (IMessage unavailable, 0x80004002)";
+        _fake.Items["IN"] =
+        [
+            new FakeItem { Id = "AA", Native = false, ConversionDetail = cause, Notes = [] },
+            new FakeItem { Id = "BB", Native = false, ConversionDetail = cause, Notes = ["Attachment 'scan.pdf' could not be read (Outlook could not save it) and is NOT in the migrated copy."] },
+            new FakeItem { Id = "CC", Native = true },
+        ];
+        var (connector, _) = Create();
+
+        using var a = (await connector.FetchMimeAsync("IN", "AA", CancellationToken.None))!;
+        using var b = (await connector.FetchMimeAsync("IN", "BB", CancellationToken.None))!;
+        using var c = (await connector.FetchMimeAsync("IN", "CC", CancellationToken.None))!;
+
+        Assert.Empty(a.FidelityNotes);                                   // nothing is wrong with this message in particular
+        Assert.Equal(OutlookSourceConnector.RebuiltNote(cause), a.ConversionNote);
+        Assert.Contains(cause, a.ConversionNote);
+        Assert.Contains("reconstructions, not the original message bytes", a.ConversionNote);
+        Assert.False(a.OriginalBytes);
+
+        Assert.Single(b.FidelityNotes);                                  // what concerns the message stays with the message
+        Assert.Contains("scan.pdf", b.FidelityNotes[0]);
+        Assert.Equal(a.ConversionNote, b.ConversionNote);                // the same words every time, so that it is said once
+
+        Assert.Null(c.ConversionNote);                                   // Outlook's own converter was used
+        Assert.Empty(c.FidelityNotes);
+    }
+
+    [Fact]
     public async Task An_item_that_is_no_longer_there_fetches_as_null_and_leaves_no_file()
     {
         _fake.Items["IN"] = [];

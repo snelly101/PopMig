@@ -45,7 +45,14 @@ public sealed class TargetIndex(EngineContext ctx)
             }
         }
 
-        var fresh = await conn.FetchIndexAsync(path, (uint)(through + 1), ct);
+        // The folder is looked at before every write, and a bulk upload writes into the same folder thousands of
+        // times in a row. When the next identifier the server will give out is the one the index expects, nothing
+        // has arrived since the index was brought up to date and there is nothing to read: the look costs the one
+        // STATUS made above. Only when the server is ahead of the index (someone else put mail there, or this is
+        // the first look) is the folder opened and its tail read.
+        IReadOnlyList<DestItemMeta> fresh = state.UidNext > 0 && state.UidNext - 1 <= through
+            ? []
+            : await conn.FetchIndexAsync(path, (uint)(through + 1), ct);
         var max = through;
         if (fresh.Count > 0)
         {

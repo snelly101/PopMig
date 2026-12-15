@@ -17,23 +17,27 @@ namespace MailBridge.IntegrationTests;
 /// </summary>
 public sealed class RealRig : IAsyncDisposable
 {
-    private sealed class Factory(DovecotFixture dovecot, string tmp) : ISourceConnectorFactory, IDestinationFactory
+    private sealed class Factory(DovecotFixture dovecot, string tmp, int? destinationPort) : ISourceConnectorFactory, IDestinationFactory
     {
         public ISourceConnector Create(SourceAccount a) => a.Kind == SourceKind.Pop3
             ? new Pop3SourceConnector(int.TryParse(a.Setting("port"), out var port) ? dovecot.Pop3 with { Port = port } : dovecot.Pop3, dovecot.Auth(a.Address), tmp)
             : new ImapSourceConnector(dovecot.Imap, dovecot.Auth(a.Address), tmp);
-        public IDestinationMailbox Create(TargetMailbox m) => new ImapDestination(dovecot.Imap, dovecot.Auth(m.MailboxAddress), m.MailboxAddress);
+        public IDestinationMailbox Create(TargetMailbox m) =>
+            new ImapDestination(destinationPort is { } port ? dovecot.Imap with { Port = port } : dovecot.Imap, dovecot.Auth(m.MailboxAddress), m.MailboxAddress);
     }
 
     private readonly DovecotFixture _dovecot;
+    private readonly int? _destinationPort;
     public string Dir { get; } = Path.Combine(Path.GetTempPath(), "mailbridge-e2e", Guid.NewGuid().ToString("N"));
     public ManualTime Time { get; } = new();
     public Store Store { get; private set; }
     public MigrationEngine Engine { get; private set; }
 
-    public RealRig(DovecotFixture dovecot)
+    /// <param name="destinationPort">Port the destination connects to instead of the server's own: a relay that watches the traffic.</param>
+    public RealRig(DovecotFixture dovecot, int? destinationPort = null)
     {
         _dovecot = dovecot;
+        _destinationPort = destinationPort;
         Directory.CreateDirectory(Dir);
         (Store, Engine) = Open();
     }
@@ -41,7 +45,7 @@ public sealed class RealRig : IAsyncDisposable
     private (Store, MigrationEngine) Open()
     {
         var store = new Store(Path.Combine(Dir, "state.db"), Time);
-        var factory = new Factory(_dovecot, Path.Combine(Dir, "tmp"));
+        var factory = new Factory(_dovecot, Path.Combine(Dir, "tmp"), _destinationPort);
         var engine = new MigrationEngine(store, factory, factory, Path.Combine(Dir, "tmp"), Time);
         engine.Recover();
         return (store, engine);
@@ -461,5 +465,146 @@ public class EndToEndTests(DovecotFixture dovecot)
         var report = await rig.Engine.VerifyAsync(VerifyLevel.Deep, default);
         Assert.True(report.Clean);
         Assert.Equal(1, report.Folders.Sum(f => f.DeepChecked));
+    }
+
+    // ---- cost of a bulk upload, counted on the wire --------------------------------------------------
+
+    /// <summary>Commands the destination connection sent for the messages uploaded between two points in time.</summary>
+    private static Dictionary<string, int> Histogram(IEnumerable<string> commands) =>
+        commands.GroupBy(c => c).ToDictionary(g => g.Key, g => g.Count());
+
+    [DovecotFact]
+    public async Task Bulk_upload_into_one_nested_folder_costs_one_status_and_one_append_per_message()
+    {
+        Require();
+        await using var proxy = new ImapSpyProxy(dovecot);
+        await using var rig = new RealRig(dovecot, proxy.Port);
+        var src = rig.AddSource("bulk-src");
+        var dst = rig.AddMailbox("bulk-dst");
+        rig.AddSet("set");
+        const int warmUp = 3, counted = 40;
+        using (var mua = await dovecot.UserClientAsync(src))
+            for (var i = 0; i < warmUp; i++) await DeliverAsync(mua, "INBOX", Mime.Build($"warm {i}", messageId: $"<warm-{i}@bulk.example>"));
+        rig.Map("set", src, "INBOX", dst, "Archive/Old POP account/Inbox");
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        Assert.Equal(warmUp, (await SubjectsAsync(dst, "Archive/Old POP account/Inbox")).Count);
+
+        using (var mua = await dovecot.UserClientAsync(src))
+            for (var i = 0; i < counted; i++) await DeliverAsync(mua, "INBOX", Mime.Build($"bulk {i}", messageId: $"<bulk-{i}@bulk.example>"));
+        while (proxy.Commands.TryDequeue(out _)) { }
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        var seen = Histogram(proxy.Commands);
+        var summary = string.Join(", ", seen.OrderBy(p => p.Key).Select(p => $"{p.Key}×{p.Value}"));
+        Assert.Equal(warmUp + counted, (await SubjectsAsync(dst, "Archive/Old POP account/Inbox")).Count);
+        Assert.Equal(counted, seen.GetValueOrDefault("APPEND"));
+        // One look at the folder before every write, and that look is a STATUS. A handful more are allowed for
+        // the passes that find nothing to do; what must not happen is a number that grows with the messages.
+        Assert.InRange(seen.GetValueOrDefault("STATUS"), counted, counted + 10);
+        // The folder is neither located again (three LISTs for a path this deep) nor opened and read for each message.
+        Assert.True(seen.GetValueOrDefault("LIST") + seen.GetValueOrDefault("LSUB") + seen.GetValueOrDefault("XLIST") <= 12, summary);
+        Assert.True(seen.GetValueOrDefault("EXAMINE") + seen.GetValueOrDefault("SELECT") <= 4, summary);
+        Assert.True(seen.GetValueOrDefault("UID FETCH") + seen.GetValueOrDefault("FETCH") <= 4, summary);
+        Assert.Equal(0, rig.Count("SELECT COUNT(*) FROM operation WHERE state NOT IN (3,7)"));   // everything verified (or cancelled), nothing left over
+        Assert.Equal(warmUp + counted, rig.Count("SELECT COUNT(*) FROM binding WHERE ownership=0 AND state=0"));
+    }
+
+    [DovecotFact]
+    public async Task Mail_that_someone_else_puts_in_the_destination_during_a_bulk_upload_is_still_seen_before_the_next_write()
+    {
+        Require();
+        await using var rig = new RealRig(dovecot);
+        var src = rig.AddSource("mid-src");
+        var dst = rig.AddMailbox("mid-dst");
+        rig.AddSet("set");
+        var twin = Mime.Build("arrives twice", messageId: "<twin@mid.example>");
+        using (var mua = await dovecot.UserClientAsync(src))
+            for (var i = 0; i < 5; i++) await DeliverAsync(mua, "INBOX", Mime.Build($"first {i}", messageId: $"<first-{i}@mid.example>"));
+        rig.Map("set", src, "INBOX", dst, "Migrated");
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+        Assert.Equal(5, (await SubjectsAsync(dst, "Migrated")).Count);
+
+        // The same message reaches Microsoft 365 directly (dual delivery during coexistence) and, a moment later,
+        // the old account. The index of the destination folder was up to date before it arrived.
+        using (var owner = await dovecot.UserClientAsync(dst)) await DeliverAsync(owner, "Migrated", twin);
+        using (var mua = await dovecot.UserClientAsync(src))
+        {
+            await DeliverAsync(mua, "INBOX", twin);
+            await DeliverAsync(mua, "INBOX", Mime.Build("after", messageId: "<after@mid.example>"));
+        }
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        var subjects = await SubjectsAsync(dst, "Migrated");
+        Assert.Single(subjects, s => s == "arrives twice");                                       // recognised, not uploaded a second time
+        Assert.Contains("after", subjects);
+        Assert.Equal(7, subjects.Count);
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM binding WHERE ownership=?", Ownership.MatchedExisting));
+    }
+
+    [DovecotFact]
+    public async Task Destination_folder_removed_or_recreated_behind_a_connection_that_located_it_is_noticed()
+    {
+        Require();
+        var user = DovecotFixture.NewUser("gone");
+        await using var dest = new ImapDestination(dovecot.Imap, dovecot.Auth(user), user);
+        await dest.ConnectAsync(default);
+        var received = new DateTimeOffset(2024, 11, 5, 14, 30, 12, TimeSpan.Zero);
+
+        var first = await dest.EnsureFolderAsync("Projects/Alpha", default);
+        Assert.True(first.CreatedNow);
+        Assert.NotNull((await dest.AppendAsync("Projects/Alpha", new MemoryStream(Mime.Build("one")), MailFlags.None, received, default)).Uid);
+        Assert.Equal(2u, (await dest.GetFolderAsync("Projects/Alpha", default))!.UidNext);
+
+        // The owner removes the folder in their own mail program.
+        using (var owner = await dovecot.UserClientAsync(user)) await (await owner.GetFolderAsync("Projects/Alpha")).DeleteAsync();
+
+        Assert.Null(await dest.GetFolderAsync("Projects/Alpha", default));                       // not "still there" from memory
+        Assert.Null(await dest.FetchOneAsync("Projects/Alpha", 1, default));
+        Assert.Null(await dest.FetchMimeAsync("Projects/Alpha", 1, default));
+        Assert.Empty(await dest.ListUidsAsync("Projects/Alpha", default));
+        var missing = await Assert.ThrowsAnyAsync<Exception>(() => dest.AppendAsync("Projects/Alpha", new MemoryStream(Mime.Build("two")), MailFlags.None, received, default));
+        Assert.Contains("does not exist", missing.Message);
+        await Assert.ThrowsAnyAsync<Exception>(() => dest.FetchIndexAsync("Projects/Alpha", 1, default));
+
+        var again = await dest.EnsureFolderAsync("Projects/Alpha", default);                      // created afresh, and said so
+        Assert.True(again.CreatedNow);
+        var appended = await dest.AppendAsync("Projects/Alpha", new MemoryStream(Mime.Build("three")), MailFlags.None, received, default);
+        Assert.NotNull(appended.Uid);
+        Assert.Equal(again.UidValidity, appended.UidValidity);
+
+        // Removed while this connection has it remembered and the next thing asked for is an upload.
+        using (var owner = await dovecot.UserClientAsync(user)) await (await owner.GetFolderAsync("Projects/Alpha")).DeleteAsync();
+        missing = await Assert.ThrowsAnyAsync<Exception>(() => dest.AppendAsync("Projects/Alpha", new MemoryStream(Mime.Build("four")), MailFlags.None, received, default));
+        Assert.Contains("does not exist", missing.Message);
+
+        // Removed while this connection has it remembered, and open, and the next thing asked for is a read.
+        await dest.EnsureFolderAsync("Projects/Alpha", default);
+        var kept = await dest.AppendAsync("Projects/Alpha", new MemoryStream(Mime.Build("five")), MailFlags.None, received, default);
+        Assert.NotNull(await dest.FetchOneAsync("Projects/Alpha", kept.Uid!.Value, default));    // found, and the folder is now open on this connection
+        Assert.Single(await dest.ListUidsAsync("Projects/Alpha", default));
+        await using (var read = await dest.FetchMimeAsync("Projects/Alpha", kept.Uid!.Value, default)) Assert.NotNull(read);
+        await dest.EnsureFolderAsync("Projects/Beta", default);
+        await dest.FetchIndexAsync("Projects/Beta", 1, default);                                  // another folder is selected meanwhile
+        using (var owner = await dovecot.UserClientAsync(user)) await (await owner.GetFolderAsync("Projects/Alpha")).DeleteAsync();
+        Assert.Null(await dest.FetchOneAsync("Projects/Alpha", kept.Uid!.Value, default));
+        Assert.Empty(await dest.ListUidsAsync("Projects/Alpha", default));
+        Assert.Null(await dest.FetchMimeAsync("Projects/Alpha", kept.Uid!.Value, default));
+
+        // Removed and created again by the owner: the folder of that name is a different folder now.
+        var before = await dest.EnsureFolderAsync("Projects/Alpha", default);
+        using (var owner = await dovecot.UserClientAsync(user))
+        {
+            await (await owner.GetFolderAsync("Projects/Alpha")).DeleteAsync();
+            await (await owner.GetFolderAsync("Projects")).CreateAsync("Alpha", true);
+        }
+        var after = await dest.GetFolderAsync("Projects/Alpha", default);
+        Assert.NotNull(after);
+        Assert.Equal(1u, after!.UidNext);
+        using (var owner = await dovecot.UserClientAsync(user)) Assert.Empty(await SearchAllAsync(owner, "Projects/Alpha"));   // nothing was written into it meanwhile
+        _ = before;
     }
 }
