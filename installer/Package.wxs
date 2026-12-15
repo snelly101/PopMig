@@ -90,6 +90,7 @@
     <!-- ============================== Features ============================== -->
     <Feature Id="Main" Title="SnelsonServer MailBridge" Level="1" AllowAbsent="no" AllowAdvertise="no">
       <ComponentGroupRef Id="ApplicationFiles" />
+      <ComponentGroupRef Id="StartMenu" />
       <ComponentGroupRef Id="MachineIntegration" />
       <ComponentGroupRef Id="HealthData" />
     </Feature>
@@ -108,24 +109,34 @@
       </Files>
 
       <Component Id="MailBridgeUiExecutable">
-        <File Id="MailBridgeUiExe" Source="!(bindpath.Publish)\MailBridge.UI.exe" KeyPath="yes">
+        <File Id="MailBridgeUiExe" Source="!(bindpath.Publish)\MailBridge.UI.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- ============================== Start menu ============================== -->
+    <!--
+      One shortcut for every user of the computer (a per-machine package puts ProgramMenuFolder under the
+      all-users Start menu). Windows Installer's validation (ICE43, ICE57) does not accept a shortcut that
+      is not advertised inside the component of the file it starts: it wants a component of its own whose
+      key path is a registry value under HKCU. The value says nothing about the user and holds no data.
+    -->
+    <ComponentGroup Id="StartMenu" Directory="ProgramMenuFolder">
+      <Component Id="StartMenuShortcutComponent">
 <?if $(var.HasAppIcon) = "true" ?>
-          <Shortcut Id="StartMenuShortcut"
-                    Directory="ProgramMenuFolder"
-                    Name="SnelsonServer MailBridge"
-                    Description="Microsoft 365 Email Migration"
-                    WorkingDirectory="INSTALLFOLDER"
-                    Icon="AppIcon.ico"
-                    Advertise="no" />
+        <Shortcut Id="StartMenuShortcut"
+                  Name="SnelsonServer MailBridge"
+                  Description="Microsoft 365 Email Migration"
+                  Target="[INSTALLFOLDER]MailBridge.UI.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico" />
 <?else?>
-          <Shortcut Id="StartMenuShortcut"
-                    Directory="ProgramMenuFolder"
-                    Name="SnelsonServer MailBridge"
-                    Description="Microsoft 365 Email Migration"
-                    WorkingDirectory="INSTALLFOLDER"
-                    Advertise="no" />
+        <Shortcut Id="StartMenuShortcut"
+                  Name="SnelsonServer MailBridge"
+                  Description="Microsoft 365 Email Migration"
+                  Target="[INSTALLFOLDER]MailBridge.UI.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
 <?endif?>
-        </File>
+        <RegistryValue Root="HKCU" Key="Software\SnelsonServer\MailBridge" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
@@ -142,7 +153,7 @@
                        Key="Software\Microsoft\Windows\CurrentVersion\Run"
                        Name="SnelsonServer MailBridge"
                        Type="string"
-                       Value="&quot;[#MailBridgeUiExe]&quot; --startup"
+                       Value="&quot;[INSTALLFOLDER]MailBridge.UI.exe&quot; --startup"
                        KeyPath="yes" />
       </Component>
 
