@@ -16,6 +16,12 @@ steps pass, the run offers the application as an artifact:
 The build is unsigned (Windows may warn) and artifacts are kept for 30 days. Running from the folder gives no
 start at sign-in and no health snapshot for an RMM: those come with the MSI.
 
+The same run also offers the installer, `MailBridge-msi-build<number>`, once the repository owner has accepted
+the WiX licence terms by creating the repository variable `MAILBRIDGE_WIX_ACCEPT_EULA` with the value `wix7`
+(Settings → Secrets and variables → Actions → Variables; see [../installer/README.md](../installer/README.md),
+"WiX licence and maintenance fee"). The MSI is offered only after the run has installed it, upgraded to it and
+removed it on the build machine without a problem.
+
 ## Build (Windows build PC)
 
 Prerequisites: Windows 10/11 x64, Git, the .NET 10 SDK (10.0.4xx).
