@@ -747,7 +747,8 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
     /// <returns>True when the message was found and a destination copy is now recorded for the source occurrence.</returns>
     private async Task<bool> ReconcileUploadAsync(OperationRow op, ItemRow item, ReplicationSet set, TargetMailbox mailbox, IDestinationMailbox conn, WriteJournal j, bool appendAcknowledged, CancellationToken ct)
     {
-        var indexed = await index.SyncAsync(conn, mailbox.Id, j.Path, create: false, ct);
+        // What the write did is read from the folder itself, not concluded from the server's counters.
+        var indexed = await index.SyncAsync(conn, mailbox.Id, j.Path, create: false, ct, inspect: true);
         if (indexed == null) { Retry("destination folder does not exist; nothing was written"); return false; }
         var mappingId = Store.Folder(item.FolderId) is { } f ? ctx.Mapping.Resolve(set.Id, EngineContext.ToRef(f))?.Mapping.Id : null;
 
@@ -976,7 +977,8 @@ public sealed class Executor(EngineContext ctx, TargetIndex index)
         if (binding == null || j.FromPath == null) { Store.SetOpState(op.Id, OperationState.Blocked, "binding disappeared during a move; needs review"); return; }
         var old = await conn.FetchOneAsync(j.FromPath, j.FromUid, ct);
         var oldStillThere = old != null && old.HeaderFingerprint == j.HeaderFp;
-        var to = await index.SyncAsync(conn, mailbox.Id, j.Path, create: false, ct);
+        // Where the message arrived is read from the folder itself, not concluded from the server's counters.
+        var to = await index.SyncAsync(conn, mailbox.Id, j.Path, create: false, ct, inspect: true);
         var from = await index.SyncAsync(conn, mailbox.Id, j.FromPath, create: false, ct);
         var candidates = to == null || to.UidValidity != j.UidValidity ? [] : index.UnclaimedDetails(mailbox.Id, j.Path, to.RowId, to.UidValidity, j.HeaderFp, j.UidNext);
         var matches = candidates.Select(c => c.Uid).ToList();

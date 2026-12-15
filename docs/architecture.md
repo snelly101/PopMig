@@ -197,7 +197,9 @@ blocked and reported.
 one `STATUS` gives UIDVALIDITY and UIDNEXT. When UIDNEXT is the value the local index expects, nothing has
 arrived since the index was brought up to date, so the folder is not opened and its tail is not read; when the
 server is ahead (someone else put mail there, or it is the first look) the folder is opened and read from the
-first unindexed UID. A connection remembers the folders it has located instead of listing the path again for
+first unindexed UID. That shortcut is for the look before a write only: working out what a write of unknown
+outcome did (a lost answer, a crash, a move) always opens the folder and reads its end, so a counter that has
+not caught up can never make a stored message look unsent. A connection remembers the folders it has located instead of listing the path again for
 every command; an entry the server no longer knows is dropped and looked up afresh, and everything remembered
 is dropped after any failure and with the connection. In a bulk upload into one folder that is one `STATUS` and
 one `APPEND` per message (counted on the wire against the test server by

@@ -17,7 +17,7 @@ fourteen IMAP commands where two do, and every Outlook message raised its own wa
 
 | Project | Linux (Ubuntu 24.04, .NET SDK 10.0.404, Dovecot 2.3.21) | Windows (GitHub-hosted Windows Server 2025, 10.0.26100) | What it exercises |
 |---|---|---|---|
-| `tests/MailBridge.Tests` | 186 passed | 180 passed | Engine: acceptance, edge cases, fault injection, concurrency, schema upgrade (synthetic accounts) |
+| `tests/MailBridge.Tests` | 188 passed | 180 passed | Engine: acceptance, edge cases, fault injection, concurrency, schema upgrade (synthetic accounts) |
 | `tests/MailBridge.IntegrationTests` | 62 passed | 22 passed, 37 skipped (need the Linux test server) | Real IMAP/POP3 connectors and destination against Dovecot |
 | `tests/MailBridge.Host.Tests` | 144 passed | 144 passed | Agent, control channel, command line, sign-in rules, DPAPI and pipe security (Windows only), licences |
 | `tests/MailBridge.App.Tests` | 83 passed | 83 passed | View models against a real in-process agent; static XAML checks |
@@ -27,7 +27,7 @@ fourteen IMAP commands where two do, and every Outlook message raised its own wa
 | `tests/MailBridge.Outlook.Tests` | 119 passed | 118 passed | Outlook connector against a fake helper; on Windows also the real x64 and x86 helper executables without Outlook |
 | `deploy/tests/Test-DeployLogic.ps1` | 32 passed, 3 skipped (PowerShell 7.6) | 35 passed (Windows PowerShell 5.1) | Deployment kit decisions, exit codes, health script, link-safe data removal |
 
-Linux total: 734 passed, 2 skipped (2026-12-15). The Windows figures for `App.Tests` and `App.UiTests` are: 83 passed, and the
+Linux total: 736 passed, 2 skipped (2026-12-15). The Windows figures for `App.Tests` and `App.UiTests` are: 83 passed, and the
 rendering test passed with 76 states (first-launch guide, every page in both themes, the new screens, each at
 1366×768 and at 1024×640) with no binding error and nothing cut off. All Windows figures are from the run on commit
 `be0b7e9` (2026-12-10), in which every step passed.

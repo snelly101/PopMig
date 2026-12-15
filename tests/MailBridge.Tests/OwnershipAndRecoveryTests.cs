@@ -50,6 +50,53 @@ public class OwnershipAndRecoveryTests
     }
 
     [Fact]
+    public async Task Upload_whose_answer_was_lost_is_found_by_reading_the_folder_even_when_the_servers_counters_have_not_caught_up()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        src.Deliver("Inbox", Mime.Build("first"));
+        await rig.SyncAsync();
+        Assert.Equal(1, dst.AppendCalls);
+
+        // The look before a write trusts the server's counters when they say that nothing is new. Working out
+        // what a write did must not: a counter that trails the folder would make a stored upload look unsent.
+        src.Deliver("Inbox", Mime.Build("answer lost, counters behind"));
+        dst.NextAppend = Fault.FailAfter;                        // stored by the server; the acknowledgement never arrives
+        dst.StatusLagsBy = 1;                                    // and the folder's counters do not show it yet
+        await rig.SyncAsync();
+        rig.Time.AdvanceSeconds(10);
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        Assert.Equal(2, dst.AppendCalls);                        // never sent a second time
+        Assert.Equal(2, dst.Count("INBOX"));
+        Assert.Equal(2, rig.Bindings(Ownership.Created));
+        Assert.Equal(1, rig.Count("SELECT COUNT(*) FROM binding WHERE verification=?", VerificationLevel.Reconciled));
+        Assert.Equal(0, rig.Ops(OperationKind.Upload, OperationState.Uncertain));
+        Assert.Equal(0, rig.OpenConflicts(ConflictKind.UncertainWrite));
+    }
+
+    [Fact]
+    public async Task Move_is_confirmed_by_reading_the_folder_even_when_the_servers_counters_have_not_caught_up()
+    {
+        var (rig, src, dst) = Rigs.Abc();
+        await using var _ = rig;
+        var m = src.Deliver("Inbox", Mime.Build("to be filed"));
+        await rig.SyncAsync();
+
+        dst.StatusLagsBy = 1;
+        src.Move("Inbox", m, "A");
+        await rig.SyncAsync();
+        await rig.SettleAsync();
+
+        Assert.Equal(1, dst.MoveCalls);
+        Assert.Equal(["to be filed"], dst.Subjects("A"));
+        Assert.Equal(1, dst.Total);
+        Assert.Equal(1, rig.Ops(OperationKind.Move, OperationState.Verified));
+        Assert.Equal(0, rig.OpenConflicts(ConflictKind.UncertainWrite));                  // not frozen for review because a counter was late
+    }
+
+    [Fact]
     public async Task Upload_whose_answer_was_lost_is_claimed_when_size_date_and_content_match_and_is_then_followed()
     {
         var (rig, src, dst) = Rigs.Abc();

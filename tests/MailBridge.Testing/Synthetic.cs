@@ -427,6 +427,12 @@ public sealed class SyntheticMailbox
     /// between a read and the write that would follow it.
     /// </summary>
     public Action<string>? BeforeRead { get; set; }
+    /// <summary>
+    /// Models a server whose folder counters (the answer to STATUS) have not caught up with the folder: the next
+    /// identifier and the message count it reports trail the truth by this many messages. What is read from the
+    /// folder itself is always the truth.
+    /// </summary>
+    public int StatusLagsBy { get; set; }
     /// <summary>The recoverable Deleted Items folder as the server identifies it; null models a server that does not say which folder it is.</summary>
     public string? DeletedItemsPath { get; set; } = "Deleted Items";
     public TaskCompletionSource Hang { get; private set; } = new();
@@ -534,7 +540,9 @@ public sealed class SyntheticDestination(SyntheticMailbox box) : IDestinationMai
         lock (box.Gate) return Task.FromResult<IReadOnlyList<DestFolderInfo>>(box.Folders.Keys.Select(p => new DestFolderInfo(p, SpecialFolder.None, true)).ToList());
     }
 
-    private static DestFolderState State(SynMailboxFolder f, bool created) => new(f.Path, f.UidValidity, f.UidNext, f.Messages.Count, created);
+    // The counters a STATUS would report. With StatusLagsBy they trail what is really in the folder.
+    private DestFolderState State(SynMailboxFolder f, bool created) =>
+        new(f.Path, f.UidValidity, (uint)Math.Max(1, (long)f.UidNext - box.StatusLagsBy), Math.Max(0, f.Messages.Count - box.StatusLagsBy), created);
 
     public Task<DestFolderState?> GetFolderAsync(string path, CancellationToken ct)
     {

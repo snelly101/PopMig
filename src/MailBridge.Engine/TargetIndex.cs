@@ -16,7 +16,11 @@ public sealed class TargetIndex(EngineContext ctx)
     private Database Db => ctx.Store.Db;
 
     /// <summary>Bring the index of one folder up to date. Returns null when the folder does not exist and may not be created.</summary>
-    public async Task<IndexedFolder?> SyncAsync(IDestinationMailbox conn, string mailboxId, string path, bool create, CancellationToken ct)
+    /// <param name="inspect">
+    /// Read the end of the folder whatever the server's counters say. For working out what a write did: that
+    /// answer must come from what is in the folder, never from a counter that might not have caught up yet.
+    /// </param>
+    public async Task<IndexedFolder?> SyncAsync(IDestinationMailbox conn, string mailboxId, string path, bool create, CancellationToken ct, bool inspect = false)
     {
         var state = create ? await conn.EnsureFolderAsync(path, ct) : await conn.GetFolderAsync(path, ct);
         if (state == null) return null;
@@ -49,8 +53,9 @@ public sealed class TargetIndex(EngineContext ctx)
         // times in a row. When the next identifier the server will give out is the one the index expects, nothing
         // has arrived since the index was brought up to date and there is nothing to read: the look costs the one
         // STATUS made above. Only when the server is ahead of the index (someone else put mail there, or this is
-        // the first look) is the folder opened and its tail read.
-        IReadOnlyList<DestItemMeta> fresh = state.UidNext > 0 && state.UidNext - 1 <= through
+        // the first look) is the folder opened and its tail read. An inspection after a write of unknown outcome
+        // always reads it.
+        IReadOnlyList<DestItemMeta> fresh = !inspect && state.UidNext > 0 && state.UidNext - 1 <= through
             ? []
             : await conn.FetchIndexAsync(path, (uint)(through + 1), ct);
         var max = through;
