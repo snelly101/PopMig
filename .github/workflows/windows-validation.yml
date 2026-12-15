@@ -67,6 +67,17 @@ jobs:
         shell: powershell
         run: .\scripts\ci\Smoke-PublishedApp.ps1
 
+      # The application as built and tested above, for download from this run's page (Artifacts).
+      # Offered only when every step before it passed. Unsigned: for testing, not for distribution.
+      - name: Upload the application (MailBridge-win-x64)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MailBridge-win-x64-build${{ github.run_number }}
+          if-no-files-found: error
+          retention-days: 30
+          path: artifacts/publish/win-x64/
+
       # The MSI is built with WiX 7, whose licence terms (the Open Source Maintenance Fee EULA) must be accepted by
       # whoever owns the build. That is the repository owner's decision: these two steps run only when the owner
       # has created the repository variable MAILBRIDGE_WIX_ACCEPT_EULA with the value wix7

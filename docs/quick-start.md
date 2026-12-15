@@ -3,6 +3,19 @@
 Not yet validated on Windows; see [test-matrix.md](test-matrix.md). Commands are exact for the repository
 as it stands.
 
+## Download a build from GitHub
+
+Every push is built and tested on a Windows machine by the *Windows validation* workflow. When all of its
+steps pass, the run offers the application as an artifact:
+
+1. On GitHub open the repository's **Actions** tab and choose the latest **Windows validation** run with a green tick.
+2. Under **Artifacts** download `MailBridge-win-x64-build<number>` (you must be signed in to GitHub).
+3. Extract the whole archive to a folder and run `MailBridge.UI.exe`. The folder is self-contained; .NET does
+   not need to be installed. Keep the files together.
+
+The build is unsigned (Windows may warn) and artifacts are kept for 30 days. Running from the folder gives no
+start at sign-in and no health snapshot for an RMM: those come with the MSI.
+
 ## Build (Windows build PC)
 
 Prerequisites: Windows 10/11 x64, Git, the .NET 10 SDK (10.0.4xx).
